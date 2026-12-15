@@ -44,3 +44,7 @@ Esta revisión amplía el soporte de traits, constantes, enums, promoción de pr
 - [Reglas del proyecto](REGLAS_DE_TRABAJO_PHP_RUST.md).
 
 El manifiesto cubre los 1,418 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R53C2 en el laboratorio.
+
+## Licencia
+
+Este proyecto se distribuye bajo la [licencia MIT](LICENSE).

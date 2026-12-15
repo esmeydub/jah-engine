@@ -2,6 +2,7 @@
 name = "php-rust-engine"
 version = "0.65.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [lib]
