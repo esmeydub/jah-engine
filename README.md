@@ -45,6 +45,11 @@ Esta revisión amplía el soporte de traits, constantes, enums, promoción de pr
 
 El manifiesto cubre los 1,418 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R53C2 en el laboratorio.
 
+## Autor y organización de desarrollo
+
+- **Autor** — Victor Manuel Gutierrez Flores [@esmeydub](https://github.com/esmeydub)
+- **Organización de desarrollo** — Albedrio System
+
 ## Licencia
 
 Este proyecto se distribuye bajo la [licencia MIT](LICENSE).
