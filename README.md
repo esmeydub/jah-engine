@@ -1,6 +1,10 @@
-# rust-php
+# JAH Engine
 
-Motor experimental para ejecutar un subconjunto de PHP en Rust seguro. El compilador y la máquina virtual son propios. PHP 8.4.27 se usa como referencia para validar el comportamiento.
+JAH Engine es un motor experimental escrito en Rust seguro. Ejecuta un subconjunto del lenguaje PHP con un compilador y una máquina virtual propios.
+
+## Aviso de independencia
+
+Albedrio System desarrolla JAH Engine de forma independiente. El proyecto no está afiliado a The PHP Group ni a Zend Technologies y no cuenta con su patrocinio ni respaldo. Se utiliza PHP 8.4.27 como referencia para las pruebas de compatibilidad.
 
 ## Compilar y ejecutar
 
