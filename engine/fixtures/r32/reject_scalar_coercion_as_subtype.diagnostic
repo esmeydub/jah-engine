@@ -1,0 +1,1 @@
+Declaration of B::f(float $x) must be compatible with A::f(int $x)

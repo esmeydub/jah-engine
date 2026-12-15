@@ -1,0 +1,1 @@
+<?php class Box { public $v=40; public function make($x) { return function() use($x) { return $this->v+$x; }; } } $o=new Box(); $f=$o->make(2); echo $f();

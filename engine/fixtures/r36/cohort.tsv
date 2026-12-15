@@ -1,0 +1,3 @@
+fixture	coverage
+callable_presence	callable static user function and array methods
+method_presence	method inheritance and private visibility

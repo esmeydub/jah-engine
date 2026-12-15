@@ -1,0 +1,1 @@
+{closure:{{FILE}}:2}(): Argument #1 ($n) must be of type int, array given, called in {{FILE}} on line 2

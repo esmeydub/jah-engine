@@ -1,0 +1,11 @@
+# Fase 07 — 0.26.0: comparación estricta de arreglos
+
+Base 0.25.0 publicada. `===`, `!==` y `match` admiten arreglos ordenados, incluidas claves binarias, tipos exactos, anidación y objetos por identidad. La representación contigua/segmentada/mixta es irrelevante. No se compara el contador de próxima clave. Almacenamiento idéntico es un caso rápido, incluso si contiene NaN, según PHP. Se recorren claves y valores por orden, sin copiar el arreglo. No se cambia el compilador ni el ejecutor numérico especializado.
+
+La VM no admite referencias a elementos de arreglos; los identificadores de objetos no se recorren como grafos. La API Rust de bajo nivel no promete semántica de referencias de elementos. Límite físico de profundidad 32, presupuesto por comparación 4 Mi unidades lógicas y acumulado por ejecución 64 Mi, compartido por marcos. Cada par de valores/entrada y longitud máxima de claves/cadenas comparadas se cobra conservadoramente. No es un presupuesto global de memoria ni CPU. El límite puede rechazar programas válidos en PHP oficial. Comparación no estricta, conversión de tipos y excepciones capturables pendientes.
+
+El caso `match([1]){[1]=>2,default=>0}` pasa de rechazo a prueba positiva; los demás casos anteriores permanecen. 24 casos diferenciales nuevos en ambos modos, 6 rechazos (incluye límites propios). 28 pruebas de integración nuevas y 4 internas. Benchmarks descriptivos de arreglos compartidos e independientes. Se mantienen los 16 criterios de regresión, protocolo por lotes y puertas de segmentación/preparación. Publicación únicamente después de aprobar.
+
+## Revisión R1 — contrato heredado
+
+El primer intento compiló, pero `array_source_contracts::invalid_runtime_array_operations` exigía `UnsupportedValue` para `$a === $a` con un arreglo vacío. R1 conserva el núcleo sin cambios, traslada ese caso a un contrato positivo en ambos modos, añade `!==` y separación COW, y conserva los cinco rechazos previos restantes más el rechazo de multiplicación de arreglos. Se vuelve a ejecutar toda la suite y todas las mediciones, sin cambiar los criterios. La versión publicable sigue siendo 0.26.0. El rechazo original queda en `results/phase07-strict-array.kuDJhkJ4`.

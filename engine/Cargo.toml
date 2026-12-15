@@ -1,0 +1,15 @@
+[package]
+name = "php-rust-engine"
+version = "0.65.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "php_rust_engine"
+path = "src/lib.rs"
+
+[profile.release]
+overflow-checks = true
+
+lto = "fat"
+codegen-units = 1

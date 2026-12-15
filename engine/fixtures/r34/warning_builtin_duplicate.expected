@@ -1,0 +1,4 @@
+
+Warning: Constant TRUE already defined in {{FILE}} on line 2
+bool(false)
+bool(true)

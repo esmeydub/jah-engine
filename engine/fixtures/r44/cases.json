@@ -1,0 +1,32 @@
+[
+  {
+    "name": "transitive_3_level",
+    "source": "transitive_3_level.php",
+    "expected": "transitive_3_level.expected",
+    "scope": "nested lexical closures, not executed"
+  },
+  {
+    "name": "mixed_capture",
+    "source": "mixed_capture.php",
+    "expected": "mixed_capture.expected",
+    "scope": "nested lexical closures, not executed"
+  },
+  {
+    "name": "isolation",
+    "source": "isolation.php",
+    "expected": "isolation.expected",
+    "scope": "nested lexical closures, not executed"
+  },
+  {
+    "name": "lexical_shadow",
+    "source": "lexical_shadow.php",
+    "expected": "lexical_shadow.expected",
+    "scope": "nested lexical closures, not executed"
+  },
+  {
+    "name": "capture_ref_local",
+    "source": "capture_ref_local.php",
+    "expected": "capture_ref_local.expected",
+    "scope": "nested lexical closures, not executed"
+  }
+]

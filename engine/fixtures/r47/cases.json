@@ -1,0 +1,112 @@
+[
+  {
+    "name": "anonymous_scalar",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "previous_return_rejection",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "previous_arrow_rejection",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nullable_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "scalar_union",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nested_capture",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "receiver_and_type_scope",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_snapshot",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "object_identity",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "callable_contract",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespaced_contract",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespaced_capture_import",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "void_contract",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "parameter_mismatch",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "return_mismatch",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "nested_return_mismatch",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "method_return_mismatch",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "this_as_formal",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "duplicate_formal",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "invalid_default",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "void_arrow",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "never_arrow",
+    "kind": "diagnostic_output",
+    "exit": 0
+  }
+]

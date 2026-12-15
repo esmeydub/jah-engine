@@ -1,0 +1,1 @@
+<?php $f = function($n) { return $n + 1; }; echo $f(41); echo get_class($f);

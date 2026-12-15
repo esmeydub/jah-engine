@@ -1,0 +1,323 @@
+{
+  "positive": {
+    "constructor_reference_survives_owner_replacement": [
+      "function replace_holder(&$h){$h=new stdClass();$h->v=90;for($i=0;$i<5000;$i++){$t=new stdClass();}return 3;}class C01Box{public $v;public function __construct(&$x,$n){$x+=$n;$this->v=$x;}}$h=new stdClass();$h->v=2;$o=new C01Box($h->v,replace_holder($h));echo $o->v,\":\",$h->v;",
+      "353a3930"
+    ],
+    "constructor_reference_same_cell_and_value_snapshot": [
+      "class C01Box{public $before;public function __construct($saved,&$a,&$b){$a=9;$b+=2;$this->before=$saved;}}$x=2;$o=new C01Box($x,$x,$x);echo $o->before,\":\",$x;",
+      "323a3131"
+    ],
+    "constructor_reference_property_kept_across_gc": [
+      "function churn(){for($i=0;$i<5000;$i++){$t=new stdClass();}return 3;}class C01Box{public $v;public function __construct(&$x,$n){$x+=$n;$this->v=$x;}}$h=new stdClass();$h->v=2;$alias=&$h->v;$o=new C01Box($h->v,churn());echo $o->v,\":\",$h->v,\":\",$alias;",
+      "353a353a35"
+    ],
+    "constructor_reference_undefined_initializes_as_null": [
+      "class C01Box{public function __construct(&$v){if($v===null){$v=7;}}}$o=new C01Box($x);echo $x;",
+      "37"
+    ],
+    "constructor_independent": [
+      "class C01Box{public $x=0;public function __construct($n){$this->x=$n;}}$a=new C01Box(7);$b=new C01Box(12);echo $a->x,\":\",$b->x;",
+      "373a3132"
+    ],
+    "constructor_order_and_ignored_return": [
+      "function arg($n){echo $n;return $n;}class C01Box{public $x;public function __CoNsTrUcT($a,$b){echo \"C\";$this->x=$a+$b;return 77;}}$a=new C01Box(arg(1),arg(2));echo \":\",$a->x;",
+      "3132433a33"
+    ],
+    "constructor_gc_in_argument_and_body": [
+      "function churn(){for($i=0;$i<5000;$i++){$t=new stdClass();}return 2;}class C01Box{public $v=1;public function __construct($x){$this->v+=$x;$this->v+=churn();}}$a=new C01Box(churn());$alias=&$a->v;echo $a->v,\":\",$alias;",
+      "353a35"
+    ],
+    "constructor_optional_parentheses_and_early_return": [
+      "$a=new C01Box;echo $a->x;class C01Box{public $x=1;public function __construct(){$this->x=3;return;$this->x=9;}}",
+      "33"
+    ],
+    "b06_shared_name_same_site": [
+      "class C01Box{public function f(){return 1;}}class C01Other{public function F(){return 2;}}function call_box($x){return $x->F();}$a=new C01Box;$b=new C01Other;echo call_box($a),call_box($b);",
+      "3132"
+    ],
+    "b06_shared_name_different_arity": [
+      "class C01Box{public function f($x){return $x+1;}}class C01Other{public function F($x,$y){return $x+$y;}}$a=new C01Box;$b=new C01Other;echo $a->F(2),\":\",$b->f(3,4);",
+      "333a37"
+    ],
+    "b06_shared_name_argument_gc": [
+      "class C01Box{public $v=1;public function f($x){$this->v+=$x;return $this->v;}}class C01Other{public $v=90;public function F($x){return 99;}}function swap_box(&$x){$x=new C01Other;for($i=0;$i<5000;$i++){$t=new stdClass();}return 2;}$a=new C01Box;$alias=&$a->v;echo $a->f(swap_box($a)),\":\",$alias,\":\",$a->v;",
+      "333a333a3930"
+    ],
+    "a_empty_identity": [
+      "class C01Empty{} $a=new C01Empty();$b=new C01Empty;$c=$a;echo (int)($a==$b),\":\",(int)($a===$b),\":\",(int)($a===$c);",
+      "313a303a31"
+    ],
+    "a_defaults": [
+      "class C01Box{public $x=7,$X=9;public $y;public $s=\"a\\0\\xFF\";public $f=-1.5;public $flag=true;}$a=new C01Box();echo $a->x,\":\",$a->X,\":\",(int)($a->y===null),\":\",$a->s,\":\",$a->f,\":\",$a->flag;",
+      "373a393a313a6100ff3a2d312e353a31"
+    ],
+    "a_forward_case": [
+      "$a=new c01BOX;class C01Box{public $v=6;}echo $a->v;",
+      "36"
+    ],
+    "a_copy_identity": [
+      "class C01Box{public $v=1;}$a=new C01Box;$b=$a;$c=new C01Box;$b->v=8;echo $a->v,\":\",$c->v,\":\",(int)($a===$b);",
+      "383a313a31"
+    ],
+    "a_bytes_independent": [
+      "class C01Box{public $s=\"abc\";}$a=new C01Box;$b=new C01Box;$a->s[0]=\"X\";echo $a->s,\":\",$b->s;",
+      "5862633a616263"
+    ],
+    "a_alias_default": [
+      "class C01Box{public $x=1;}$a=new C01Box;$b=new C01Box;$r=&$a->x;$r=9;echo $a->x,\":\",$b->x,\":\";unset($r);$a->x=3;echo $a->x;",
+      "393a313a33"
+    ],
+    "a_bind_property": [
+      "class C01Box{public $x;}$a=new C01Box;$r=4;$a->x=&$r;$r=8;echo $a->x,\":\";$a->x=7;echo $r;",
+      "383a37"
+    ],
+    "a_quiet": [
+      "class C01Box{public $x;public $y=0;public $z=3;}$a=new C01Box;echo (int)isset($a->x),\":\",(int)empty($a->y),\":\",(int)isset($a->z),\":\",(int)isset($a->missing),\":\",(int)empty($a->missing),\":\",$a->x??9;",
+      "303a313a313a303a313a39"
+    ],
+    "a_distinct_classes": [
+      "class C01Box{public $x=1;}class C01Other{public $x=1;}$a=new C01Box;$b=new C01Other;echo (int)($a==$b),\":\",(int)($a!=$b),\":\",(int)($a===$b),\":\",(int)($a<$b),\":\",(int)($a>$b),\":\",$a<=>$b,\":\",$b<=>$a;",
+      "303a313a303a303a303a313a31"
+    ],
+    "a_stdclass_control": [
+      "class C01Box{public $x=1;}$a=new C01Box;$b=new stdClass();$b->x=1;$b->extra=3;echo (int)($a==$b),\":\",$b->extra;unset($b->extra);echo \":\",(int)isset($b->extra);",
+      "303a333a30"
+    ],
+    "a_loose_fields": [
+      "class C01Box{public $x=1;public $y=2;}$a=new C01Box;$b=new C01Box;$b->x=\"1\";echo (int)($a==$b),\":\",(int)($a===$b),\":\";$b->y=8;echo (int)($a!=$b);",
+      "313a303a31"
+    ],
+    "a_array_compare": [
+      "class C01Box{public $x=1;}class C01Other{public $x=1;}$a=new C01Box;$b=new C01Box;$c=new C01Other;echo (int)([$a]==[$b]),\":\",(int)([$a]==[$c]),\":\",(int)([$a]===[$a]);",
+      "313a303a31"
+    ],
+    "a_function_namespace": [
+      "function C01Box(){return 5;}class C01Box{public $v=6;}$a=new C01Box();echo C01Box(),\":\",$a->v;",
+      "353a36"
+    ],
+    "a_return_object": [
+      "class C01Box{public $v=2;}function make_box($v){$a=new C01Box;$a->v=$v;return $a;}function change_box($o){$o->v=8;return $o;}$a=make_box(4);$b=change_box($a);echo $a->v,\":\",(int)($a===$b);",
+      "383a31"
+    ],
+    "a_ref_parameter": [
+      "class C01Box{public $v=1;}function replace_box(&$x){$x=new C01Box;$x->v=8;}$a=new C01Box;$b=$a;replace_box($a);echo $a->v,\":\",$b->v;",
+      "383a31"
+    ],
+    "a_gc_cycle": [
+      "class C01Box{public $v=4;public $next;}$a=new C01Box;$a->next=$a;for($i=0;$i<5000;$i++){$t=new C01Box;}echo $a->next->v,\":\",(int)($a==$a);",
+      "343a31"
+    ],
+    "a_gc_nested_edges": [
+      "class C01Box{public $v=3;public $next;}$a=new C01Box;$b=new C01Box;$a->next=[$b];unset($b);for($i=0;$i<5000;$i++){$t=new C01Box;}$x=$a->next[0];echo $x->v;",
+      "33"
+    ],
+    "a_property_expression": [
+      "class C01Box{public $v=3;}$a=new C01Box;$old=$a->v++;$a->v+=4;echo $old,\":\",$a->v;",
+      "333a38"
+    ],
+    "a_name_case": [
+      "class C01Box{public $x=1;public $X=2;}$a=new C01BOX;echo $a->x,\":\",$a->X,\":\",(int)isset($a->XX);",
+      "313a323a30"
+    ],
+    "a_null_coalesce": [
+      "class C01Box{public $x;}$a=new C01Box;$a->x??=8;echo $a->x,\":\";$a->x??=9;echo $a->x;",
+      "383a38"
+    ],
+    "b_basic_method": [
+      "class C01Box{public $v=2;public function add($n){$this->v+=$n;return $this->v;}}$a=new C01Box;$b=$a;echo $a->ADD(5),\":\",$b->v;",
+      "373a37"
+    ],
+    "b_void_statement": [
+      "class C01Box{public $v=1;public function setv($n){$this->v=$n;}}$a=new C01Box;$a->setv(8);echo $a->v,\":\",(int)($a->setv(9)===null),\":\",$a->v;",
+      "383a313a39"
+    ],
+    "b_early_return": [
+      "class C01Box{public $v=3;public function choose($n){if($n){return $this->v;}return 9;}}$a=new C01Box;echo $a->choose(1),\":\",$a->choose(0);",
+      "333a39"
+    ],
+    "b_multiple_instances": [
+      "class C01Box{public $v=1;public function bump(){$this->v++;return $this->v;}}$a=new C01Box;$b=new C01Box;echo $a->bump(),\":\",$a->bump(),\":\",$b->bump();",
+      "323a333a32"
+    ],
+    "b_namespace": [
+      "function same(){return 5;}class C01Box{public function same(){return 8;}}$a=new C01Box;echo same(),\":\",$a->same();",
+      "353a38"
+    ],
+    "b_helper_recursion": [
+      "function twice($n){if($n<=0){return 0;}return 2+twice($n-1);}class C01Box{public $v=1;public function calc($n){return $this->v+twice($n);}}$a=new C01Box;echo $a->calc(5);",
+      "3131"
+    ],
+    "b_gc_saved_frame": [
+      "function churn_box(){for($i=0;$i<5000;$i++){$x=new stdClass();}return 2;}class C01Box{public $v=7;public function callhelper(){$n=churn_box();return $this->v+$n;}}echo (new C01Box())->callhelper();",
+      "39"
+    ],
+    "b_receiver_snapshot": [
+      "class C01Box{public $v=1;public function add($n){$this->v+=$n;return $this->v;}}function swap_box(&$x){$x=new C01Box;$x->v=99;return 2;}$a=new C01Box;$old=$a;echo $a->add(swap_box($a)),\":\",$old->v,\":\",$a->v;",
+      "333a333a3939"
+    ],
+    "b_argument_order": [
+      "class C01Box{public function combine($a,$b){return $a*10+$b;}}$a=new C01Box;$i=1;echo $a->combine($i++,$i++),\":\",$i;",
+      "31323a33"
+    ],
+    "b_distinct_static_targets": [
+      "class C01Box{public function one(){return 1;}}class C01Other{public function two(){return 2;}}$a=new C01Box;$b=new C01Other;echo $a->one(),\":\",$b->two();",
+      "313a32"
+    ],
+    "b_property_alias": [
+      "class C01Box{public $v=1;public function bump($n){$this->v+=$n;return $this->v;}}$a=new C01Box;$r=&$a->v;echo $a->bump(3),\":\",$r;",
+      "343a34"
+    ],
+    "b_binary_return": [
+      "class C01Box{public $s=\"\\0\\xFF\";public function bytes(){return $this->s;}}$a=new C01Box;echo $a->bytes();",
+      "00ff"
+    ],
+    "b_quiet": [
+      "class C01Box{public $v;public function hasv(){return isset($this->v);}}$a=new C01Box;echo (int)($a->hasv()),\":\";$a->v=8;echo (int)($a->hasv());",
+      "303a31"
+    ],
+    "b_forward_method": [
+      "$a=new C01Box;echo $a->value();class C01Box{public function value(){return 9;}}",
+      "39"
+    ],
+    "a_stdclass_equal_fields": [
+      "class C01Box{public $x=1;}$a=new C01Box;$b=new stdClass();$b->x=1;echo (int)($a==$b),\":\",(int)($b==$a);",
+      "303a30"
+    ]
+  },
+  "negative": {
+    "constructor_reference_literal": "class C01Box{public function __construct(&$x){}}$o=new C01Box(1);",
+    "constructor_reference_expression": "class C01Box{public function __construct(&$x){}}$x=1;$o=new C01Box($x+1);",
+    "constructor_reference_array_element": "class C01Box{public function __construct(&$x){}}$a=[1];$o=new C01Box($a[0]);",
+    "constructor_missing_argument": "class C01Box{public function __construct($x){}}$a=new C01Box;",
+    "constructor_direct_call": "class C01Box{public function __construct(){}}$a=new C01Box();$a->__construct();",
+    "duplicate_class": "class C01Box{}class c01BOX{}",
+    "stdclass_collision": "class STDClass{}",
+    "reserved_class": "class string{}",
+    "duplicate_property": "class C01Box{public $x;public $x=1;}",
+    "destructor": "class C01Box{public function __destruct(){}}",
+    "magic": "class C01Box{public function __get($n){return 1;}}",
+    "inheritance": "class C01Box extends C01Box{}",
+    "trait": "trait C01Box{}",
+    "interface": "interface C01Box{public function f(){}}",
+    "enum": "enum C01Box{}",
+    "conditional": "if(false){class C01Box{}}",
+    "nested_class": "function make_box(){class C01Box{}}",
+    "private": "class C01Box{private public $x=1;}",
+    "typed": "class C01Box{public int $x='invalid';}",
+    "static": "class C01Box{public static $x=1;}",
+    "readonly": "class C01Box{public readonly int $x;}",
+    "property_array_default": "class C01Box{public $x=[1];}",
+    "property_this": "class C01Box{public $this;}",
+    "unknown_class": "if(false){$a=new C01Missing;}",
+    "ctor_args": "class C01Box{}$a=new C01Box(1);",
+    "dynamic_new": "class C01Box{}$x=\"C01Box\";$a=new $x;",
+    "dynamic_method": "class C01Box{public function f(){return 1;}}$a=new C01Box;$m=\"f\";echo $a->$m();",
+    "unknown_method": "class C01Box{}$a=new C01Box;echo $a->missing();",
+    "method_duplicate": "class C01Box{public function f(){}public function F(){}}",
+    "method_ref_param": "class C01Box{public function f(&$x){}}",
+    "method_default": "class C01Box{public function f($x=1){}}",
+    "method_variadic": "class C01Box{public function f(...$x){}}",
+    "method_named_arg": "class C01Box{public function f($x){return $x;}}$a=new C01Box;echo $a->f(x:2);",
+    "method_wrong_arity": "class C01Box{public function f($x){return $x;}}$a=new C01Box;echo $a->f();",
+    "this_outside": "$this=1;",
+    "this_parameter": "function f($this){}",
+    "this_reassign": "class C01Box{public function f(){if(false){$this=1;}}}",
+    "this_unset": "class C01Box{public function f(){unset($this);}}",
+    "this_alias": "class C01Box{public function f(){$r=&$this;}}",
+    "this_return": "class C01Box{public function f(){return $this;}}",
+    "method_missing_property": "class C01Box{public function f(){if(false){return $this->missing;}}}",
+    "method_nested_call": "class C01Box{public function f(){return 1;}public function g(){$x=new C01Box;return $x->f();}}",
+    "method_array_local": "class C01Box{public function f(){$a=[1];return 1;}}",
+    "method_ref_helper": "function helper(&$v){return 1;}class C01Box{public function f($v){return helper($v);}}",
+    "element_domain": "class C01Box{}$a=[1];$r=&$a[0];$x=new C01Box;",
+    "element_domain_unreachable": "class C01Box{}$a=[1];$r=&$a[0];if(false){$x=new C01Box;}",
+    "foreach_closed": "class C01Box{}$a=[1];foreach($a as &$v){}",
+    "name_too_long": "class AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{}",
+    "too_many_classes": "class C01C0{}class C01C1{}class C01C2{}class C01C3{}class C01C4{}class C01C5{}class C01C6{}class C01C7{}class C01C8{}class C01C9{}class C01C10{}class C01C11{}class C01C12{}class C01C13{}class C01C14{}class C01C15{}class C01C16{}class C01C17{}class C01C18{}class C01C19{}class C01C20{}class C01C21{}class C01C22{}class C01C23{}class C01C24{}class C01C25{}class C01C26{}class C01C27{}class C01C28{}class C01C29{}class C01C30{}class C01C31{}class C01C32{}class C01C33{}class C01C34{}class C01C35{}class C01C36{}class C01C37{}class C01C38{}class C01C39{}class C01C40{}class C01C41{}class C01C42{}class C01C43{}class C01C44{}class C01C45{}class C01C46{}class C01C47{}class C01C48{}class C01C49{}class C01C50{}class C01C51{}class C01C52{}class C01C53{}class C01C54{}class C01C55{}class C01C56{}class C01C57{}class C01C58{}class C01C59{}class C01C60{}class C01C61{}class C01C62{}class C01C63{}class C01C64{}",
+    "too_many_properties": "class C01Box{public $p0;public $p1;public $p2;public $p3;public $p4;public $p5;public $p6;public $p7;public $p8;public $p9;public $p10;public $p11;public $p12;public $p13;public $p14;public $p15;public $p16;public $p17;public $p18;public $p19;public $p20;public $p21;public $p22;public $p23;public $p24;public $p25;public $p26;public $p27;public $p28;public $p29;public $p30;public $p31;public $p32;public $p33;public $p34;public $p35;public $p36;public $p37;public $p38;public $p39;public $p40;public $p41;public $p42;public $p43;public $p44;public $p45;public $p46;public $p47;public $p48;public $p49;public $p50;public $p51;public $p52;public $p53;public $p54;public $p55;public $p56;public $p57;public $p58;public $p59;public $p60;public $p61;public $p62;public $p63;public $p64;}",
+    "too_many_methods": "class C01Box{public function m0(){}public function m1(){}public function m2(){}public function m3(){}public function m4(){}public function m5(){}public function m6(){}public function m7(){}public function m8(){}public function m9(){}public function m10(){}public function m11(){}public function m12(){}public function m13(){}public function m14(){}public function m15(){}public function m16(){}public function m17(){}public function m18(){}public function m19(){}public function m20(){}public function m21(){}public function m22(){}public function m23(){}public function m24(){}public function m25(){}public function m26(){}public function m27(){}public function m28(){}public function m29(){}public function m30(){}public function m31(){}public function m32(){}}",
+    "new_no_parens_direct_property": "class C01Box{public $x=1;}echo new C01Box->x;",
+    "new_no_parens_direct_method": "class C01Box{public function f(){return 1;}}echo new C01Box->f();"
+  },
+  "runtime": {
+    "constructor_reference_array_payload": [
+      "class C01Box{public function __construct(&$x){}}$x=[1];$o=new C01Box($x);",
+      "UnsupportedValue"
+    ],
+    "constructor_array_argument": [
+      "class C01Box{public function __construct($x){}}$a=new C01Box([1]);",
+      "UnsupportedValue"
+    ],
+    "b06_shared_name_wrong_receiver_arity": [
+      "class C01Box{public function f($x){return $x;}}class C01Other{public function F($x,$y){return $x+$y;}}$b=new C01Other;echo $b->f(1);",
+      "ArgumentCount"
+    ],
+    "dynamic_property_write": [
+      "class C01Box{}$a=new C01Box;$a->x=1;",
+      "Heap(WrongKind)"
+    ],
+    "dynamic_property_alias": [
+      "class C01Box{}$a=new C01Box;$r=&$a->x;",
+      "Heap(WrongKind)"
+    ],
+    "declared_unset": [
+      "class C01Box{public $x=1;}$a=new C01Box;unset($a->x);",
+      "Heap(WrongKind)"
+    ],
+    "missing_read": [
+      "class C01Box{}$a=new C01Box;echo $a->x;",
+      "MissingProperty"
+    ],
+    "wrong_receiver": [
+      "class C01Box{public function f(){return 1;}}class C01Other{}$a=new C01Other;echo $a->f();",
+      "UnsupportedOperands"
+    ],
+    "scalar_receiver": [
+      "class C01Box{public function f(){return 1;}}$a=1;echo $a->f();",
+      "UnsupportedOperands"
+    ],
+    "std_receiver": [
+      "class C01Box{public function f(){return 1;}}$a=new stdClass();echo $a->f();",
+      "UnsupportedOperands"
+    ],
+    "method_object_arg": [
+      "class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f($a);",
+      "UnsupportedValue"
+    ],
+    "method_array_arg": [
+      "class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f([1]);",
+      "UnsupportedValue"
+    ],
+    "method_object_field": [
+      "class C01Box{public $x;public function f(){return $this->x;}}$a=new C01Box;$a->x=new C01Box;echo $a->f();",
+      "UnsupportedValue"
+    ],
+    "method_helper_object_return": [
+      "function help_box(){return new stdClass();}class C01Box{public function f(){return help_box();}}$a=new C01Box;echo $a->f();",
+      "UnsupportedValue"
+    ],
+    "main_object_escape": [
+      "class C01Box{}return new C01Box;",
+      "UnsupportedValue"
+    ],
+    "main_array_identity_escape": [
+      "class C01Box{}return [new C01Box];",
+      "UnsupportedValue"
+    ],
+    "receiver_precheck_before_arguments": [
+      "function bad_arg(){return 1/0;}class C01Box{public function f($x){return $x;}}class C01Other{}$a=new C01Other;echo $a->f(bad_arg());",
+      "UnsupportedOperands"
+    ]
+  },
+  "boundaries": {
+    "inside": [
+      "class C01Big{public $x=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";}function build_box(){$a=new C01Big;}for($i=0;$i<61624;$i++){build_box();}echo $i;",
+      "3631363234"
+    ],
+    "outside": [
+      "class C01Big{public $x=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";}function build_box(){$a=new C01Big;}for($i=0;$i<61625;$i++){build_box();}echo $i;",
+      "Heap(WorkLimit)"
+    ]
+  }
+}

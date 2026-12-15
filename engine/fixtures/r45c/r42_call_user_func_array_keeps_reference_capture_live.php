@@ -1,0 +1,1 @@
+<?php $n=8; $f=function($delta) use(&$n) {$n=$n+$delta; return $n;}; echo call_user_func_array($f,[2]); echo $n;

@@ -1,0 +1,8 @@
+bool(false)
+bool(true)
+int(8)
+Typed property A::$x must not be accessed before initialization
+9
+NULL
+bool(false)
+bool(false)

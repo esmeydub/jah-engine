@@ -1,0 +1,10 @@
+/engine/target/
+/target/
+/staging/
+/results/
+/parallel/
+/evidence/
+.env
+.env.*
+__pycache__/
+*.pyc

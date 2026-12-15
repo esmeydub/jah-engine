@@ -1,0 +1,4 @@
+[
+  {"name":"callable_presence","kind":"positive","exit":0},
+  {"name":"method_presence","kind":"positive","exit":0}
+]

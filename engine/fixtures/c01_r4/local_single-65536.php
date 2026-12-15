@@ -1,0 +1,1 @@
+<?php function f($x){$a=[$x];$r=&$a[0];return $a;}$a=[0];$b=[0];for($i=0;$i<65536;$i++){$a=f($i);$b=$a;$b[0]=9;}echo $a[0],":",$b[0];

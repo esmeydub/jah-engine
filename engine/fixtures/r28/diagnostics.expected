@@ -1,0 +1,17 @@
+NULL
+
+Warning: Undefined variable $undefined in @FIXTURE@ on line 5
+NULL
+
+Warning: Attempt to read property "q" on null in @FIXTURE@ on line 7
+NULL
+
+Warning: Undefined property: CamelCase::$missing in @FIXTURE@ on line 9
+NULL
+
+Warning: Attempt to read property "p" on false in @FIXTURE@ on line 11
+NULL
+bool(false)
+bool(true)
+int(7)
+NULL

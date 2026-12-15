@@ -1,0 +1,1 @@
+<?php $v=3; $f=fn($x)=>$x+$v; $v=100; echo $f(2); echo $f(2); echo $v;

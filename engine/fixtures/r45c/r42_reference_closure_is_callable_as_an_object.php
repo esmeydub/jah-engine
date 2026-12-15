@@ -1,0 +1,1 @@
+<?php $n=4; $f=function() use(&$n) { return $n; }; echo is_callable($f);

@@ -1,0 +1,181 @@
+{
+  "positive": {
+    "direct": [
+      "$a=[[10]];$r=&$a[0][0];$r=20;echo $a[0][0],\":\",$r;",
+      "20:20"
+    ],
+    "active_copy": [
+      "$a=[[10]];$r=&$a[0][0];$b=$a;$b[0][0]=20;echo $a[0][0],\":\",$r;",
+      "20:20"
+    ],
+    "singleton_copy": [
+      "$a=[[10]];$r=&$a[0][0];unset($r);$b=$a;$b[0][0]=20;echo $a[0][0],\":\",$b[0][0];",
+      "10:20"
+    ],
+    "copy_before_unset": [
+      "$a=[[10]];$r=&$a[0][0];$b=$a;unset($r);$b[0][0]=20;echo $a[0][0],\":\",$b[0][0];",
+      "10:20"
+    ],
+    "split_before_unset": [
+      "$a=[[1,2]];$r=&$a[0][0];$b=$a;$b[0][1]=8;unset($r);$a[0][0]=9;echo $b[0][0],\":\",$a[0][1],\":\",$b[0][1];",
+      "9:2:8"
+    ],
+    "reverse_bind": [
+      "$a=[[1]];$r=2;$a[0][0]=&$r;$r=8;echo $a[0][0],\":\",$r;",
+      "8:8"
+    ],
+    "rebind_element": [
+      "$a=[[1,2]];$r=&$a[0][0];$r=&$a[0][1];$b=$a;$b[0][0]=8;$b[0][1]=9;echo $a[0][0],\":\",$a[0][1],\":\",$r;",
+      "1:9:9"
+    ],
+    "rebind_variable": [
+      "$a=[[1]];$r=&$a[0][0];$x=4;$r=&$x;$b=$a;$b[0][0]=8;echo $a[0][0],\":\",$b[0][0],\":\",$r;",
+      "1:8:4"
+    ],
+    "unset_keeps_alias": [
+      "$a=[[1,2]];$r=&$a[0][0];unset($a[0][0]);$a[0][]=9;$a[0][0]=7;echo $r,\":\",$a[0][0],\":\",$a[0][2];",
+      "1:7:9"
+    ],
+    "binary_mixed": [
+      "$a=[\"p\\0\\xff\"=>[\"k\\0b\"=>10]];$r=&$a[\"p\\0\\xff\"][\"k\\0b\"];$b=$a;$b[\"p\\0\\xff\"][\"k\\0b\"]=20;echo $r,\":\",$a[\"p\\0\\xff\"][\"k\\0b\"];",
+      "20:20"
+    ],
+    "two_child_owners": [
+      "$c=[1];$a=[$c,$c];$r=&$a[0][0];$r=9;echo $c[0],\":\",$a[0][0],\":\",$a[1][0];",
+      "1:9:1"
+    ],
+    "parent_copy_then_bind": [
+      "$a=[[1],[2]];$b=$a;$r=&$b[0][0];$r=8;echo $a[0][0],\":\",$b[0][0],\":\",$b[1][0];",
+      "1:8:2"
+    ],
+    "distant_shared_block": [
+      "$c=[];for($i=0;$i<257;$i++){$c[]=$i;}$a=[$c];unset($c);$r=&$a[0][0];$b=$a;$b[0][256]=99;unset($r);$b[0][0]=77;echo $a[0][0],\":\",$a[0][256],\":\",$b[0][256];",
+      "77:256:99"
+    ],
+    "key_snapshots": [
+      "$a=[[1]];$i=0;$j=0;$r=&$a[$i++][$j++];echo $i,\":\",$j,\":\",$r;",
+      "1:1:1"
+    ],
+    "quiet_terminal": [
+      "$a=[[]];$r=&$a[0][4];echo isset($a[0][4]),\":\",empty($a[0][4]),\":\";$r=7;echo isset($a[0][4]),\":\",$a[0][4];",
+      ":1:1:7"
+    ],
+    "byref_scalar_param": [
+      "function f(&$x){$x++;return $x;}$a=[[1]];echo f($a[0][0]),\":\",$a[0][0];",
+      "2:2"
+    ],
+    "byvalue_parent_return": [
+      "function f($a){$r=&$a[0][0];$r=8;return $a;}$a=[[1]];$b=f($a);echo $a[0][0],\":\",$b[0][0];",
+      "1:8"
+    ],
+    "local_parent_return": [
+      "function f(){$a=[[1]];$r=&$a[0][0];return $a;}$a=f();$b=$a;$b[0][0]=9;echo $a[0][0],\":\",$b[0][0];",
+      "1:9"
+    ],
+    "recursive_parent": [
+      "function f($a,$n){if($n==0){$r=&$a[0][0];$r=8;return $a;}$b=f($a,$n-1);return $b;}$a=[[1]];$b=f($a,2);echo $a[0][0],\":\",$b[0][0];",
+      "1:8"
+    ],
+    "branch": [
+      "$a=[[1,2]];$i=0;if($i){$r=&$a[0][0];}else{$r=&$a[0][1];}$r=9;echo $a[0][0],\":\",$a[0][1];",
+      "1:9"
+    ],
+    "loop_compound": [
+      "$a=[[1]];$r=&$a[0][0];for($i=0;$i<100;$i++){$a[0][0]+=2;}$a[0][0]++;echo $r;",
+      "202"
+    ],
+    "gc_reachable_child": [
+      "function churn($x){$y=&$x;return $x;}$a=[[77]];$r=&$a[0][0];unset($r);for($i=0;$i<4200;$i++){churn($i);}echo $a[0][0];",
+      "77"
+    ],
+    "root_release": [
+      "$a=[[1,2]];$r=&$a[0][0];$b=$a;$b[0][1]=3;unset($r,$b);$c=$a;$c[0][0]=9;echo $a[0][0],\":\",$c[0][0];",
+      "1:9"
+    ],
+    "mixed_parent_promotion": [
+      "$a=[ [1], \"x\"=>[2] ];$r=&$a[\"x\"][0];$b=$a;$b[0][0]=7;$r=8;echo $a[0][0],\":\",$b[0][0],\":\",$b[\"x\"][0];",
+      "1:7:8"
+    ],
+    "assignment_result": [
+      "$a=[[1]];$r=&$a[0][0];$x=($a[0][0]=7);$r=8;echo $x,\":\",$a[0][0];",
+      "7:8"
+    ],
+    "reverse_replacement": [
+      "$a=[[1]];$r=&$a[0][0];$x=4;$a[0][0]=&$x;$x=8;echo $r,\":\",$a[0][0];",
+      "1:8"
+    ],
+    "mixed_key_variables": [
+      "$a=[\"p\"=>[\"k\"=>2]];$p=\"p\";$k=\"k\";$r=&$a[$p][$k];$a[$p][$k]+=3;echo $r;",
+      "5"
+    ],
+    "exact_old_alias": [
+      "$a=[[1]];$r=&$a[0][0];",
+      ""
+    ],
+    "exact_old_reverse": [
+      "$a=[[1]];$r=2;$a[0][0]=&$r;",
+      ""
+    ],
+    "r4_flat_control": [
+      "$a=[1];$r=&$a[0];$b=$a;$b[0]=7;echo $a[0],\":\",$r;",
+      "7:7"
+    ],
+    "r4_ordinary_nested_control": [
+      "$a=[[1,2]];$b=$a;$b[0][0]=9;echo $a[0][0],\":\",$b[0][0];",
+      "1:9"
+    ]
+  },
+  "negative": {
+    "depth_three": "$a=[[[1]]];$r=&$a[0][0][0];",
+    "depth_three_reverse": "$a=[[[1]]];$r=2;$a[0][0][0]=&$r;",
+    "ancestor_reference": "$a=[[1]];$r=&$a[0][0];$t=&$a;",
+    "child_as_reference_payload": "$a=[[1]];$r=&$a[0][0];$t=&$a[0];",
+    "parent_as_reference_payload": "$a=[[1]];$r=&$a[0][0];$a[0][0]=&$a;",
+    "ancestor_as_table_value": "$a=[[1]];$r=&$a[0][0];$b=$a[0];",
+    "non_homogeneous_parent": "$a=[1,[2]];$r=&$a[1][0];",
+    "structural_parent_write": "$a=[[1]];$r=&$a[0][0];$a[]=[2];",
+    "structural_parent_unset": "$a=[[1]];$r=&$a[0][0];unset($a[0]);",
+    "terminal_table_payload": "$a=[[1]];$r=&$a[0][0];$r=[2];",
+    "side_effect_key": "$a=[[1]];$i=0;$r=&$a[$i][$i++];",
+    "side_effect_rhs": "$a=[[1]];$r=&$a[0][0];$i=0;$a[0][$i]=$i++;",
+    "unreachable_property": "$a=[[1]];$r=&$a[0][0];if(false){$o=new stdClass();}",
+    "root_type_escape": "$a=[[1]];$r=&$a[0][0];return $a;",
+    "reference_append": "$a=[[1]];$r=2;$a[0][]=&$r;",
+    "element_to_element": "$a=[[1,2]];$r=&$a[0][0];$a[0][1]=&$a[0][0];",
+    "foreach_reference": "$a=[[1]];$r=&$a[0][0];foreach($a as &$x){}"
+  },
+  "runtime": {
+    "missing_ancestor": [
+      "$a=[[1]];$r=&$a[1][0];",
+      "MissingArrayKey"
+    ],
+    "parent_cap": [
+      "$c=[1];$a=[$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c,$c];$r=&$a[0][0];",
+      "ResourceLimit"
+    ],
+    "key_cap": [
+      "$a=[[1]];$k=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";$r=&$a[0][$k];",
+      "ResourceLimit"
+    ],
+    "work_accumulation": [
+      "$a=[[1]];$r=&$a[0][0];for($i=0;$i<9000;$i++){$a[0][0]=2;}echo $r;",
+      "ResourceLimit"
+    ],
+    "child_cap": [
+      "$c=[];for($i=0;$i<1025;$i++){$c[]=$i;}$a=[$c];$r=&$a[0][0];",
+      "LimitExceeded"
+    ],
+    "work_across_frames": [
+      "function f($a){$r=&$a[0][0];return $a;}$a=[[1]];for($i=0;$i<9000;$i++){$b=f($a);unset($b);}echo $a[0][0];",
+      "ResourceLimit"
+    ]
+  },
+  "notes": {
+    "expected": "Static predictions, not executed. C04 verifies exact PHP 8.4.27 first.",
+    "runtime": "Engine domain limits, not PHP parity.",
+    "control": [
+      "r4_flat_control",
+      "r4_ordinary_nested_control"
+    ]
+  }
+}

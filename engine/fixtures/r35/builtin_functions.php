@@ -1,0 +1,11 @@
+<?php
+var_dump(function_exists('strlen'));
+var_dump(function_exists('get_debug_type'));
+var_dump(function_exists('DEFINE'));
+var_dump(function_exists('constant'));
+var_dump(function_exists('str_repeat'));
+var_dump(function_exists('not_a_function_name'));
+var_dump(class_exists('stdclass'));
+var_dump(class_exists('Exception'));
+var_dump(class_exists('ValueError'));
+var_dump(interface_exists('Throwable'));

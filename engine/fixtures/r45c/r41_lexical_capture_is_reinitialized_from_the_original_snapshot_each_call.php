@@ -1,0 +1,1 @@
+<?php $n=3; $f=function($x) use($n) { $n=$n+1; return $n+$x; }; $n=100; echo $f(2); echo $f(2); echo $n;

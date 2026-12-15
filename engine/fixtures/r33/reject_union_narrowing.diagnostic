@@ -1,0 +1,1 @@
+Declaration of Child::accept(int $value): void must be compatible with Base::accept(int|float $value): void

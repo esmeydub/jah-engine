@@ -1,0 +1,5 @@
+Cannot assign array to property T::$x of type int
+5
+Cannot assign null to property T::$x of type int
+NULL
+int(5)

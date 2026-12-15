@@ -1,0 +1,7 @@
+# Fase 07 — Control multinivel y condiciones de for (0.24.0)
+
+Base: 0.23.0 publicada. El compilador admite break y continue con nivel literal entero decimal positivo (opcionalmente entre un par de paréntesis), hasta la profundidad de bucles actual. Se rechaza el nivel cero, negativo, no entero, dinámico o fuera de contexto. Se conservan los destinos de while, for, do y foreach. Al abandonar contextos interiores foreach, se emite Clear de snapshot y cursor antes del salto; el destino break ejecuta su propio cierre normal y continue conserva el snapshot del destino. No se promete liberación inmediata de todos los temporales ni destructores PHP.
+
+La condición de for admite una lista de expresiones del subconjunto existente, evaluadas en orden. Las no finales se leen mediante Copy y se descarta la copia temporal sin convertir a booleano; solo la última controla el salto. Se conservan los límites de instrucciones, profundidad y registros. No se admite aún la gramática PHP completa de expresiones de for, niveles octales/hexadecimales ni switch. El comportamiento de diagnósticos y vida de temporales sigue limitado al subconjunto existente.
+
+No se modifican VM, especialización numérica, DataCore ni Lifecycle. Se añaden 19 pruebas de integración por perfil, 24 casos diferenciales en dos modos, 10 rechazos en dos modos y 126 observaciones descriptivas de rendimiento. Conserva los controles obligatorios previos y el protocolo FIXED_BATCH_V1. Publicación únicamente después de validar.

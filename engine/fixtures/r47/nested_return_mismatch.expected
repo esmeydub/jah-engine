@@ -1,0 +1,6 @@
+
+Fatal error: Uncaught TypeError: {closure:{closure:factory47():2}:2}(): Return value must be of type int, array returned in {{FILE}}:2
+Stack trace:
+#0 {{FILE}}(2): {closure:{closure:factory47():2}:2}()
+#1 {main}
+  thrown in {{FILE}} on line 2

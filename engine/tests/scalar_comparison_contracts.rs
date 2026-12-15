@@ -1,0 +1,14 @@
+#![forbid(unsafe_code)]
+use php_rust_engine::{compiler::{compile,DEFAULT_LIMITS,OUTPUT_LIMIT},execution::{ArrayMode,Error,Op,binary},Value};
+const MODES:[ArrayMode;2]=[ArrayMode::Contiguous,ArrayMode::Segmented];
+fn run(src:&[u8],mode:ArrayMode)->Result<(Value,Vec<u8>),Error>{compile(src,DEFAULT_LIMITS).unwrap().run_with_array_mode(DEFAULT_LIMITS,OUTPUT_LIMIT,mode)}
+fn integer(src:&[u8],expected:i64){for mode in MODES{let (v,o)=run(src,mode).unwrap();assert!(matches!(v,Value::Int(x) if x==expected));assert!(o.is_empty());}}
+fn boolean(src:&[u8],expected:bool){for mode in MODES{let (v,o)=run(src,mode).unwrap();assert!(matches!(v,Value::Bool(x) if x==expected));assert!(o.is_empty());}}
+#[test] fn integer_order(){for a in -32_i64..=32{for b in -32_i64..=32{let (x,y)=(Value::Int(a),Value::Int(b));let want=if a<b{-1}else if a>b{1}else{0};assert!(matches!(binary(Op::Spaceship,&x,&y,0).unwrap(),Value::Int(v) if v==want));assert!(matches!(binary(Op::LooseEq,&x,&y,0).unwrap(),Value::Bool(v) if v==(a==b)));assert!(matches!(binary(Op::LooseNe,&x,&y,0).unwrap(),Value::Bool(v) if v==(a!=b)));}}}
+#[test] fn numeric_edges(){integer(b"<?php return 9223372036854775807<=>9223372036854775806;",1);integer(b"<?php return 9223372036854775807<=>9223372036854775807.0;",0);boolean(b"<?php return -0.0==0;",true);boolean(b"<?php return 1==1.0 && 1!==1.0;",true);}
+#[test] fn null_and_bool(){integer(b"<?php return null<=>-1;",-1);integer(b"<?php return true<=>-1;",0);boolean(b"<?php return false==null && null==0.0;",true);boolean(b"<?php return -1>false;",true);}
+#[test] fn nan(){let n=Value::Float(f64::NAN);let z=Value::Int(0);for (a,b) in [(&n,&z),(&z,&n),(&n,&n)]{assert!(matches!(binary(Op::Spaceship,a,b,0).unwrap(),Value::Int(1)));assert!(matches!(binary(Op::LooseEq,a,b,0).unwrap(),Value::Bool(false)));assert!(matches!(binary(Op::LooseNe,a,b,0).unwrap(),Value::Bool(true)));for op in [Op::Less,Op::LessEq,Op::Greater,Op::GreaterEq]{assert!(matches!(binary(op,a,b,0).unwrap(),Value::Bool(false)));}}}
+#[test] fn precedence(){boolean(b"<?php return 1+2 == 3;",true);boolean(b"<?php return 1<2 == true;",true);boolean(b"<?php return (1==1)==true;",true);boolean(b"<?php return 2<>3;",true);}
+#[test] fn general_route(){integer(b"<?php $a=[2];return $a[0]<=>3;",-1);boolean(b"<?php $a=1;$r=&$a;$r=2;return $a==2.0;",true);}
+#[test] fn reject_unimplemented(){for mode in MODES{assert!(matches!(run(b"<?php return 'word'==1.0;",mode).unwrap().0,Value::Bool(false)));assert!(matches!(run(b"<?php return [1]==[1];",mode).unwrap().0,Value::Bool(true)));assert_eq!(run(b"<?php return $x==1;",mode).unwrap_err(),Error::UndefinedSlot);}}
+#[test] fn syntax_and_short_circuit(){for src in [b"<?php return 1==2!=3;".as_slice(),b"<?php return 1<=>2<=>3;",b"<?php return 1<>;"]{assert!(compile(src,DEFAULT_LIMITS).is_err());}boolean(b"<?php return false && ('1'==1);",false);}

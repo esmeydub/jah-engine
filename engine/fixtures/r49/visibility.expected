@@ -1,0 +1,13 @@
+PrintVault Object
+(
+    [x:PrintVault:private] => 4
+    [y:protected] => secret
+    [n] => 
+)
+PrintVault Object
+(
+    [x:PrintVault:private] => 4
+    [y:protected] => secret
+    [u] => 9
+    [n] => 
+)

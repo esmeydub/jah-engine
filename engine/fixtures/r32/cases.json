@@ -1,0 +1,222 @@
+[
+  {
+    "name": "nullable_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "untyped_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "optional_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "fewer_required",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nullable_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "union_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "literal_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "mixed_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "added_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "class_return_declaration",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "intersection_return_declaration",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dnf_return_declaration",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "simultaneous_interfaces",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "interface_diamond",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "protected_property_prototype",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "protected_method_prototype",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_access_before_arguments",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "protected_origins",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "private_lexical_dispatch",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "private_ancestor_virtual_call",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "private_signature_independence",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "private_ancestor_does_not_grant_access",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_contracts",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_array_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_object_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_object_return_gc",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "self_parent_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "never_covariance",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "reject_parameter_narrowing",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_return_widening",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_optional_removal",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_extra_required",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_parent_return_change",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_return_removal",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_scalar_coercion_as_subtype",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_union_return_widening",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_interface_explicit_abstract",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_final_override",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_visibility_reduction",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_property_type_change",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_property_type_removal",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_property_type_addition",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_property_default",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_property_null_default",
+    "kind": "declaration_error",
+    "exit": 255
+  }
+]

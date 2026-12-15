@@ -1,0 +1,37 @@
+[
+  {
+    "name": "declared_functions_classes",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "named_lookup",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_resolution",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "binary_names",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "builtin_functions",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_predicates",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "repeated_lookup",
+    "kind": "positive",
+    "exit": 0
+  }
+]

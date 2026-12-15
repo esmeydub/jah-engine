@@ -1,0 +1,1 @@
+<?php $v=10; $f=fn($x)=>$v+$x; echo is_callable($f); echo call_user_func_array($f,[32]);

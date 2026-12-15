@@ -1,0 +1,252 @@
+[
+  {
+    "name": "scalar_values",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "constant_expressions",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "declaration_order",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "multiple_declarations",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_literal",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_nested",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_key_rules",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_union",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "constant_array_offsets",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "short_circuit",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_shadow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_fallback",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "qualified_namespace",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_case",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "constant_case",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "constant_imports",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "grouped_imports",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "reopened_namespaces",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "function_constant_disjoint",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "builtin_function_shadow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "ordered_arguments",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "named_arguments",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "define_from_function",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "conditional_definitions",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "defined_null",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dynamic_scalar_names",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dynamic_nonidentifier_names",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dynamic_lookup_global",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "leading_separator_lookup",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_snapshot_input",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_snapshot_output",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "recursive_reads",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "finally_definition",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "caught_undefined",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "caught_name_type_errors",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "caught_class_name_error",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "builtin_registry",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "builtin_namespace_shadow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "string_snapshot",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "magic_values",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "constant_array_gc",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "warning_duplicate_const",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "warning_duplicate_define",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "warning_builtin_duplicate",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "warning_case_insensitive",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "warning_null_name",
+    "kind": "diagnostic_output",
+    "exit": 0
+  },
+  {
+    "name": "binary_names",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "fatal_undefined_bare",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "fatal_undefined_dynamic",
+    "kind": "diagnostic_output",
+    "exit": 255
+  },
+  {
+    "name": "fatal_undefined_namespace",
+    "kind": "diagnostic_output",
+    "exit": 255
+  }
+]

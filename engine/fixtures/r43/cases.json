@@ -1,0 +1,40 @@
+{
+  "php_official_target": "8.4.27",
+  "php_local_auxiliary_only": "8.4.24",
+  "array_modes": [
+    "contiguous",
+    "segmented"
+  ],
+  "cases": [
+    {
+      "file": "basic_arrow.php",
+      "expected_file": "basic_arrow.expected",
+      "source_sha256": "1fe73ecfcc8f4e9e0541e769461199eff7b5e2649d387198252f06b66de53ce2",
+      "expected_sha256": "17dc16b1e90f0fcd6f100da5ef021d6c117123bb259aee4ba3872f66904e9bd0"
+    },
+    {
+      "file": "factory_arrow.php",
+      "expected_file": "factory_arrow.expected",
+      "source_sha256": "1f4a00d332a48188250e29544aa44afeb48acb6dca760f208f569ab5465b8396",
+      "expected_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+    },
+    {
+      "file": "increment_arrow.php",
+      "expected_file": "increment_arrow.expected",
+      "source_sha256": "6a7d43a9ee2b65b7c47f44abf57272fe892eb665d3ab25f5e1c8ae99d9163a50",
+      "expected_sha256": "9b871512327c09ce91dd649b3f96a63b7408ef267c8cc5710114e629730cb61f"
+    },
+    {
+      "file": "snapshot_arrow.php",
+      "expected_file": "snapshot_arrow.expected",
+      "source_sha256": "d03b0ad49d3fcaa09e0663777c1a5e06e24dab2f01738206b72f49ee774967b3",
+      "expected_sha256": "ec9c3833d2daef77604a3cfc097bbc5e919e4c96e8fd13bc34fdf0a2e4474e79"
+    },
+    {
+      "file": "static_closure.php",
+      "expected_file": "static_closure.expected",
+      "source_sha256": "3d471abd2c8c7dc2ddaf75ae4845bc9a0f33e1887aa1c76df15c02627920b55a",
+      "expected_sha256": "a88a7902cb4ef697ba0b6759c50e8c10297ff58f942243de19b984841bfe1f73"
+    }
+  ]
+}

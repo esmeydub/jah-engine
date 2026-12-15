@@ -1,0 +1,2 @@
+
+Fatal error: Cannot use string as default value for parameter $a of type int in {{FILE}} on line 2

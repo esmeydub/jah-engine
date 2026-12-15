@@ -1,0 +1,8 @@
+object(A)#1 (2) {
+  ["n":"A":private]=>
+  uninitialized(int)
+  ["p":protected]=>
+  string(1) "z"
+  ["x"]=>
+  NULL
+}

@@ -1,0 +1,1 @@
+<?php $n=2; $a=function() use(&$n){$n=$n+3;}; $b=function() use(&$n){return $n;}; $a(); echo $b(); echo $n;

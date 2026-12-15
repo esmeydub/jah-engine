@@ -1,0 +1,214 @@
+{
+  "positive": {
+    "byvalue_after_ref_now_admitted": ["$a=[1,2];foreach($a as &$v){}foreach($a as $v){}", ""],
+    "basic_last": [
+      "$a=[1,2,3];foreach($a as &$v){$v+=10;}$v=99;echo $a[0],\":\",$a[1],\":\",$a[2];",
+      "11:12:99"
+    ],
+    "prior_copy": [
+      "$a=[1,2];$b=$a;foreach($a as &$v){$v+=10;}echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1];",
+      "11:12:1:2"
+    ],
+    "prior_active": [
+      "$a=[1,2];$r=&$a[0];$b=$a;foreach($a as &$v){$v+=10;}echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1],\":\",$r;",
+      "11:12:11:2:11"
+    ],
+    "prior_singleton": [
+      "$a=[1,2];$r=&$a[0];unset($r);$b=$a;foreach($a as &$v){$v+=10;}echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1];",
+      "11:12:1:2"
+    ],
+    "post_active": [
+      "$a=[1,2];foreach($a as &$v){}$b=$a;$b[0]=8;$b[1]=9;echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1];",
+      "1:9:8:9"
+    ],
+    "post_unset": [
+      "$a=[1,2];foreach($a as &$v){}unset($v);$b=$a;$b[0]=8;$b[1]=9;echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1];",
+      "1:2:8:9"
+    ],
+    "post_rebind": [
+      "$a=[1,2];foreach($a as &$v){}$x=7;$v=&$x;$b=$a;$b[1]=9;$v=8;echo $a[1],\":\",$b[1],\":\",$x;",
+      "2:9:8"
+    ],
+    "empty_scalar": [
+      "$a=[];$v=7;$k=8;foreach($a as $k=>&$v){$v=99;}echo $v,\":\",$k;",
+      "7:8"
+    ],
+    "empty_alias": [
+      "$x=5;$v=&$x;$a=[];foreach($a as &$v){$v=99;}$v=9;echo $x,\":\",$v;",
+      "9:9"
+    ],
+    "ordered_keys": [
+      "$a=[\"z\"=>2,-4=>3,\"01\"=>4,8=>5];foreach($a as $k=>&$v){echo $k,\":\",$v,\";\";$v++;}unset($v);$a[]=9;echo $a[9];",
+      "z:2;-4:3;01:4;8:5;9"
+    ],
+    "binary_keys": [
+      "$a=[\"k\\0\\xff\"=>1,-2=>2,\"01\"=>3];$s=0;foreach($a as $k=>&$v){if($k===\"k\\0\\xff\"){$v+=5;$s++;}else{$v+=10;}}echo $s,\":\",$a[\"k\\0\\xff\"],\":\",$a[-2],\":\",$a[\"01\"];",
+      "1:6:12:13"
+    ],
+    "continue_break": [
+      "$a=[1,2,3,4,5];foreach($a as &$v){if($v===2){continue;}if($v===4){break;}$v+=10;}$v=99;echo $a[0],\":\",$a[1],\":\",$a[2],\":\",$a[3],\":\",$a[4];",
+      "11:2:13:99:5"
+    ],
+    "continue_two_local": [
+      "$a=[1,2];foreach($a as &$v){while(true){$v+=1;continue 2;}}echo $a[0],\":\",$a[1];",
+      "2:3"
+    ],
+    "break_two_local": [
+      "$a=[1,2];foreach($a as &$v){while(true){$v+=1;break 2;}}$v=7;echo $a[0],\":\",$a[1];",
+      "7:2"
+    ],
+    "reentry": [
+      "$a=[1,2];for($i=0;$i<3;$i++){foreach($a as &$v){$v++;}}echo $a[0],\":\",$a[1];",
+      "4:5"
+    ],
+    "unset_inside": [
+      "$a=[1,2];foreach($a as &$v){$v++;unset($v);}$b=$a;$b[1]=9;echo $a[0],\":\",$a[1],\":\",$b[1];",
+      "2:3:9"
+    ],
+    "rebind_inside": [
+      "$a=[1,2];$x=50;foreach($a as &$v){$v++;$v=&$x;$v+=2;}echo $a[0],\":\",$a[1],\":\",$x;",
+      "2:3:54"
+    ],
+    "shared_cell": [
+      "$a=[1,2];$r=5;$a[0]=&$r;$a[1]=&$r;foreach($a as &$v){$v++;}echo $a[0],\":\",$a[1],\":\",$r;",
+      "7:7:7"
+    ],
+    "key_existing_alias": [
+      "$a=[10,20];$k=&$a[0];foreach($a as $k=>&$v){$v+=5;}echo $a[0],\":\",$a[1],\":\",$k;",
+      "1:25:1"
+    ],
+    "root_read": [
+      "$a=[1,2];$sum=0;foreach($a as $k=>&$v){$sum+=$a[$k];$v+=1;}echo $sum,\":\",count($a),\":\",$a[1];",
+      "3:2:3"
+    ],
+    "early_return": [
+      "function f($a){foreach($a as &$v){$v+=10;return $v;}return 0;}$a=[1,2];echo f($a),\":\",$a[0];",
+      "11:1"
+    ],
+    "array_return": [
+      "function f($a){foreach($a as &$v){$v+=10;break;}return $a;}$a=[1,2];$b=f($a);$c=$b;$c[0]=9;echo $a[0],\":\",$b[0],\":\",$c[0];",
+      "1:11:9"
+    ],
+    "array_return_inside": [
+      "function f($a){foreach($a as &$v){$v+=10;return $a;}return $a;}$a=[1,2];$b=f($a);$c=$b;$c[0]=9;echo $a[0],\":\",$b[0],\":\",$c[0];",
+      "1:11:9"
+    ],
+    "after_loop_call": [
+      "function inc(&$x){$x++;return $x;}$a=[1,2];$v=0;foreach($a as &$v){}echo inc($v),\":\",$a[1];",
+      "3:3"
+    ],
+    "nested_cross": [
+      "$n=[[1]];$r=&$n[0][0];$a=[2,3];foreach($a as &$v){$v+=$r;}$r=7;echo $n[0][0],\":\",$a[0],\":\",$a[1];",
+      "7:3:4"
+    ],
+    "gc_churn": [
+      "$a=[0];for($i=0;$i<4200;$i++){$a=[$i];foreach($a as &$v){}unset($v);}echo $a[0];",
+      "4199"
+    ],
+    "gc_retained": [
+      "$b=[0];$a=[7,8];$r=&$a[0];for($i=0;$i<4200;$i++){$b=[$i];foreach($b as &$v){}unset($v);}$r=9;echo $a[0],\":\",$b[0];",
+      "9:4199"
+    ],
+    "multiblock_prior": [
+      "$a=[];for($i=0;$i<520;$i++){$a[]=$i;}$b=$a;foreach($a as &$v){$v+=1;}$v=999;echo $a[0],\":\",$a[256],\":\",$a[519],\":\",$b[0],\":\",$b[256],\":\",$b[519];",
+      "1:257:999:0:256:519"
+    ],
+    "multiblock_active": [
+      "$a=[];for($i=0;$i<520;$i++){$a[]=$i;}$r=&$a[256];$b=$a;foreach($a as &$v){$v++;}unset($v);echo $a[0],\":\",$b[0],\":\",$a[256],\":\",$b[256],\":\",$r;",
+      "1:0:257:257:257"
+    ],
+    "recursive_after_loop": [
+      "function f($n){$a=[$n];foreach($a as &$v){$v++;}unset($v);if($n>0){return $a[0]+f($n-1);}return $a[0];}echo f(3);",
+      "10"
+    ],
+    "empty_after_active": [
+      "$a=[1];$b=[];foreach($a as &$v){}foreach($b as &$v){}$v=9;echo $a[0];",
+      "9"
+    ],
+    "root_release_after_loop": [
+      "$a=[1,2];$v=0;foreach($a as &$v){}unset($a);$v=7;echo $v;",
+      "7"
+    ],
+    "entry_limit_exact": [
+      "$a=[];for($i=0;$i<4096;$i++){$a[]=$i;}foreach($a as &$v){$v++;}echo count($a),\":\",$a[4095];",
+      "4096:4096"
+    ],
+    "multi_pass": [
+      "$a=[1,2];foreach($a as &$v){$v++;}unset($v);foreach($a as &$x){$x+=3;}echo $a[0],\":\",$a[1];",
+      "5:6"
+    ],
+    "byvalue_control": [
+      "$a=[1,2];$b=$a;foreach($a as $k=>$v){$a[$k]=9;echo $v;}echo \":\",$b[0],\":\",$a[0];",
+      "12:1:9"
+    ],
+    "flat_control": [
+      "$a=[1,2];$r=&$a[0];$b=$a;$b[0]=8;echo $a[0],\":\",$r;",
+      "8:8"
+    ],
+    "budget_both_inside": [
+      "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<7795;$i++){f();}echo $i;",
+      "7795"
+    ]
+  },
+  "negative": {
+    "temporary": "foreach([1,2] as &$v){}",
+    "scalar_root": "$a=1;foreach($a as &$v){}",
+    "table_root_cell": "$a=[1];$t=&$a;foreach($t as &$v){}",
+    "nested_parent": "$a=[[1]];$r=&$a[0][0];foreach($a as &$v){}",
+    "root_value_overlap": "$a=[1];foreach($a as &$a){}",
+    "root_key_overlap": "$a=[1];foreach($a as $a=>&$v){}",
+    "key_value_overlap": "$a=[1];foreach($a as $v=>&$v){}",
+    "reference_key": "$a=[1];foreach($a as &$k=>&$v){}",
+    "append": "$a=[1];foreach($a as &$v){$a[]=2;}",
+    "unset_entry": "$a=[1];foreach($a as &$v){unset($a[0]);}",
+    "reassign_root": "$a=[1];foreach($a as &$v){$a=1;}",
+    "copy_root": "$a=[1];foreach($a as &$v){$b=$a;}",
+    "alias_root": "$a=[1];foreach($a as &$v){$r=&$a;}",
+    "root_unset": "$a=[1];foreach($a as &$v){unset($a);}",
+    "nested_iterator": "$a=[1];foreach($a as &$v){foreach($a as &$x){}}",
+    "call_inside": "function f($x){return $x;}$a=[1];foreach($a as &$v){f($v);}",
+    "outward_break": "$a=[1];while(true){foreach($a as &$v){break 2;}break;}",
+    "outward_continue": "$a=[1];$i=0;while($i<1){$i++;foreach($a as &$v){continue 2;}}",
+    "byvalue_structural_after_ref": "$a=[1,2];foreach($a as &$v){}foreach($a as $v){$a[]=3;}",
+    "undefined_after_empty": "$a=[];foreach($a as &$v){}echo $v;",
+    "table_payload": "$a=[1];foreach($a as &$v){$v=[2];}",
+    "unreachable_structural": "$a=[1];if(false){foreach($a as &$v){$a[]=2;}}",
+    "uncalled_structural": "function f(){$a=[1];foreach($a as &$v){unset($a);}}$a=[1];foreach($a as &$v){}"
+  },
+  "runtime": {
+    "too_many_entries": [
+      "$a=[];for($i=0;$i<4097;$i++){$a[]=$i;}foreach($a as &$v){}",
+      "execution error: ResourceLimit"
+    ],
+    "too_long_key": [
+      "$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}",
+      "execution error: ResourceLimit"
+    ],
+    "budget_both_outside": [
+      "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<8034;$i++){f();}echo $i;",
+      "execution error: ResourceLimit"
+    ]
+  },
+  "mode_boundaries": {
+    "contiguous": {
+      "inside": [
+        "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<8033;$i++){f();}echo $i;",
+        "8033"
+      ],
+      "outside": [
+        "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<8034;$i++){f();}echo $i;",
+        "execution error: ResourceLimit"
+      ]
+    },
+    "segmented": {
+      "inside": [
+        "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<7795;$i++){f();}echo $i;",
+        "7795"
+      ],
+      "outside": [
+        "function f(){$a=[\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"=>1];foreach($a as &$v){}return 1;}for($i=0;$i<7796;$i++){f();}echo $i;",
+        "execution error: ResourceLimit"
+      ]
+    }
+  }
+}

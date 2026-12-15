@@ -1,0 +1,1 @@
+<?php $x=12; $f=function($n) use($x){return fn($z)=>$x+$n+$z;}; $g=$f(10); echo $g(20);

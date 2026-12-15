@@ -1,0 +1,13 @@
+#![forbid(unsafe_code)]
+use php_rust_engine::{compiler::{compile,DEFAULT_LIMITS,OUTPUT_LIMIT},execution::{ArrayMode,Error,Instruction,execute},Value};
+fn run(s:&[u8],mode:ArrayMode)->Result<(Value,Vec<u8>),Error>{compile(s,DEFAULT_LIMITS).unwrap().run_with_array_mode(DEFAULT_LIMITS,OUTPUT_LIMIT,mode)}
+#[test] fn short_circuit_errors(){for m in [ArrayMode::Contiguous,ArrayMode::Segmented]{assert!(matches!(run(b"<?php return false && (1/0);",m).unwrap().0,Value::Bool(false)));assert!(matches!(run(b"<?php return true || $missing;",m).unwrap().0,Value::Bool(true)));assert_eq!(run(b"<?php return true && (1/0);",m).unwrap_err(),Error::DivisionByZero);}}
+#[test] fn short_circuit_effects(){let (v,o)=run(b"<?php function f($v){echo $v;return $v;} $a=f(0)&&f(2);$b=f(1)||f(3);return $a||$b;",ArrayMode::Contiguous).unwrap();assert!(matches!(v,Value::Bool(true)));assert_eq!(o.as_slice(),b"01");}
+#[test] fn precedence_and_truth(){let (v,o)=run(b"<?php echo ![1],![],!'0',!!'00',true||false&&false;return !(1<2)||2*3>=6&&3!==3.0;",ArrayMode::Segmented).unwrap();assert!(matches!(v,Value::Bool(true)));assert_eq!(o.as_slice(),b"1111");}
+#[test] fn comparison_edges(){let (v,o)=run(b"<?php echo 3>2,3>=3,3<=3,3.5>3,2!==2.0;return 9223372036854775807>9223372036854775806;",ArrayMode::Contiguous).unwrap();assert!(matches!(v,Value::Bool(true)));assert_eq!(o.as_slice(),b"11111");}
+#[test] fn for_continue_and_break(){let (v,o)=run(b"<?php $s=0;for($i=0;$i<10;$i=$i+1){if($i===2){continue;}if($i===5){break;}$s=$s+$i;}echo $i;return $s;",ArrayMode::Contiguous).unwrap();assert!(matches!(v,Value::Int(8)));assert_eq!(o.as_slice(),b"5");}
+#[test] fn empty_for_clauses(){let (v,_)=run(b"<?php $i=0;for(;;){$i=$i+1;if($i>=3){break;}}return $i;",ArrayMode::Contiguous).unwrap();assert!(matches!(v,Value::Int(3)));}
+#[test] fn nested_loop_control(){let (v,_)=run(b"<?php $s=0;for($i=0;$i<3;$i=$i+1){foreach([1,2,3] as $x){if($x===2){continue;}$s=$s+$x;}}return $s;",ArrayMode::Segmented).unwrap();assert!(matches!(v,Value::Int(12)));}
+#[test] fn invalid_and_budget(){for s in [b"<?php for($i=0,;;){}".as_slice(),b"<?php for(;;$a[]++){}",b"<?php return 1<=2>0;",b"<?php return false && @;",b"<?php return 1<=>2<=>3;"]{assert!(compile(s,DEFAULT_LIMITS).is_err());}let mut l=DEFAULT_LIMITS;l.steps=25;assert_eq!(compile(b"<?php for(;;){}",l).unwrap().run(l,10).unwrap_err(),Error::StepLimit);assert_eq!(execute(&[Instruction::Truth{dst:1,src:0,negate:false}],1,l).unwrap_err(),Error::InvalidSlot);}
+
+#[test] fn spaceship_supported(){for m in [ArrayMode::Contiguous,ArrayMode::Segmented]{assert!(matches!(run(b"<?php return 1<=>2;",m).unwrap().0,Value::Int(-1)));}}

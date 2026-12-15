@@ -1,0 +1,237 @@
+[
+  {
+    "name": "mixed_values",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "mixed_default_scalar",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_copy_on_write",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "object_identity",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "class_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "intersection_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "class_interface_union",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dnf_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nullable_array",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nullable_object",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "literal_booleans",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "union_exact_preference",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "union_weak_coercion",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "union_int_string",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "variadic_array",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "variadic_dnf",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_parameters",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_dnf_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "namespace_alias_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "fully_qualified_parameter",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "class_contravariance",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "mixed_contravariance",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "union_contravariance",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "dnf_contravariance",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "iterable_array",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "callable_existing_forms",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "caught_type_errors",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "unresolved_class_rejection",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "default_scalar_promotion",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "scalar_instance_general",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "reject_void_parameter",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_never_parameter",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_static_parameter",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_nullable_mixed",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_mixed_union",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_duplicate_union",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_true_false_union",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_object_class_union",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_scalar_intersection",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_default_object",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_default_union",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_mixed_narrowing",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_union_narrowing",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_class_narrowing",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_qualified_builtin",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "reject_self_intersection",
+    "kind": "declaration_error",
+    "exit": 255
+  },
+  {
+    "name": "parameter_object_gc",
+    "kind": "positive",
+    "exit": 0
+  }
+]

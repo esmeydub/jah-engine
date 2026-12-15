@@ -1,0 +1,1 @@
+<?php $inc=function($n) { return $n + 1; }; echo call_user_func_array($inc, [41]);

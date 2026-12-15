@@ -1,0 +1,22 @@
+[
+  {
+    "name": "array_predicates",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "property_predicates",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "string_predicates",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "numeric_byte_predicates",
+    "kind": "positive",
+    "exit": 0
+  }
+]

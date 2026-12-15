@@ -1,0 +1,5 @@
+case	category
+array_predicates	native_read_only
+property_predicates	native_read_only
+string_predicates	native_read_only
+numeric_byte_predicates	native_read_only

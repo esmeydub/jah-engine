@@ -1,0 +1,3 @@
+define(): Argument #1 ($constant_name) must be of type string, array given
+defined(): Argument #1 ($constant_name) must be of type string, array given
+constant(): Argument #1 ($name) must be of type string, array given

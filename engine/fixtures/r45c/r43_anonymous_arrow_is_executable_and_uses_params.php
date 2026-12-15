@@ -1,0 +1,1 @@
+<?php $f=fn($x)=>$x*2; echo $f(21); echo get_class($f);

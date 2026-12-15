@@ -1,0 +1,1 @@
+<?php function make($n) { return fn($x)=>$n+$x; } $f=make(10); echo $f(32);

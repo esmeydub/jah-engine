@@ -1,0 +1,67 @@
+[
+  {
+    "name": "global_positional",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "global_named",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "empty_and_null",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "static_override",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "instance_override",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "invoke_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "closure_capture_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "arrow_nested_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "receiver_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "capture_reference_defaults",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "evaluation_order",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "default_storage_isolation",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "typed_global_defaults",
+    "kind": "positive",
+    "exit": 0
+  }
+]

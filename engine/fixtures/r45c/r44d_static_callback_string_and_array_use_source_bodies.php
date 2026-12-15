@@ -1,0 +1,1 @@
+<?php class Compute { public static function double($x) { return $x * 2; } } echo call_user_func('Compute::double', 8); echo call_user_func(['Compute', 'double'], 9); echo call_user_func_array('Compute::double', [7]);

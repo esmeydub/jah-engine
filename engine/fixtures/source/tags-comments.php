@@ -1,0 +1,3 @@
+A<?php // comment ?>
+B<?php #comment?>
+C<?php /* ?> */ echo "?>"; ?>D

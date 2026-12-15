@@ -1,0 +1,37 @@
+[
+  {
+    "name": "active_alias_cow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "argument_scalar_snapshot",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "argument_table_snapshot",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "argument_reference_update",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nested_reference",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "root_reference_cleanup",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "call_return",
+    "kind": "positive",
+    "exit": 0
+  }
+]

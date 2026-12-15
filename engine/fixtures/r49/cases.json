@@ -1,0 +1,82 @@
+[
+  {
+    "name": "scalars",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "return_scalars",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "nested_tables",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "keys_and_binary",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_cow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "key_unset",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "objects",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "cycles",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "visibility",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "flag_coercion",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "named_order",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "argument_snapshot",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "callable_inventory",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "flag_errors",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "method_scalar",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_reference",
+    "kind": "positive",
+    "exit": 0
+  }
+]

@@ -1,0 +1,1 @@
+<?php class A { function f() { $f=function(){return 1;}; return $f(); } } $a=new A(); echo $a->f();

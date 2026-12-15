@@ -1,0 +1,252 @@
+[
+  {
+    "name": "r39_argument_array",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r39_callback_forms",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r39_nested_callbacks",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r40_methods_forwarding",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r40_named_forwarding",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r41_anonymous_function_is_a_callable_object",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r41_lexical_capture_is_reinitialized_from_the_original_snapshot_each_call",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r41_independent_closures_do_not_alias_environments",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r41_closure_dispatch_supports_call_user_func_array",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r41_method_local_closure_can_be_created_and_invoked",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_reference_capture_updates_outer_variable",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_reference_capture_survives_creator_frame_exit",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_two_closures_share_a_single_lexical_cell",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_by_value_and_by_reference_captures_remain_independent",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_call_user_func_array_keeps_reference_capture_live",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_reference_closure_is_callable_as_an_object",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r42_ordinary_invokable_object_is_callable",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_anonymous_arrow_is_executable_and_uses_params",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_implicit_capture_is_snapshot_at_creation",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_arrow_capture_does_not_persist_local_mutations",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_shadowing_parameters_prevents_capture",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_arrow_outlives_creator_frame",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_captures_are_preserved_as_array_reads",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_arrow_is_callable_through_array_dispatch",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r43_static_arrow_and_static_anonymous_closures_use_existing_runtime",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_nested_arrow_creates_an_executable_closure",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_transitive_capture_from_grandparent_frame",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_transitive_capture_across_three_nested_arrow_frames",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_parameters_shadow_their_ancestors_at_each_level",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_transitive_capture_takes_a_snapshot_at_arrow_creation",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_arrow_can_return_an_explicit_use_closure",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_arrow_to_explicit_use_ref_is_an_isolated_cell",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_regular_closure_can_return_an_arrow_with_lexical_capture",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44_anonymous_function_inside_arrow_without_use_is_independent",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44d_static_callback_string_and_array_use_source_bodies",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44d_inherited_static_callback_resolves_declaring_body",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44d_effective_static_override_uses_descendant_declaration",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r44d_instance_invoke_is_valid_class_metadata_and_callable",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_anonymous_closure_bound_to_original_receiver_after_method_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_arrow_closure_bound_to_original_receiver_after_method_return",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_bound_receiver_is_live_when_original_variable_is_unset",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_arrow_carries_receiver_through_three_nested_closures",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_explicit_use_closure_in_a_method_captures_receiver_and_scalar",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_method_returns_closure_through_an_outer_closure",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_static_closures_inside_method_remain_receiverless",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_two_bound_closures_preserve_distinct_object_identities",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45_callable_dispatch_reuses_bound_receiver_and_heap_captures",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45c_captured_receiver_observes_later_property_mutation",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45c_named_array_dispatch_preserves_receiver_and_parameter_slots",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "r45c_captured_receiver_survives_heap_pressure_after_creator_exits",
+    "kind": "positive",
+    "exit": 0
+  }
+]

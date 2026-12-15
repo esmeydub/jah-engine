@@ -1,0 +1,1 @@
+<?php class Invokable { public function __invoke($n) { return $n + 4; } } $x=new Invokable(); echo is_callable($x); echo $x(6);

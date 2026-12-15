@@ -1,0 +1,1 @@
+Declaration of B::f($x, $y) must be compatible with A::f($x)

@@ -1,0 +1,1 @@
+<?php function render($flag){if($flag){?>yes<?php }else{?>no<?php }return 4;}$v=render(false);echo ":",$v ?>done

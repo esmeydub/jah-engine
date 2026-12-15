@@ -1,0 +1,1 @@
+<?php function make($n) { return function($x) use($n) { $n=$n+1; return $n+$x; }; } $a=make(1); $b=make(10); echo $a(1); echo $a(1); echo $b(1);

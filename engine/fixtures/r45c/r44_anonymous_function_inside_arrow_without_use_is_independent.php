@@ -1,0 +1,1 @@
+<?php $f=fn()=>function(){return 42;}; $g=$f(); echo $g();

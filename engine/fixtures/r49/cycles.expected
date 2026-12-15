@@ -1,0 +1,23 @@
+Array
+(
+    [0] => stdClass Object
+        (
+            [next] => stdClass Object
+                (
+                    [prev] => stdClass Object
+ *RECURSION*
+                )
+
+        )
+
+    [1] => stdClass Object
+        (
+            [next] => stdClass Object
+                (
+                    [prev] => stdClass Object
+ *RECURSION*
+                )
+
+        )
+
+)

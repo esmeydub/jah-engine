@@ -1,0 +1,6 @@
+
+Fatal error: Uncaught TypeError: Box47::{closure:Box47::make():2}(): Return value must be of type int, array returned in {{FILE}}:2
+Stack trace:
+#0 {{FILE}}(2): Box47->{closure:Box47::make():2}()
+#1 {main}
+  thrown in {{FILE}} on line 2

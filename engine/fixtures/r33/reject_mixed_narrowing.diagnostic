@@ -1,0 +1,1 @@
+Declaration of Child::accept(bool $value): void must be compatible with Base::accept(mixed $value): void

@@ -1,0 +1,6 @@
+
+Fatal error: Uncaught Error: Undefined constant "NO_DYN" in {{FILE}}:2
+Stack trace:
+#0 {{FILE}}(2): constant('NO_DYN')
+#1 {main}
+  thrown in {{FILE}} on line 2

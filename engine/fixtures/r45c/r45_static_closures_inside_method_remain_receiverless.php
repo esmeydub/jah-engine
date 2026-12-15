@@ -1,0 +1,1 @@
+<?php class Box { public function make() { return static fn()=>42; } } $o=new Box(); $f=$o->make(); echo $f();

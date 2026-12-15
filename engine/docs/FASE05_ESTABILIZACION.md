@@ -1,0 +1,9 @@
+# Fase 05: estabilización 0.3.1 (candidata)
+
+Entrada: 0.3.0 validada (21 tests por perfil, 2 compile-fail, 3 fixtures diferenciales, 924 mediciones). Value permanece en 16 B; slots_growth/slots_reserved de 262144 elementos: 1.73412/1.73745 ms contra 0.82964/0.83424 ms de 0.1.0 en la misma sesión. No se ha aislado causalidad: código de reserva, ABI, inlining y drop glue son posibles contribuyentes.
+
+Cambio: ruta caliente de PackedValues::push con límite lógico explícito y crecimiento separado en una función fría. Conserva Vec, tamaño de Value, devolución del propietario al fallar y política de crecimiento. Se permite inlining de accesores y push. La reserva de capacidad no se omite al agotar el buffer. Se reemplaza fetch_update obsoleto por CAS comprobado sin wrap. No se toca el almacenamiento de arreglos ni se introducen optimizaciones DataCore segmentadas.
+
+Pruebas: 23 por perfil, 2 compile-fail, 3 fixtures previos. Candidata debe compilar sin warnings, con -Dunsafe-code, sin dependencias externas. Comparación emparejada 0.3.0/0.3.1: tres sesiones de cada benchmark (F04 y COW), 882 registros, más 84 del lifecycle (966 en total). Gate propuesto: mediana de ratios de medianas por sesión <= 0.90 para slots_growth y slots_reserved a 65536 y 262144 elementos. No se permite > 1.15 para bytes_growth, bytes_reserved y COW write de esos tamaños. COW read/exclusive (duraciones muy pequeñas), 4096 elementos y lifecycle son descriptivos. No se exige superar 0.1.0 todavía; su referencia histórica no se usa como gate. Gate no prueba causalidad ni rendimiento general. El instalador conserva 0.3.0 si el gate o pruebas fallan.
+
+Límites: GC explícito, no destructores, no paridad PHP, sin FFI, sin intérprete, presupuesto global pendiente. El candidato no se ha compilado en el entorno de preparación por ausencia de toolchain. No se publica si fallan condiciones en la máquina de destino.

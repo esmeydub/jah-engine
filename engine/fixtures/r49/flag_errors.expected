@@ -1,0 +1,1 @@
+before|print_r(): Argument #2 ($return) must be of type bool, array given|print_r(): Argument #2 ($return) must be of type bool, stdClass given|after

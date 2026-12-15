@@ -1,0 +1,8 @@
+int(6)
+bool(true)
+int(7)
+bool(false)
+bool(true)
+Cannot access private property Vault::$x
+Cannot access protected property Child::$y
+7

@@ -1,0 +1,1 @@
+<?php class BaseCall { public static function run($x) { return $x + 1; } } class ChildCall extends BaseCall {} echo call_user_func('ChildCall::run', 5); echo call_user_func_array(['ChildCall','run'], [8]);

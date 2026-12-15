@@ -1,0 +1,17 @@
+[
+  {
+    "name": "dynamic_functions",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "callback_forwarding",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "callback_nested",
+    "kind": "positive",
+    "exit": 0
+  }
+]

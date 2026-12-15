@@ -1,0 +1,5 @@
+before
+Fatal error: Uncaught Error: Undefined constant "NO_BARE" in {{FILE}}:3
+Stack trace:
+#0 {main}
+  thrown in {{FILE}} on line 3

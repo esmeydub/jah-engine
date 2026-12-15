@@ -1,0 +1,26 @@
+# Fase 07 — 0.55.0: topología de referencias y preparación de COW semántico
+
+Base estable 0.54.0, publicada en `results/phase07-control-flow.59NPU2u4`.
+
+## Alcance implementado (núcleo de investigación, no nuevas construcciones PHP)
+
+- `lifecycle/reference_topology.rs`: inventario explícito de referencias alcanzables desde raíces registradas y ubicaciones raíz prestadas. Cuenta ocurrencias por categoría (raíz, propiedad, elemento, payload), no copias de ReferenceId ni contadores de Rc.
+- Una tabla lógica de arreglo se recorre una vez; dos directorios distintos cuentan sus posiciones por separado aunque compartan físicamente un bloque. Los objetos y celdas se recorren una vez, después de contar sus ocurrencias entrantes. Los ciclos terminan por identidad.
+- `array.rs`: identidad privada y prestada de tabla, sin aumentar tamaño de Value/PhpArray/Storage, sin identificador persistente ni incremento de contador de propiedad. `std::ptr::eq` y `std::ptr::hash` son operaciones seguras de identidad de referencias válidas; no se almacena ni desreferencia ningún puntero crudo. Las identidades prestadas no escapan al informe.
+- `Heap::reference_topology`: sin mutación, GC, callbacks, duplicación de tablas ni integración en hot path. El informe no mantiene vivas las identidades y es una observación de una instantánea, no un permiso de escritura.
+- `Heap::preview_array_reference_copy`: para una tabla alcanzable identifica posiciones de referencia que son múltiples, autorreferentes directas o candidatas a desvinculación por enlace alcanzable único. No modifica ni duplica ninguna tabla. `None` significa tabla no observada. No utilizar este resultado como autorización de COW.
+- Presupuesto lógico separado por llamada, limitado también por `Heap::work_limit`: cobro de toda la extensión de slots, raíces externas (incluso repetidas), valores programados para recorrer y posiciones inspeccionadas en el preview. Reservas comprobadas mediante `try_reserve`; no hay garantía de límite de bytes de RAM global ni de CPU por operación hash. Un fallo no produce informe parcial ni mutación. Los conteos están acotados por el presupuesto. No se añaden dependencias ni código unsafe.
+
+## Correspondencia con Zend 8.4.27
+
+`Zend/zend_hash.c`, `zend_array_dup_value`: durante duplicación de tabla, si una entrada es una referencia con contador 1, se copia su payload en lugar de la referencia, excepto si el payload es el arreglo fuente mismo. En el motor segmentado no basta duplicar el bloque modificado: la decisión semántica pertenece a la tabla lógica entera. El corpus incluye separación por modificación de una posición distante mientras la referencia está activa o después de eliminar el vínculo externo.
+
+## Límites y próximos contratos obligatorios
+
+El inventario no es el contador de referencias de Zend. El llamador debe enumerar raíces independientes, no préstamos interiores ni scratch temporaries. Se deduplican préstamos repetidos de una misma raíz; dos raíces distintas se cuentan por separado. Quedan por reconciliar las referencias en temporales de la VM, los nodos no alcanzables aún no recogidos, destrucción inmediata y ciclos pendientes de GC. Una referencia con un enlace alcanzable no necesariamente tiene refcount 1 en PHP. Dos programas de oráculo demuestran la diferencia: con GC desactivado, un ciclo inalcanzable conserva un enlace; al ejecutar gc_collect_cycles() antes de separar el arreglo, se elimina ese enlace y cambia el resultado observable. La clasificación del preview es diagnóstica y nunca se usa para mutar. No se ha integrado el inventario en ejecución normal. No se modifica `compiler.rs`, `execution.rs`, el despacho numérico, las rutas exclusivas ni el algoritmo de COW o GC. El soporte de referencias a elementos en PHP sigue explícitamente rechazado. La fase 07 sigue pendiente.
+
+Ruta posterior: definir eventos de creación/transferencia/destrucción de enlaces semánticos y distinguir registros de variables, parámetros y temporales; resolver el estado de nodos no alcanzables y la semántica de finalización; aplicar COW de referencias a nivel de tabla antes de cualquier separación física (incluidos bloques compartidos); integrar lectura, escritura, unset, comparación, foreach y parámetros por referencia con pruebas diferenciales. No convertir un escaneo global por escritura en solución de rendimiento.
+
+## Validación
+
+12 contratos internos nuevos (incluyen ambos modos de arreglo, tabla compartida, directorios distintos con bloque común, alias activo/singular, objetos, ciclo directo, stale/cross-heap, presupuesto exacto y ausencia de GC/finalización). 18 programas de oráculo PHP con salida exacta, incluyendo enlaces vivos, desvinculación, rebind, referencias a propiedades, parámetros, rutas anidadas y separación en otra posición. Son pruebas de la referencia oficial solamente, no pruebas diferenciales de referencias a elementos en Rust. En preparación se verificó el oráculo con PHP auxiliar 8.4.24; el instalador lo ejecuta en PHP 8.4.27 oficial exacto. Compilación Rust no realizada en preparación. Conservadas todas las suites y protocolos obligatorios anteriores; sin benchmark nuevo de ejecución PHP puesto que la funcionalidad no se integra en la VM. No se toca PHP del sistema. Publicación sólo tras aprobar todas las pruebas y puertas de regresión.

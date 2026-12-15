@@ -1,0 +1,1 @@
+<?php $n=10; $f=function() use(&$n) { $n=$n+5; return $n; }; echo $f(); echo $n;

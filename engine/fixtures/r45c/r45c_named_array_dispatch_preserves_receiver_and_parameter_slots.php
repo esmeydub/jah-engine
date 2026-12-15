@@ -1,0 +1,1 @@
+<?php class Box { public $v=40; public function make() { return fn($x)=>$this->v+$x; } } $o=new Box(); $f=$o->make(); echo call_user_func_array($f,['x'=>2]);

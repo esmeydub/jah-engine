@@ -1,0 +1,16 @@
+Array
+(
+    [0] => stdClass Object
+        (
+            [x] => 7
+            [y] => hello
+        )
+
+    [1] => stdClass Object
+        (
+            [x] => 7
+            [y] => hello
+        )
+
+)
+9

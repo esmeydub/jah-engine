@@ -1,0 +1,20 @@
+Array
+(
+    [0] => 10
+    [inner] => Array
+        (
+            [0] => 2
+            [key] => Array
+                (
+                    [0] => 3
+                )
+
+        )
+
+    [empty] => Array
+        (
+        )
+
+    [false] => 
+    [null] => 
+)

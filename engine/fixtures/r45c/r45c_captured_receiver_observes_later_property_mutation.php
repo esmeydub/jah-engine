@@ -1,0 +1,1 @@
+<?php class Box { public $v=1; public function make() { return fn()=>$this->v; } } $o=new Box(); $f=$o->make(); $o->v=42; echo $f();

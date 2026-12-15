@@ -1,0 +1,16 @@
+NULL:null
+boolean:0
+boolean:1
+integer:-9223372036854775808
+integer:9223372036854775807
+double:0000000000000000
+double:8000000000000000
+double:3ff8000000000000
+double:7ff0000000000000
+double:fff0000000000000
+string:6:00ff41800042
+string:6:00ff5a800042
+string:0:
+integer:7
+boolean:1
+integer:9

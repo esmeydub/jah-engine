@@ -1,0 +1,153 @@
+{
+  "positive": {
+    "required_active": [
+      "function f(&$a){$a[0]+=10;$a[]=100;return $a;}$a=[50,20];$r=&$a[0];$b=f($a);$b[0]=90;echo $a[0],\":\",$b[0],\":\",$r,\":\",count($b);",
+      "90:90:90:3"
+    ],
+    "required_single": [
+      "function f(&$a){$a[0]+=10;$a[]=100;return $a;}$a=[50,20];$r=&$a[0];unset($r);$b=f($a);$b[0]=90;echo $a[0],\":\",$b[0],\":\",count($a);",
+      "60:90:3"
+    ],
+    "ordinary": [
+      "function f($n){return [$n,2];}$a=f(1);$b=f(3);$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "historic_value_discard": [
+      "function f($a){return $a;}$a=[1];$r=&$a[0];f($a);echo $r;",
+      "1"
+    ],
+    "historic_literal_discard": [
+      "function f(&$x){return [1];}$a=[1];f($a[0]);echo $a[0];",
+      "1"
+    ],
+    "historic_uncalled": [
+      "function f(){return [1];}$a=[1];$r=&$a[0];echo $r;",
+      "1"
+    ],
+    "historic_root_discard": [
+      "function f(&$x){return $x;}$a=[1];$r=&$a[0];f($a);echo $r;",
+      "1"
+    ],
+    "local_single": [
+      "function f(){$a=[1];$r=&$a[0];return $a;}$a=f();$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "local_root": [
+      "function f(){$a=[1];$t=&$a;$r=&$a[0];return $t;}$a=f();$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "local_multiple": [
+      "function f(){$a=[1,2];$r=&$a[0];$a[1]=&$r;return $a;}$a=f();$b=$a;$b[0]=9;echo $a[0],\":\",$a[1],\":\",$b[0],\":\",$b[1];",
+      "9:9:9:9"
+    ],
+    "local_unset": [
+      "function f(){$a=[1,2];$r=&$a[0];unset($r);return $a;}$a=f();$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "return_external_link": [
+      "function f(&$x){$b=[0];$b[0]=&$x;$t=&$b;return $t;}$a=[1];$b=f($a[0]);$b[0]=9;unset($b);$c=$a;$c[0]=8;echo $a[0],\":\",$c[0];",
+      "9:8"
+    ],
+    "discard_external_link": [
+      "function f(&$x){$b=[0];$b[0]=&$x;$t=&$b;return $t;}$a=[1];f($a[0]);$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "root_rebind": [
+      "function f(&$x){$b=[5];$x=&$b;return $x;}$a=[1];$r=&$a[0];$b=f($a);$b[0]=7;echo $a[0],\":\",$b[0],\":\",$r;",
+      "1:7:1"
+    ],
+    "root_unset": [
+      "function f(&$x){unset($x);$x=[5];return $x;}$a=[1];$r=&$a[0];$b=f($a);$b[0]=7;echo $a[0],\":\",$b[0],\":\",$r;",
+      "1:7:1"
+    ],
+    "write_existing_root": [
+      "function f(){return [7,8];}$a=[1];$r=&$a[0];$x=&$a;$x=f();$x[0]++;echo $a[0],\":\",count($a),\":\",$r;",
+      "8:2:1"
+    ],
+    "byvalue_active": [
+      "function f($a){$a[0]=9;return $a;}$a=[1];$r=&$a[0];$b=f($a);echo $a[0],\":\",$b[0],\":\",$r;",
+      "9:9:9"
+    ],
+    "byvalue_single": [
+      "function f($a){$a[0]=9;return $a;}$a=[1];$r=&$a[0];unset($r);$b=f($a);echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "forward": [
+      "function f($a){return g($a);}function g($a){$a[0]++;return $a;}$a=[1];$r=&$a[0];unset($r);$b=f($a);echo $a[0],\":\",$b[0];",
+      "1:2"
+    ],
+    "forward_arg": [
+      "function f(){$a=[1];$r=&$a[0];return $a;}function g($a){$a[0]++;return $a;}$b=g(f());echo $b[0];",
+      "2"
+    ],
+    "count_result": [
+      "function f(&$x){$b=[0,2];$b[0]=&$x;return $b;}$a=[1];echo count(f($a[0]));$b=$a;$b[0]=9;echo \":\",$a[0],\":\",$b[0];",
+      "2:1:9"
+    ],
+    "recursive_value": [
+      "function f($a,$n){if($n===0){return $a;}$a[0]++;return f($a,$n-1);}$a=[1];$r=&$a[0];unset($r);$b=f($a,6);echo $a[0],\":\",$b[0];",
+      "1:7"
+    ],
+    "recursive_root": [
+      "function f(&$a,$n){if($n===0){return $a;}$a[0]++;return f($a,$n-1);}$a=[1];$r=&$a[0];$b=f($a,6);$b[0]++;echo $a[0],\":\",$b[0],\":\",$r;",
+      "8:8:8"
+    ],
+    "mutual": [
+      "function f(&$a,$n){if($n===0){return $a;}$a[0]++;return g($a,$n-1);}function g(&$a,$n){if($n===0){return $a;}$a[0]++;return f($a,$n-1);}$a=[1];$r=&$a[0];$b=f($a,6);echo $b[0],\":\",$r;",
+      "7:7"
+    ],
+    "branch": [
+      "function f($flag){if($flag){$a=[1];$r=&$a[0];return $a;}return [2];}$a=f(true);$b=f(false);echo $a[0],\":\",$b[0];",
+      "1:2"
+    ],
+    "mixed_keys_history": [
+      "function f(){$a=[\"x\"=>1,5=>2];$r=&$a[\"x\"];unset($a[5]);return $a;}$a=f();$a[]=8;echo $a[\"x\"],\":\",$a[6],\":\",count($a);",
+      "1:8:2"
+    ],
+    "named_root": [
+      "function f(&$a,$n=2){$a[0]+=$n;return $a;}$a=[1];$r=&$a[0];$b=f(n:4,a:$a);echo $b[0],\":\",$r;",
+      "5:5"
+    ],
+    "frame_reuse": [
+      "function f($x){$a=[$x];$r=&$a[0];return $a;}$a=f(1);$b=f(2);$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "gc_return_live": [
+      "function f($n){$a=[7];$r=&$a[0];for($i=0;$i<$n;$i++){$b=[1];$s=&$b[0];unset($b,$s);}return $a;}$a=f(4200);$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "7:9"
+    ],
+    "gc_return_repeated": [
+      "function f(&$x){$b=[0];$b[0]=&$x;$t=&$b;return $t;}$a=[1];for($i=0;$i<4200;$i++){f($a[0]);}$b=$a;$b[0]=9;echo $a[0],\":\",$b[0];",
+      "1:9"
+    ],
+    "segment_distant": [
+      "function f($a){$r=&$a[0];unset($r);return $a;}$a=[];for($i=0;$i<257;$i++){$a[]=$i;}$b=f($a);$b[256]=99;$b[0]=7;echo $a[0],\":\",$b[0],\":\",$a[256],\":\",$b[256];",
+      "0:7:256:99"
+    ],
+    "two_results_active": [
+      "function f(&$a){return $a;}$a=[1];$r=&$a[0];$b=f($a);$c=f($a);$b[0]=9;unset($r,$b);$c[0]=8;echo $a[0],\":\",$c[0];",
+      "9:8"
+    ]
+  },
+  "negative": {
+    "mixed_explicit": "function f($a,$flag){if($flag){return $a;}return 1;}$a=[1];$r=&$a[0];$b=f($a,true);",
+    "mixed_implicit": "function f(&$a,$flag){if($flag){return $a;}}$a=[1];$r=&$a[0];$b=f($a,true);",
+    "nested_result": "function f(&$x){return [[1]];}$a=[1];f($a[0]);",
+    "uncalled_nested": "function f(){return [[1]];}$a=[1];$r=&$a[0];",
+    "main_heap_escape": "function f(){$a=[1];$r=&$a[0];return $a;}$a=f();return $a;",
+    "result_to_scalar_cell": "function f(){return [1];}$a=[1];$r=&$a[0];$r=f();",
+    "array_result_emit": "function f(){return [1];}$a=[1];$r=&$a[0];echo f();",
+    "result_nested_value": "function f(){return [1];}$a=[1];$r=&$a[0];$a[0]=f();",
+    "result_alias_cycle": "function f(){$a=[1];$x=&$a;$a[0]=&$x;return $a;}$b=f();",
+    "unproven_index_consumer": "function f(){$a=[1];$r=&$a[0];return $a;}echo f()[0];",
+    "ambiguous_assignment": "function f(){$a=[1];$r=&$a[0];return $a;}$b=($c=f());",
+    "return_by_reference": "function &f(){$a=[1];$r=&$a[0];return $a;}$b=&f();",
+    "polymorphic_input": "function f($a){return $a;}$a=[1];$r=&$a[0];$b=f($a);$c=f(1);",
+    "unanchored_recursion": "function f(){return f();}function g(){$a=[1];$r=&$a[0];return $a;}$a=g();$b=f();"
+  },
+  "diagnostic": {
+    "result_mixed_type": "function f($a,$flag){if($flag){return $a;}return 1;}$a=[1];$r=&$a[0];$b=f($a,true);",
+    "result_index_expression": "function f(){$a=[1];$r=&$a[0];return $a;}echo f()[0];",
+    "undefined_return_key": "function f(){$a=[1];$r=&$a[0];return $a;}$b=f();echo $b[7];"
+  }
+}

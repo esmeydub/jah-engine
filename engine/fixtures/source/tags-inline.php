@@ -1,0 +1,4 @@
+a<?PHP echo 1?>
+b<?=2?>
+c<?xml version="1.0"?>
+tail

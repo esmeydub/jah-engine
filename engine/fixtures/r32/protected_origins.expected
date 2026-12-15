@@ -1,0 +1,5 @@
+A
+Call to private method A::mp() from scope B2
+B1
+Call to protected method B1::mp() from scope B2
+Call to protected method B1::mb() from scope B2

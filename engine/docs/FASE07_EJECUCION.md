@@ -1,0 +1,11 @@
+# F07 — Primer ejecutor de instrucciones 0.7.0
+
+Base exacta: 0.6.0, Fat LTO, una unidad de generación, overflow-checks activado. Sin dependencias externas, FFI ni unsafe propio. Se conserva el código de valores, arreglos, segmentos e identidad. Los nuevos módulos son `execution.rs`, `execution_probe.rs`, `execution_contracts.rs`. El ejecutor utiliza PackedValues como frame, con límites de posiciones, número de instrucciones, pasos y longitud de cadenas. Estos límites no son un presupuesto global de memoria ni tiempo de CPU. Rc puede seguir abortando ante agotamiento real de memoria; la creación de literales sucede fuera de execute.
+
+## Alcance explícito
+- IR de registros: Const, Copy, Binary, Jump, JumpIfFalse, Return. Validación de posiciones, destinos y literales incluso si son inalcanzables; lectura de Undefined devuelve error, no reproduce todavía warning de PHP. Los saltos son absolutos y el programa debe terminar con Return alcanzado dentro del presupuesto.
+- Escalares Null, Bool, Int, Float y cadenas binarias. + - * / y < para enteros/flotantes; % solo enteros; === escalares; . solo cadenas; condición escalar PHP. Overflow de entero en suma/resta/producto promueve a float; división exacta de enteros devuelve entero salvo overflow; módulo MIN/-1 evita pánico. División/módulo cero producen errores tipados; no hay excepciones PHP ni mensajes completos. No se afirma paridad exhaustiva de floats o de conversiones numéricas.
+- No coerciones implícitas, arreglos ni objetos en VM, referencias explícitas, recursos, funciones, lexer/parser, AST, compilador PHP ni SAPI. Las estructuras ya implementadas siguen disponibles fuera del VM. No ejecutar destructores PHP. No se selecciona DataCore ni Predictor automáticamente.
+
+## Validación
+8 nuevos tests de contratos y 23 observaciones diferenciales contra PHP 8.4.27, usando IR equivalente construido a mano. Los fixtures no son ejecutados directamente por Rust. 42 mediciones descriptivas de suma acumulada: Rust incluye validación del IR y preparación del frame, PHP mide un bucle ya compilado; no comparar como paridad de motores completos. Mantener las gates de regresión, segmentación y preparación de 0.6.0. No se exige speedup para el VM inicial. Pendientes: parser/compilador, ampliación de operadores/coerciones y conexión de identidad y raíces con ejecución real.

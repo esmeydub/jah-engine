@@ -1,0 +1,82 @@
+[
+  {
+    "name": "empty_and_positional",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "arrow_rest",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "optional_prefix",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "named_rest",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "named_fixed_and_rest",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "global_variadic_dispatch",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "stdclass_variadic_dump",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "general_array_variadic",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "scalar_coercion",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "array_cow",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "object_identity",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "reference_capture",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "evaluation_order",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "receiver",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "fresh_rest",
+    "kind": "positive",
+    "exit": 0
+  },
+  {
+    "name": "typed_failure_before_body",
+    "kind": "positive",
+    "exit": 0
+  }
+]

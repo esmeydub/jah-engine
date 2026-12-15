@@ -1,0 +1,1 @@
+<?php $x=99; $f=fn($x)=>$x+1; echo $f(4); echo $x;
