@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use php_rust_engine::{
     compiler::{compile, DEFAULT_LIMITS, OUTPUT_LIMIT},
-    execution::{ArrayMode, Error, MAX_IDENTITY_NODES},
+    execution::{ArrayMode, MAX_IDENTITY_NODES},
     ArrayKey, Value,
 };
 
@@ -33,7 +33,7 @@ fn typed_intersection_argument_remains_rooted_across_collection_and_return() {
 }
 
 #[test]
-fn general_annotation_does_not_widen_instance_argument_domain() {
+fn general_annotation_accepts_matching_compound_arguments() {
     for source in [
         b"<?php class A { function take(mixed $x) { return 1; } } $a=new A; return $a->take([]);".as_slice(),
         b"<?php class A { function take(array|int $x) { return 1; } } $a=new A; return $a->take([]);",
@@ -42,7 +42,7 @@ fn general_annotation_does_not_widen_instance_argument_domain() {
         let program = compile(source, DEFAULT_LIMITS).unwrap();
         for mode in MODES {
             assert!(matches!(program.run_with_array_mode(DEFAULT_LIMITS, OUTPUT_LIMIT, mode),
-                Err(Error::UnsupportedValue)), "{mode:?}: general annotation widened an instance frame");
+                Ok((Value::Int(1), ref output)) if output.is_empty()), "{mode:?}: valid argument rejected");
         }
     }
 }

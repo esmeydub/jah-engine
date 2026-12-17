@@ -165,11 +165,12 @@ fn raw_ir_rejects_illegal_catch_entry_and_invalid_metadata() {
 
 #[test]
 fn malformed_regions_and_closed_domains_are_rejected() {
+    output(b"<?php class C {public function f(){try {} catch (Throwable $e) {}}}$c=new C;$c->f();",b"");
     for source in [
         b"<?php try {} finally".as_slice(),
         b"<?php try {} catch (Error|) {}",
         b"<?php try {} catch (Error) {} finally {} finally {}",
-        b"<?php class C {public function f(){try {} catch (Throwable $e) {}}}",
+        b"<?php class C {public function f(){try {} catch (Throwable $this) {}}}",
         b"<?php $a=[1]; try {foreach ($a as &$v) { echo 1/0; }} catch (Error) {}",
     ] {
         assert!(compile(source, DEFAULT_LIMITS).is_err(), "{source:?}");

@@ -53,12 +53,12 @@ fn hooks_require_unique_operations() {
     );
 }
 #[test]
-fn valid_hook_does_not_enable_storage() {
+fn virtual_getter_compiles() {
     assert!(compile(
         b"<?php class X{public int $a { get => 1; }}",
         DEFAULT_LIMITS
     )
-    .is_err());
+    .is_ok());
 }
 #[test]
 fn readonly_rules() {

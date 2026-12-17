@@ -1,5 +1,7 @@
 //! Bounded second pass for rejected modules only. The relaxed token stream
 //! cannot reach lowering or execution. Delimiters establish expression scopes.
+mod composition;
+mod fields;
 use super::{
     ident_more, tokenize, ByteString, CompileError, DeclarationDiagnostic, Token, K, SOURCE_LIMIT,
 };
@@ -362,6 +364,23 @@ impl Tree<'_> {
                     },
                 );
             }
+            if parent==0 && self.is(i,"class_alias") && n==Lp && self.k(i+3)==Comma &&
+                matches!(p,Eof|Rb|Semi) && !(1..i).any(|j|self.up[j]==0 && matches!(self.k(j),Echo|Print|InlineText(_))) {
+                if let (Str(from,_),Str(to,_))=(self.k(i+2),self.k(i+4)) {
+                    if let (Ok(original),Ok(alias))=(std::str::from_utf8(from),std::str::from_utf8(to)) {
+                        if reserved(alias) && (original.eq_ignore_ascii_case("stdClass") ||
+                            (1..i).any(|j|self.up[j]==0 && self.class(j) && self.is(j+1,original))) {
+                            return self.fatal(i,&format!("Cannot use \"{alias}\" as a class alias as it is reserved"))
+                        }
+                    }
+                }
+            }
+            if k==Static && matches!(n,Var(_)) && parent>2 && self.k(parent-1)==Rp {
+                let open=self.pair[parent-1];
+                if open>0 && self.k(open-1)==Use && (open+1..parent-1).any(|j|self.k(j)==n) {
+                    return self.fatal(i,&format!("Duplicate declaration of static variable {}",self.name(i+1)))
+                }
+            }
             if self.is(i, "declare") && n == Lp && self.is(i + 2, "strict_types") {
                 if (1..i).any(|j| {
                     self.up[j] == 0 && !(self.is(j, "declare") || matches!(self.k(j), Semi | Lp))
@@ -722,6 +741,7 @@ impl Tree<'_> {
             return None;
         }
         let end = self.pair[body];
+        if let Some(issue)=self.field_errors(i,body){return Some(issue)}
         let kind = if self.is(i, "enum") {
             "Enum"
         } else if self.is(i, "trait") {
@@ -1674,6 +1694,7 @@ impl Tree<'_> {
         let end = self.pair[b];
         let mut methods: Vec<(usize, usize)> = Vec::new();
         let mut traits = Vec::new();
+        let mut precedence=false;
         for j in b + 1..end {
             if self.up[j] != b || self.k(j) != Use {
                 continue;
@@ -1683,7 +1704,7 @@ impl Tree<'_> {
                     Semi => break,
                     Lb => {
                         if (a + 1..self.pair[a]).any(|r| self.is(r, "insteadof")) {
-                            return None;
+                            precedence=true;
                         }
                         break;
                     }
@@ -1696,6 +1717,8 @@ impl Tree<'_> {
                 }
             }
         }
+        if let Some(d)=self.composition(i,b,&traits){return Some(d)}
+        if precedence{return None}
         if self.k(i) == Interface && !traits.is_empty() {
             return self.fatal(
                 traits[0] - 1,

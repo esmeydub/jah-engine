@@ -162,3 +162,16 @@ mod tests {
         assert!(!accepts_default(&contract(&[Builtin::True]), &Value::Bool(false)));
     }
 }
+
+// Aggregate storage contracts use exact checks. Keep general argument and
+// return contracts on the normal type parser.
+pub(super) fn property_prefix(tokens:&[Token<'_>],start:usize)->Option<(ParameterType,usize)>{
+    let nullable=tokens.get(start)?.k==K::Question;
+    let position=start+usize::from(nullable);
+    let kind=match tokens.get(position)?.k{
+        K::Array=>ParameterKind::Array,
+        K::Name(n) if n.eq_ignore_ascii_case(b"object")=>ParameterKind::Object,
+        _=>return prefix(tokens,start),
+    };
+    Some((ParameterType{kind,nullable},position+1))
+}

@@ -245,6 +245,14 @@ pub(super) fn coerce(
     trace_work: &mut usize, output: &mut Vec<u8>, output_limit: usize,
 ) -> Result<Option<Value>, Error> {
     let ScalarCoercion { int, float, string, boolean } = choices;
+    // The exact alternatives were tried first. PHP permits only integer
+    // widening for strict scalar arguments, returns and property writes.
+    if context.source.layout.strict_types {
+        return Ok(match value {
+            Value::Int(i) if float => Some(Value::Float(*i as f64)),
+            _=>None,
+        });
+    }
     if let Value::Object(id) = value {
         if string && context.heap.throwable(*id)?.is_some() {
             let text = trace::render(context.heap, *id, context.source.file, false, string_limit, trace_work)?;
@@ -314,7 +322,7 @@ fn verify(
         context.source.layout.classes.get(class).map(ByteString::as_bytes).ok_or(Error::InvalidProgram)
     }).transpose()?;
     let closure = trace::closure_name(body, context.source, string_limit, trace_work)?;
-    let name_for_error = closure.as_ref().map_or(body.name.as_bytes(), ByteString::as_bytes);
+    let name_for_error = closure.as_ref().map_or(context.source.layout.display_name(body), ByteString::as_bytes);
     let message = trace::return_type_message(
         owner, name_for_error, spec.display.as_bytes(), spec.allows(Builtin::Never), value,
         context.heap, context.source.layout, context.classes, string_limit, trace_work,

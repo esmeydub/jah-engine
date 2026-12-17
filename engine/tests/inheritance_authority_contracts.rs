@@ -114,13 +114,17 @@ fn raw_ir_cannot_fabricate_source_static_authority_even_in_dead_code() {
 }
 
 #[test]
-fn return_annotations_do_not_open_object_or_array_instance_frames() {
+fn typed_method_results_keep_identity_and_contents() {
     for source in [
-        b"<?php class A{function f():A{return $this;}}".as_slice(),
-        b"<?php class A{function f():array{return [1];}}",
-        b"<?php class A{function f():A{return new A;}}",
+        b"<?php class A{function f():A{return $this;}}$a=new A;echo (int)($a->f()===$a);".as_slice(),
+        b"<?php class A{function f():array{return [1];}}$a=new A;$v=$a->f();echo $v[0];",
+        b"<?php class A{function f():A{return new A;}}$a=new A;echo (int)($a->f()!==$a);",
     ] {
-        assert!(compile(source, DEFAULT_LIMITS).is_err());
+        let program=compile(source, DEFAULT_LIMITS).unwrap();
+        for mode in MODES {
+            let (_,out)=program.run_with_array_mode(DEFAULT_LIMITS,OUTPUT_LIMIT,mode).unwrap();
+            assert_eq!(out,b"1","{mode:?}");
+        }
     }
 }
 

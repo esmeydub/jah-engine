@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn static_metadata_requires_bounded_names_correct_fallback_and_source_sites() {
-        let layout = trace::Layout {enum_mask:0, main: vec![trace::Site { pc: 0, line: 1, supplied: 0 }],
+        let layout = trace::Layout {internal_class:false,strict_types:false,generators:Vec::new(),anonymous:Vec::new(),enum_mask:0,hook_names:Vec::new(), main: vec![trace::Site { direct:false,called_class:None,pc: 0, line: 1, supplied: 0 }],
             bodies: Vec::new(), classes: Vec::new(), variables: Vec::new(),
             authority: super::super::class_authority::Authority::empty() };
         let source = trace::Source { layout: &layout, file: b"x.php", php_fatal: true, settings: None };

@@ -40,6 +40,55 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let k = self.cur().k;
+            if self.linking && !isset && matches!(k,K::Scope|K::Member) &&
+                self.class_plans.iter().any(|c|c.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__call")||m.name.eq_ignore_ascii_case(b"__callStatic"))) {
+                let head=self.ts.get(self.at+1).map(|t|t.k);
+                let brace=head==Some(K::Lb) && matches!(self.ts.get(self.at+2).map(|t|t.k),Some(K::Str(_,_)|K::Var(_))) && self.ts.get(self.at+3).is_some_and(|t|t.k==K::Rb);
+                let dynamic=matches!(head,Some(K::Var(_)))||brace;
+                if (dynamic || (k==K::Scope && matches!(head,Some(K::Name(_))))) &&
+                    self.ts.get(self.at+if brace{4}else{2}).is_some_and(|t|t.k==K::Lp){
+                    let pos=self.take().pos;
+                    if k==K::Scope && self.in_method && receiver==0 {
+                        receiver=self.static_call(b"static",depth+1,pos)?;
+                    }else{
+                        let owner=if k==K::Scope {
+                            let dst=self.slot()?;
+                            self.emit(I::Copy{dst,src:receiver})?;
+                            let test=self.slot()?;
+                            self.emit(I::TypeInspect{dst:test,src:receiver,op:crate::execution::TypeOperation::IsObject})?;
+                            let skip=self.emit(I::JumpIfFalse{src:test,target:0})?;
+                            self.emit_at(I::GetClass{dst,src:receiver},pos,1)?;
+                            self.patch(skip)?;
+                            dst
+                        }else{receiver};
+                        let callback=self.slot()?;
+                        self.emit(I::ArrayNew{dst:callback})?;
+                        self.emit(I::ArraySet{array:callback,key:None,src:owner})?;
+                        let key=if dynamic{
+                            if brace{self.take();}
+                            let t=self.take();
+                            let slot=match t.k{
+                                K::Var(name)=>self.variable(name)?,
+                                K::Str(raw,kind)=>self.constant(Value::Bytes(super::string_literal::decode(raw,kind,self.limits.string_bytes,t.pos)?))?,
+                                _=>return Err(self.error("expected method name"))
+                            };
+                            if brace{self.expect(K::Rb)?;}
+                            slot
+                        }else{
+                            let name=self.property_name()?;
+                            self.constant(Value::Bytes(name))?
+                        };
+                        self.emit(I::ArraySet{array:callback,key:None,src:key})?;
+                        let dst=self.dynamic_function_call(callback,depth+1,pos)?;
+                        self.emit(I::Clear{slot:callback})?;
+                        if owner!=receiver{self.emit(I::Clear{slot:owner})?;}
+                        receiver=dst;
+                    }
+                    last=AccessKind::Method;
+                    if !chain.guards.is_empty(){chain.last=last;}
+                    continue;
+                }
+            }
             if !matches!(k, K::Member | K::NullsafeMember) { break; }
             let site = self.take().pos;
             let name = self.property_name()?;

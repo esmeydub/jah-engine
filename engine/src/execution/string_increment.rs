@@ -37,19 +37,27 @@ pub(super) fn diagnostic_update(
     s: &ByteString, increment: bool, limit: usize, context: Context<'_>,
     output: &mut Vec<u8>, output_limit: usize,
 ) -> Result<Value, Error> {
-    let raw = s.as_bytes();
+    context.string_update_deprecation(output,output_limit,message(s,increment))?;
+    after_diagnostic(s,increment,limit)
+}
+pub(super) fn message(s:&ByteString,increment:bool)->&'static [u8] {
+    if increment { b"Increment on non-alphanumeric string is deprecated" }
+    else if s.as_bytes().is_empty() { b"Decrement on empty string is deprecated as non-numeric" }
+    else { b"Decrement on non-numeric string has no effect and is deprecated" }
+}
+pub(super) fn after_diagnostic(s:&ByteString,increment:bool,limit:usize)->Result<Value,Error>{
+    let raw=s.as_bytes();
     if increment {
-        context.string_update_deprecation(output, output_limit, b"Increment on non-alphanumeric string is deprecated")?;
         if raw.is_empty() { return Ok(Value::Bytes(ByteString::from_bytes(b"1", limit)?)); }
         let start = raw.iter().rposition(|byte| !byte.is_ascii_alphanumeric()).map_or(0, |index| index + 1);
         if start == raw.len() { return Ok(Value::Bytes(s.share())); }
         return increment_suffix(s, start, limit);
     }
     if raw.is_empty() {
-        context.string_update_deprecation(output, output_limit, b"Decrement on empty string is deprecated as non-numeric")?;
+
         return Ok(Value::Int(-1));
     }
-    context.string_update_deprecation(output, output_limit, b"Decrement on non-numeric string has no effect and is deprecated")?;
+
     Ok(Value::Bytes(s.share()))
 }
 

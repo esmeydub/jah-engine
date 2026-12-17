@@ -11,8 +11,15 @@
 
 5. Identificar la candidata padre por su manifiesto de fuentes, el SHA-256 de la CLI Release y su informe PHPT. Trabajar en un staging nuevo y conservar intactos el padre, el árbol publicado y las pruebas oficiales.
 6. Agrupar los PHPT por primer bloqueo y leer casos representativos. Elegir una capacidad compartida. Usar una cohorte fija para distinguir casos ganados, regresiones y casos que alcanzaron otro bloqueo. La corrida del catálogo completo confirma el total.
-7. Integrar todos los cambios de la ronda antes de compilar. Cuando se trabaja en paralelo, asignar responsabilidades separadas y hacer que el coordinador compile una sola vez en Release y ejecute una sola tanda con esa CLI. En el laboratorio, tomar primero `parallel/.benchmark.lock` y después `results/.engine-update.lock`.
+7. Integrar todos los cambios de la ronda antes de la compilación oficial. Cuando se trabaja en paralelo, asignar responsabilidades separadas y hacer que el coordinador compile una sola vez en Release y ejecute una sola tanda con esa CLI. En el laboratorio, tomar primero `parallel/.benchmark.lock` y después `results/.engine-update.lock`.
 8. Compilar con Cargo `--offline --locked`, mantener el perfil Release del proyecto y usar `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` y `RUSTFLAGS='-Dunsafe-code -Dwarnings'` para la validación. En una ronda integrada, `cargo test --release --offline --locked --no-fail-fast` ejecuta la suite Rust y genera la CLI para los diferenciales y PHPT.
+
+### Desarrollo rápido y cambios de infraestructura
+
+- Antes de congelar la candidata se permiten compilaciones y pruebas exploratorias en una copia de trabajo con Cargo offline y locked. Usar el perfil desarrollo cuando esté disponible, CARGO_INCREMENTAL=1, directorio de artefactos propio y las mismas restricciones de seguridad y advertencias. Se puede reutilizar esa caché dentro de la copia y ejecutar grupos o casos concretos. Las mediciones exploratorias y los cambios simulados se aíslan de la candidata oficial. Respetar el orden de cerrojos del laboratorio.
+- Mantener un inventario verificable al agrupar pruebas. Registrar cada archivo de integración nuevo en su grupo y comprobar que se ejecuta una sola vez. Para una reorganización pura, comparar las identidades completas contra el padre, incluidas las pruebas de compilación negativa. Documentar las altas y cualquier cambio intencional. Una prueba omitida o ignorada requiere investigación.
+- En rondas de infraestructura la cohorte fija incluye todas las aprobaciones del padre. Verificar por caso y modo, conservar el catálogo completo y separar tiempos de construcción fría, recompilación tras un cambio descrito, ejecución de pruebas y validación. Indicar si la referencia es histórica. Comparar alternativas de compilación en copias aisladas antes de adoptarlas.
+- Para el cierre rigen las reglas 7 a 12. Usar un directorio Release limpio y la CLI de esa única construcción para todos los diferenciales, PHPT y comparaciones oficiales. Los resultados parciales o incrementales son sólo de desarrollo. Si falla una candidata congelada, preservar su evidencia y corregir en otra.
 
 ## Validación y cierre
 
@@ -21,6 +28,6 @@
 11. Al volver a optimización, usar cargas equivalentes y salidas verificadas. Fijar antes el protocolo y los umbrales. Usar A/A para comprobar estabilidad y A/B para comparar con la candidata padre y con PHP oficial. Conservar todas las mediciones. En la fase actual se prioriza la compatibilidad y la aceptación de rendimiento queda pendiente.
 12. Registrar en `ESTADO_CONTINUIDAD.md` la revisión padre, cambios, pruebas, ganadas, regresiones, bloqueos y SHA-256. Preservar fuentes, delta y evidencia, incluso si una ronda falla. Una candidata validada queda en staging. Publicar, instalar o desplegar requiere autorización explícita.
 
-## Punto de partida fuera del laboratorio
+## Validación fuera del laboratorio
 
-El archivo de fuentes corresponde a R22. Desde la extracción limpia pasaron 1.580 pruebas Rust y 2 pruebas de compilación negativa. El informe del laboratorio registra 301 de 4.920 PHPT aprobadas en ambos modos y 310 casos pendientes del arnés. Para medir PHPT y rendimiento fuera del laboratorio se necesitan el catálogo fijado, el arnés y los binarios de referencia correspondientes.
+El manifiesto de R65 cubre el motor y sus pruebas. Los comandos de compilación y pruebas se encuentran en el [README](README.md). Para repetir la comparación PHPT y las mediciones de velocidad se necesitan además el catálogo fijado, el arnés y los binarios de referencia del laboratorio.

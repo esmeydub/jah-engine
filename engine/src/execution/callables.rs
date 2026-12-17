@@ -12,85 +12,451 @@ pub(super) struct Target {
 }
 
 fn class_method(
-    owner: &[u8], member: &[u8], heap: &Heap, classes: &[Class],
-    source: trace::Source<'_>, ancestors: &[u64],
+    owner: &[u8],
+    member: &[u8],
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    ancestors: &[u64],
 ) -> Result<Target, Error> {
     let owner = owner.strip_prefix(b"\\").unwrap_or(owner);
-    if owner.len() > MAX_CLASS_NAME || member.len() > MAX_CLASS_NAME { return Err(Error::ResourceLimit); }
-    let class_index = classes.iter().position(|class| class.name.as_bytes().eq_ignore_ascii_case(owner))
+    if owner.len() > MAX_CLASS_NAME || member.len() > MAX_CLASS_NAME {
+        return Err(Error::ResourceLimit);
+    }
+    let class_index = classes
+        .iter()
+        .position(|class| class.name.as_bytes().eq_ignore_ascii_case(owner))
         .ok_or(Error::UnsupportedOperands)?;
     let ancestry = *ancestors.get(class_index).ok_or(Error::InvalidProgram)?;
     // Static methods are source-linked bodies, not instance method table entries.
     // Validate the entire bounded lookup cost before selecting the effective
     // declaration. Descendants override ancestors, including their access mode.
-    heap.charge_class_work(source.layout.bodies.len()
-        .checked_mul(1 + MAX_CLASS_NAME).ok_or(Error::ResourceLimit)?)?;
+    heap.charge_class_work(
+        source
+            .layout
+            .bodies
+            .len()
+            .checked_mul(1 + MAX_CLASS_NAME)
+            .ok_or(Error::ResourceLimit)?,
+    )?;
     let mut selected: Option<(usize, usize)> = None;
     for (function, body) in source.layout.bodies.iter().enumerate() {
-        let Some(declaring_class) = body.class else { continue; };
-        if declaring_class >= classes.len() { return Err(Error::InvalidProgram); }
+        let Some(declaring_class) = body.class else {
+            continue;
+        };
+        if declaring_class >= classes.len() {
+            return Err(Error::InvalidProgram);
+        }
         if ancestry & (1u64 << declaring_class) == 0
-            || !body.name.as_bytes().eq_ignore_ascii_case(member) { continue; }
+            || !body.name.as_bytes().eq_ignore_ascii_case(member)
+        {
+            continue;
+        }
         if selected.is_none_or(|(_, owner)| declaring_class > owner) {
             selected = Some((function, declaring_class));
         }
     }
     let (function, _) = selected.ok_or(Error::UnsupportedOperands)?;
-    let body = source.layout.bodies.get(function).ok_or(Error::InvalidProgram)?;
-    if !body.is_static { return Err(Error::UnsupportedOperands); }
+    let body = source
+        .layout
+        .bodies
+        .get(function)
+        .ok_or(Error::InvalidProgram)?;
+    if !body.is_static {
+        return Err(Error::UnsupportedOperands);
+    }
     // Visibility is checked by the shared method-authority gate before a frame
     // is entered. An inaccessible override never falls back to its ancestor.
-    Ok(Target { function, receiver: None, method: true, closure: None })
+    Ok(Target {
+        function,
+        receiver: None,
+        method: true,
+        closure: None,
+    })
 }
 
 fn object_method(
-    receiver: ObjectId, member: &[u8], heap: &Heap, classes: &[Class],
-    source: trace::Source<'_>, scope: Option<usize>, ancestors: &[u64], limits: Limits,
+    receiver: ObjectId,
+    member: &[u8],
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    scope: Option<usize>,
+    ancestors: &[u64],
+    limits: Limits,
 ) -> Result<Target, Error> {
-    if member.len() > MAX_CLASS_NAME { return Err(Error::ResourceLimit); }
+    if member.len() > MAX_CLASS_NAME {
+        return Err(Error::ResourceLimit);
+    }
     let name = ByteString::from_bytes(member, limits.string_bytes)?;
-    let target = classes::resolve_method(heap, receiver, &name, classes, Some(source), scope, ancestors)?;
-    let classes::MethodTarget::User(function) = target else { return Err(Error::UnsupportedOperands); };
-    let body = source.layout.bodies.get(function).ok_or(Error::InvalidProgram)?;
-    if body.is_static { return Err(Error::UnsupportedOperands); }
-    Ok(Target { function, receiver: Some(receiver), method: true, closure: None })
+    let target = classes::resolve_method(
+        heap,
+        receiver,
+        &name,
+        classes,
+        Some(source),
+        scope,
+        ancestors,
+    )?;
+    let classes::MethodTarget::User(function) = target else {
+        return Err(Error::UnsupportedOperands);
+    };
+    let body = source
+        .layout
+        .bodies
+        .get(function)
+        .ok_or(Error::InvalidProgram)?;
+    if body.is_static {
+        return Err(Error::UnsupportedOperands);
+    }
+    Ok(Target {
+        function,
+        receiver: Some(receiver),
+        method: true,
+        closure: None,
+    })
 }
 
 pub(super) fn resolve(
-    callback: &Value, heap: &Heap, classes: &[Class], source: trace::Source<'_>,
-    scope: Option<usize>, ancestors: &[u64], limits: Limits,
+    callback: &Value,
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    scope: Option<usize>,
+    ancestors: &[u64],
+    limits: Limits,
 ) -> Result<Target, Error> {
     match callback {
         Value::Bytes(bytes) => {
-            let name = bytes.as_bytes().strip_prefix(b"\\").unwrap_or(bytes.as_bytes());
+            let name = bytes
+                .as_bytes()
+                .strip_prefix(b"\\")
+                .unwrap_or(bytes.as_bytes());
             if let Some(split) = name.windows(2).position(|bytes| bytes == b"::") {
-                return class_method(&name[..split], &name[split + 2..], heap, classes, source, ancestors);
+                return class_method(
+                    &name[..split],
+                    &name[split + 2..],
+                    heap,
+                    classes,
+                    source,
+                    ancestors,
+                );
             }
-            let work = source.layout.bodies.len().checked_mul(
-                1usize.checked_add(name.len()).ok_or(Error::ResourceLimit)?
-            ).ok_or(Error::ResourceLimit)?;
+            let work = source
+                .layout
+                .bodies
+                .len()
+                .checked_mul(1usize.checked_add(name.len()).ok_or(Error::ResourceLimit)?)
+                .ok_or(Error::ResourceLimit)?;
             heap.charge_class_work(work)?;
-            let function = source.layout.bodies.iter().position(|body| {
-                body.class.is_none() && body.name.as_bytes() != b"{closure}"
-                    && body.name.as_bytes().eq_ignore_ascii_case(name)
-            }).ok_or(Error::UnsupportedOperands)?;
-            Ok(Target { function, receiver: None, method: false, closure: None })
-        },
+            let function = source
+                .layout
+                .bodies
+                .iter()
+                .position(|body| {
+                    body.class.is_none()
+                        && body.name.as_bytes() != b"{closure}"
+                        && body.name.as_bytes().eq_ignore_ascii_case(name)
+                })
+                .ok_or(Error::UnsupportedOperands)?;
+            Ok(Target {
+                function,
+                receiver: None,
+                method: false,
+                closure: None,
+            })
+        }
         Value::Object(id) => match heap.closure_function(*id)? {
-            Some(function) => Ok(Target { function, receiver: None, method: false, closure: Some(*id) }),
-            None => object_method(*id, b"__invoke", heap, classes, source, scope, ancestors, limits),
+            Some(function) => Ok(Target {
+                function,
+                receiver: None,
+                method: false,
+                closure: Some(*id),
+            }),
+            None => object_method(
+                *id,
+                b"__invoke",
+                heap,
+                classes,
+                source,
+                scope,
+                ancestors,
+                limits,
+            ),
         },
         Value::Array(array) => {
-            if array.len() != 2 { return Err(Error::UnsupportedOperands); }
-            let owner = array.get(&ArrayKey::int(0)).ok_or(Error::UnsupportedOperands)?;
-            let method = array.get(&ArrayKey::int(1)).ok_or(Error::UnsupportedOperands)?;
-            let Value::Bytes(method) = method else { return Err(Error::UnsupportedOperands); };
+            if array.len() != 2 {
+                return Err(Error::UnsupportedOperands);
+            }
+            let owner = array
+                .get(&ArrayKey::int(0))
+                .ok_or(Error::UnsupportedOperands)?;
+            let method = array
+                .get(&ArrayKey::int(1))
+                .ok_or(Error::UnsupportedOperands)?;
+            let Value::Bytes(method) = method else {
+                return Err(Error::UnsupportedOperands);
+            };
             match owner {
-                Value::Object(id) => object_method(*id, method.as_bytes(), heap, classes, source, scope, ancestors, limits),
-                Value::Bytes(class) => class_method(class.as_bytes(), method.as_bytes(), heap, classes, source, ancestors),
+                Value::Object(id) => match object_method(*id,method.as_bytes(),heap,classes,source,scope,ancestors,limits) {
+                    Err(Error::UnsupportedOperands)=>{
+                        let owner=trace::object_name(heap,*id,Some(source.layout),classes)?;
+                        class_method(owner,method.as_bytes(),heap,classes,source,ancestors)
+                    }
+                    resolved=>resolved
+                },
+                Value::Bytes(class) => class_method(
+                    class.as_bytes(),
+                    method.as_bytes(),
+                    heap,
+                    classes,
+                    source,
+                    ancestors,
+                ),
                 _ => Err(Error::UnsupportedOperands),
             }
-        },
+        }
         _ => Err(Error::UnsupportedOperands),
     }
+}
+
+/// Dynamic invocation has different diagnostics from callback parameters.
+/// Do not translate visibility, budget or argument failures to missing names.
+pub(super) fn invalid_dynamic(
+    callback: &Value,
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    direct: bool,
+    global: bool,
+    limit: usize,
+) -> Result<ByteString, Error> {
+    let make = |parts: &[&[u8]]| ByteString::from_slices(parts, limit, limit).map_err(Error::from);
+    match callback {
+        Value::Bytes(bytes) => {
+            let name = bytes
+                .as_bytes()
+                .strip_prefix(b"\\")
+                .unwrap_or(bytes.as_bytes());
+            if let Some(builtin) = [
+                b"extract".as_slice(),
+                b"compact",
+                b"get_defined_vars",
+                b"func_get_args",
+                b"func_num_args",
+                b"func_get_arg",
+            ]
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            {
+                if global {
+                    match *builtin {
+                        b"func_get_args" | b"func_get_arg" => {
+                            return make(&[builtin, b"() cannot be called from the global scope"])
+                        }
+                        b"func_num_args" => {
+                            return make(&[
+                                b"func_num_args() must be called from a function context",
+                            ])
+                        }
+                        _ => {}
+                    }
+                }
+                return make(&[b"Cannot call ", builtin, b"() dynamically"]);
+            }
+            if !direct {
+                if let Some(i)=name.windows(2).position(|w|w==b"::"){
+                    let owner=&name[..i];
+                    heap.charge_class_work((1+MAX_CLASS_NAME)*classes.len())?;
+                    if let Some(c)=source.layout.classes.iter().find(|n|n.as_bytes().eq_ignore_ascii_case(owner)){
+                        return make(&[b"call_user_func(): Argument #1 ($callback) must be a valid callback, class ",c.as_bytes(),b" does not have a method \"",&name[i+2..],b"\""]);
+                    }
+                }
+            }
+            if direct && !name.contains(&b':') {
+                return make(&[b"Call to undefined function ", name, b"()"]);
+            }
+        }
+        Value::Array(table) => {
+            let prefix = b"call_user_func(): Argument #1 ($callback) must be a valid callback, ";
+            let invalid = |plain: &[u8], wrapped: &[u8]| {
+                if direct {
+                    make(&[plain])
+                } else {
+                    make(&[prefix, wrapped])
+                }
+            };
+            if table.len() != 2 {
+                return invalid(
+                    b"Array callback must have exactly two elements",
+                    b"array callback must have exactly two members",
+                );
+            }
+            let (Some(owner), Some(method)) =
+                (table.get(&ArrayKey::int(0)), table.get(&ArrayKey::int(1)))
+            else {
+                return invalid(
+                    b"Array callback has to contain indices 0 and 1",
+                    b"array callback has to contain indices 0 and 1",
+                );
+            };
+            if !matches!(owner, Value::Object(_) | Value::Bytes(_)) {
+                return invalid(
+                    b"First array member is not a valid class name or object",
+                    b"first array member is not a valid class name or object",
+                );
+            }
+            let Value::Bytes(method) = method else {
+                return invalid(
+                    b"Second array member is not a valid method",
+                    b"second array member is not a valid method",
+                );
+            };
+            let member = method.as_bytes();
+            let class = match owner {
+                Value::Object(id) => trace::object_name(heap, *id, Some(source.layout), classes)?,
+                Value::Bytes(raw) => {
+                    let name = raw.as_bytes().strip_prefix(b"\\").unwrap_or(raw.as_bytes());
+                    heap.charge_class_work((1 + MAX_CLASS_NAME) * classes.len())?;
+                    if name.eq_ignore_ascii_case(b"stdClass") {
+                        b"stdClass".as_slice()
+                    } else if let Some(c) = source
+                        .layout
+                        .classes
+                        .iter()
+                        .find(|c| c.as_bytes().eq_ignore_ascii_case(name))
+                    {
+                        c.as_bytes()
+                    } else if direct {
+                        return make(&[b"Class \"", name, b"\" not found"]);
+                    } else {
+                        return make(&[prefix, b"class \"", name, b"\" not found"]);
+                    }
+                }
+                _ => return Err(Error::UnsupportedOperands),
+            };
+            heap.charge_class_work((1 + MAX_CLASS_NAME) * source.layout.bodies.len())?;
+            if let Some(body) = source.layout.bodies.iter().find(|b| {
+                b.class
+                    .and_then(|i| source.layout.classes.get(i))
+                    .is_some_and(|n| n.as_bytes() == class)
+                    && b.name.as_bytes().eq_ignore_ascii_case(member)
+            }) {
+                if direct && matches!(owner, Value::Bytes(_)) && !body.is_static {
+                    return make(&[
+                        b"Non-static method ",
+                        class,
+                        b"::",
+                        body.name.as_bytes(),
+                        b"() cannot be called statically",
+                    ]);
+                }
+                return Err(Error::UnsupportedOperands);
+            }
+            return if direct {
+                make(&[b"Call to undefined method ", class, b"::", member, b"()"])
+            } else {
+                make(&[
+                    prefix,
+                    b"class ",
+                    class,
+                    b" does not have a method \"",
+                    member,
+                    b"\"",
+                ])
+            };
+        }
+        Value::Object(id) if direct => {
+            let name = trace::object_name(heap, *id, Some(source.layout), classes)?;
+            return make(&[b"Object of type ", name, b" is not callable"]);
+        }
+        _ => {}
+    }
+    Err(Error::UnsupportedOperands)
+}
+
+/// Only missing methods enter a trampoline. A declared method with the
+/// wrong staticness or visibility must retain its own diagnostic.
+pub(super) fn magic(
+    callback: &Value,
+    this: Option<ObjectId>,
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    ancestors: &[u64],
+    limits: Limits,
+) -> Result<Option<(Target, ByteString)>, Error> {
+    let (owner, receiver, member) = match callback {
+        Value::Bytes(s) => {
+            let raw = s.as_bytes();
+            let Some(i) = raw.windows(2).position(|w| w == b"::") else {
+                return Ok(None);
+            };
+            (&raw[..i], None, &raw[i + 2..])
+        }
+        Value::Array(a) if a.len() == 2 => {
+            let Some(Value::Bytes(m)) = a.get(&ArrayKey::int(1)) else {
+                return Ok(None);
+            };
+            match a.get(&ArrayKey::int(0)) {
+                Some(Value::Bytes(c)) => (c.as_bytes(), None, m.as_bytes()),
+                Some(Value::Object(id)) => (
+                    trace::object_name(heap, *id, Some(source.layout), classes)?,
+                    Some(*id),
+                    m.as_bytes(),
+                ),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let owner = owner.strip_prefix(b"\\").unwrap_or(owner);
+    if member.len() > MAX_CLASS_NAME || owner.len() > MAX_CLASS_NAME {
+        return Ok(None);
+    }
+    heap.charge_class_work((classes.len() + source.layout.bodies.len()) * (MAX_CLASS_NAME + 1))?;
+    let Some(index) = classes
+        .iter()
+        .position(|c| c.name.as_bytes().eq_ignore_ascii_case(owner))
+    else {
+        return Ok(None);
+    };
+    let ancestry = *ancestors.get(index).ok_or(Error::InvalidProgram)?;
+    let receiver=receiver.or(this.filter(|id|heap.object_class(*id).is_ok_and(|tag|usize::from(tag)==index+1)));
+    let hook: &[u8] = if receiver.is_some() {
+        b"__call"
+    } else {
+        b"__callStatic"
+    };
+    let mut best = None;
+    for (function, b) in source.layout.bodies.iter().enumerate() {
+        let Some(class) = b.class else { continue };
+        if class >= classes.len() {
+            return Err(Error::InvalidProgram);
+        }
+        if ancestry & (1u64 << class) == 0 {
+            continue;
+        }
+        if b.name.as_bytes().eq_ignore_ascii_case(member) {
+            return Ok(None);
+        }
+        if b.name.as_bytes().eq_ignore_ascii_case(hook)
+            && b.is_static == receiver.is_none()
+            && best.is_none_or(|(i, _)| i < class)
+        {
+            best = Some((class, function));
+        }
+    }
+    let Some((_, function)) = best else {
+        return Ok(None);
+    };
+    Ok(Some((
+        Target {
+            function,
+            receiver,
+            method: true,
+            closure: None,
+        },
+        ByteString::from_bytes(member, limits.string_bytes)?,
+    )))
 }

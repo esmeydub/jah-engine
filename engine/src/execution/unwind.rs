@@ -113,7 +113,7 @@ pub(super) fn resume<'code>(
     }
 }
 
-pub(super) enum Exit { Next(usize), Return(Value) }
+pub(super) enum Exit { Next(usize), Return(Value), Uncaught(ObjectId,Error) }
 
 pub(super) struct Unwind<'run, 'code> {
     pub program: &'run mut &'code [Instruction],
@@ -126,6 +126,7 @@ pub(super) struct Unwind<'run, 'code> {
     pub active_closure: &'run mut Option<ObjectId>,
     pub active_finally: &'run mut bool,
     pub trace_body: &'run mut Option<usize>,
+    pub request_hooks:bool,
     pub php_fatal: bool,
     pub file: &'run [u8],
     pub fatal: &'run mut Option<Vec<u8>>,
@@ -188,7 +189,7 @@ impl<'code> Unwind<'_, 'code> {
                 Some(ExitEvent::Catch { clause, cleanup }) => {
                     self.clear(cleanup)?;
                     if let Some(dst) = clause.binding {
-                        if *self.active_method { return Err(Error::InvalidProgram); }
+                        if *self.active_method && dst==0 { return Err(Error::InvalidProgram); }
                         let Action::Raise(raised) = action else { return Err(Error::InvalidProgram); };
                         if raised.root().is_none() && self.heap.live_slots() >= *self.next_gc {
                             collect_at_pressure(
@@ -210,12 +211,13 @@ impl<'code> Unwind<'_, 'code> {
                     Action::Raise(raised) => {
                         let Some(frame) = self.stack.pop() else {
                             let terminal = raised.terminal();
-                            if self.php_fatal {
+                            if self.php_fatal || self.request_hooks {
                                 if raised.root().is_none() && self.heap.live_slots() >= *self.next_gc {
                                     collect_at_pressure(self.heap, self.slots, self.stack, *self.active_slots, self.next_gc,
                                                         self.gc_remaining, self.suspended, *self.active_closure, &[])?;
                                 }
                                 let id = raised.materialize(self.heap)?;
+                                if self.request_hooks{return Ok(Exit::Uncaught(id,terminal))}
                                 *self.fatal = Some(trace::render(self.heap, id, self.file, true, usize::MAX, self.trace_work)?);
                             }
                             return Err(terminal);
@@ -235,6 +237,11 @@ impl<'code> Unwind<'_, 'code> {
                         *self.active_finally = frame.finally;
                         *self.trace_body = frame.trace_body;
                         pc = frame.resume.checked_sub(1).ok_or(Error::InvalidProgram)?;
+                        if let Some(Instruction::CloneCall{args,..})=self.program.get(pc){
+                            // The caller never receives a failed clone. Other
+                            // references published by the hook remain roots.
+                            super::replace(self.slots,args[0],Value::Undefined)?;
+                        }
                         before = pc;
                     }
                 },

@@ -5,6 +5,9 @@ use crate::lifecycle::direct_links::{binding, BindingKind};
 use crate::data::FrameStorage;
 
 mod numeric;
+pub(crate) mod request;
+pub(crate) mod handlers;
+pub use handlers::DiagnosticEvent;
 pub(crate) mod exceptions;
 mod unwind;
 pub(crate) mod trace;
@@ -87,6 +90,7 @@ pub enum CastKind { Int, Float, String }
 #[derive(Debug, Clone, Copy)]
 pub enum InstanceType {
     User(usize),
+    Generator,
     StdClass,
     Throwable(CatchTypes),
     Absent,
@@ -94,6 +98,9 @@ pub enum InstanceType {
 
 #[derive(Debug)]
 pub enum Instruction {
+    ObjectVars { dst: usize, src: usize },
+    PropertyUpdateGuard { object:usize, name:ByteString, value:usize, increment:bool },
+    BindGlobal { dst: usize, root: usize },
     BindAlias { dst: usize, src: usize },
     ElementAlias { dst: usize, array: usize, key: usize },
     ElementBind { array: usize, key: usize, src: usize },
@@ -105,8 +112,10 @@ pub enum Instruction {
     PropertyBind { object: usize, name: ByteString, src: usize },
     PropertyUnset { object: usize, name: ByteString },
     ObjectNew { dst: usize },
+    ErrorExceptionNew { dst:usize,args:[Option<usize>;6] },
     ThrowableNew { dst: usize, class: ThrowableClass, args: [Option<usize>; 3] },
     Throw { src: usize },
+    MissingMethod {receiver:usize,name:ByteString},
     StaticConstructorFault { message: Option<ByteString> },
     ResolveStaticMethodName { target: usize, name: usize, names: static_method_name::StaticMethodNames },
     StaticCallArityFault,
@@ -123,6 +132,17 @@ pub enum Instruction {
     /// Invoke a source-linked user function by a snapshotted string callback.
     /// Builtin, method, closure and autoload callable domains remain explicit.
     DynamicCall { dst: usize, callable: usize, args: Vec<usize> },
+    ExceptionHandler {dst:usize,src:Option<usize>},
+    ShutdownRegister {args:Vec<usize>},
+    RequestCall {dst:usize,callable:usize,args:Vec<usize>},
+    TrackDestructor {src:usize},
+    Drain {dst:usize,args:Vec<usize>,shutdown:bool},
+    RequestEnd {base:usize},
+    HandlerSet {dst:usize,root:usize,src:usize,level:usize},
+    HandlerRestore {dst:usize},
+    DiagnosticPrepare {base:usize,src:usize,level:Option<usize>,event:DiagnosticEvent},
+    HandlerCall {dst:usize,callable:usize,args:Vec<usize>},
+    DiagnosticFinish {base:usize},
     /// Capture entries are (source register, callee register, by_reference).
     /// By-value values are snapshots; by-reference entries share a validated
     /// heap cell. No separate Rust reference graph or borrowed frame handles.
@@ -151,6 +171,7 @@ pub enum Instruction {
     Truth { dst: usize, src: usize, negate: bool },
     Jump { target: usize },
     JumpIfFalse { src: usize, target: usize },
+    Terminate { src: usize },
     Return { src: usize },
     // Source-only type check before ordinary return enters the unwind path.
     VerifyReturn { src: Option<usize>, dst: usize },
@@ -164,10 +185,19 @@ pub enum Instruction {
     UnhandledMatch,
     MatchFailure { subject: usize },
     Emit { src: usize },
+    CloneObject { dst:usize, src:usize, temporary:bool },
+    CloneCall { dst:usize, args:Vec<usize> },
+    DebugCall { dst: usize, args: Vec<usize> },
     VarDump { args: Vec<usize> },
     /// Bounded read-only rendering, returning either true or the rendered bytes.
     PrintR { dst: usize, src: usize, return_flag: Option<usize> },
     IntDiv { dst: usize, left: usize, right: usize },
+    Relation {dst:usize,src:usize,rhs:usize,strict:bool,allow_string:bool,dynamic:bool},
+    LexicalClass{dst:usize,owner:usize},
+    CalledClass {dst:usize},
+    FrameArgs {dst:usize,index:Option<usize>,count:bool},
+    AliasConflict {name:ByteString,interface:bool,line:u32},
+    Deprecation {message:ByteString},
     ErrorReporting {dst:usize,src:usize},
     StringLength { dst: usize, src: usize },
     StringRepeat { dst: usize, src: usize, times: usize },
@@ -211,6 +241,7 @@ pub struct Function { pub code: Vec<Instruction>, pub slots: usize, pub params: 
 pub struct Limits { pub slots: usize, pub instructions: usize, pub steps: usize, pub string_bytes: usize }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    ExitStatus(i32),
     ResourceLimit, InvalidProgram, InvalidSlot, InvalidTarget, UnsupportedValue,
     UndefinedSlot, UnsupportedOperands, DivisionByZero, ModuloByZero, IntegerDivisionOverflow, NegativeShift, DeprecatedZeroPower,
     UncaughtThrown(ThrowableClass), ThrowNonObject, ThrowNonThrowable, StringAppend,
@@ -243,8 +274,9 @@ impl Number {
 }
 fn scalar(v: &Value) -> bool { matches!(v, Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)) }
 
-// A Closure may escape a method as an ordinary PHP object while all other
-// non-scalar method-return domains retain their existing explicit limits.
+// Raw IR retains its scalar and closure restriction. Source methods can
+// transfer ordinary PHP values while both frames are rooted. References
+// are dereferenced by Return; arrays retain the shared COW backing.
 fn scalar_or_closure(heap: &Heap, value: &Value) -> Result<bool, Error> {
     if scalar(value) { return Ok(true); }
     if let Value::Object(id) = value { return Ok(heap.closure_function(*id)?.is_some()); }
@@ -425,13 +457,26 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
         },
         Instruction::ElementBind { array,key,src } => {slot(*array)?;slot(*key)?;slot(*src)?;if array==src{return Err(Error::InvalidProgram);}element_domain=true;},
         Instruction::ElementAlias { dst, array, key } => {slot(*dst)?;slot(*array)?;slot(*key)?;if dst==array{return Err(Error::InvalidProgram);}element_domain=true;},
+        Instruction::BindGlobal { dst, root } => {
+            if !linked || *root>=limits.slots {return Err(Error::InvalidProgram)}
+            slot(*dst)?;
+        },
         Instruction::BindAlias { dst, src } => { slot(*dst)?; slot(*src)?; },
         Instruction::ObjectNew { dst } => slot(*dst)?,
+        Instruction::ErrorExceptionNew{dst,args}=>{
+            if !linked{return Err(Error::InvalidProgram);}
+            slot(*dst)?;
+            for arg in args.iter().flatten(){slot(*arg)?;}
+        },
         Instruction::ThrowableNew { dst, args, .. } => {
             slot(*dst)?;
             for arg in args.iter().flatten() { slot(*arg)?; }
         },
         Instruction::Throw { src } => slot(*src)?,
+        Instruction::MissingMethod{receiver,name}=>{
+            slot(*receiver)?;
+            if !linked || name.len()>MAX_CLASS_NAME || name.len()>limits.string_bytes {return Err(Error::InvalidProgram);}
+        },
         Instruction::StaticConstructorFault { message } => {
             if message.as_ref().is_some_and(|message| message.len() > limits.string_bytes) {
                 return Err(Error::ResourceLimit);
@@ -456,7 +501,11 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
                 classes.get(*class).ok_or(Error::InvalidProgram)?;
             }
         },
-        Instruction::GetClass { dst, src } | Instruction::TypeInspect { dst, src, .. } => { slot(*dst)?; slot(*src)?; },
+        Instruction::PropertyUpdateGuard{object,value,name,..}=>{
+            if !linked||name.len()>limits.string_bytes{return Err(Error::InvalidProgram)}
+            slot(*object)?;slot(*value)?;
+        },
+        Instruction::ObjectVars{dst,src} | Instruction::GetClass { dst, src } | Instruction::TypeInspect { dst, src, .. } => { slot(*dst)?; slot(*src)?; },
         Instruction::PrintR { dst, src, return_flag } => {
             slot(*dst)?; slot(*src)?;
             if let Some(flag) = return_flag { slot(*flag)?; }
@@ -467,6 +516,15 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
             slot(*src)?;
             if dst == src && !(linked && frame.is_some() && *dst==0) { return Err(Error::InvalidProgram); }
             classes::validate_method_name(name, classes, limits)?;
+        },
+        Instruction::CloneObject{dst,src,..}=>{
+            if !linked || dst==src{return Err(Error::InvalidProgram);}
+            slot(*dst)?;slot(*src)?;
+        },
+        Instruction::CloneCall{dst,args}|Instruction::DebugCall {dst,args} => {
+            if !linked || args.len()!=1 || args[0]==*dst {return Err(Error::InvalidProgram);}
+            slot(args[0])?;
+            slot(*dst)?;
         },
         Instruction::MethodNamedCall { dst, name, args } => {
             slot(*dst)?;
@@ -487,7 +545,46 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
         Instruction::PropertyUnset { object, name } => {
             slot(*object)?; if name.len() > limits.string_bytes { return Err(Error::ResourceLimit); }
         },
-        Instruction::DynamicCall { dst, callable, args } => {
+        Instruction::ExceptionHandler{dst,src}=>{
+            if !linked{return Err(Error::InvalidProgram)}
+            slot(*dst)?;if let Some(s)=src{slot(*s)?;}
+        },
+        Instruction::ShutdownRegister{args}=>{
+            if !linked||args.is_empty()||args.len()>request::ARGS+1{return Err(Error::InvalidProgram)}
+            for s in args{slot(*s)?;}
+        },
+        Instruction::RequestCall{dst,callable,args}=>{
+            if !linked||frame.is_some()||args.len()!=request::ARGS{return Err(Error::InvalidProgram)}
+            slot(*dst)?;slot(*callable)?;for s in args{slot(*s)?;}
+        },
+        Instruction::TrackDestructor{src}=>{if !linked{return Err(Error::InvalidProgram)}slot(*src)?;},
+        Instruction::Drain{dst,args,..}=>{
+            if !linked||args.len()!=1{return Err(Error::InvalidProgram)}
+            slot(*dst)?;slot(args[0])?;
+        },
+        Instruction::RequestEnd{base}=>{
+            if !linked||frame.is_some()||pc+1!=program.len()||pc<2||
+                !matches!(program[pc-2],Instruction::RequestCall{..})||
+                !matches!(program[pc-1],Instruction::Drain{shutdown:true,..}){return Err(Error::InvalidProgram)}
+            slot(base.checked_add(request::ROOTS-1).ok_or(Error::InvalidSlot)?)?;
+        },
+        Instruction::HandlerSet{dst,src,level,..}=>{
+            if !linked{return Err(Error::InvalidProgram)}
+            slot(*dst)?;slot(*src)?;slot(*level)?;
+        },
+        Instruction::HandlerRestore{dst}=>{
+            if !linked{return Err(Error::InvalidProgram)}
+            slot(*dst)?;
+        },
+        Instruction::DiagnosticPrepare{base,..}|Instruction::DiagnosticFinish{base}=>{
+            if !linked{return Err(Error::InvalidProgram)}
+            slot(base.checked_add(7).ok_or(Error::InvalidSlot)?)?;
+            if let Instruction::DiagnosticPrepare{src,level,..}=i{
+                slot(*src)?;
+                if let Some(s)=level{slot(*s)?;}
+            }
+        },
+        Instruction::HandlerCall{dst,callable,args}|Instruction::DynamicCall { dst, callable, args } => {
             if !linked { return Err(Error::InvalidProgram); }
             slot(*dst)?;
             slot(*callable)?;
@@ -549,6 +646,19 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
         Instruction::Binary { dst, left, right, .. } | Instruction::IntDiv { dst, left, right } => { slot(*dst)?; slot(*left)?; slot(*right)?; },
         Instruction::Jump { target: t } => target(*t)?,
         Instruction::JumpIfFalse { src, target: t } => { slot(*src)?; target(*t)?; },
+        Instruction::LexicalClass{dst,owner}=>{if !linked||*owner>=classes.len(){return Err(Error::InvalidProgram);}slot(*dst)?;},
+        Instruction::Relation{dst,src,rhs,..}=>{if !linked{return Err(Error::InvalidProgram);}slot(*dst)?;slot(*src)?;slot(*rhs)?;},
+        Instruction::CalledClass{dst}=>{if !linked{return Err(Error::InvalidProgram);}slot(*dst)?;},
+        Instruction::FrameArgs{dst,index,count}=>{
+            if !linked || (*count && index.is_some()){return Err(Error::InvalidProgram);}
+            slot(*dst)?;if let Some(i)=index{slot(*i)?;}
+        },
+        Instruction::AliasConflict{name,line,..}=>{
+            if !linked || frame.is_some() || name.len()>limits.string_bytes || *line==0{return Err(Error::InvalidProgram);}
+        },
+        Instruction::Deprecation{message}=>{
+            if !linked || frame.is_none() || message.len()>limits.string_bytes{return Err(Error::InvalidProgram);}
+        },
         Instruction::ErrorReporting{dst,src} | Instruction::StringLength { dst, src } | Instruction::Bin2Hex { dst, src } => { slot(*dst)?; slot(*src)?; },
         Instruction::StringRepeat { dst, src, times } => {
             slot(*dst)?;
@@ -568,7 +678,7 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
             }
             for &part in parts { slot(part)?; }
         },
-        Instruction::Return { src } | Instruction::Emit { src } => slot(*src)?,
+        Instruction::Terminate { src } | Instruction::Return { src } | Instruction::Emit { src } => slot(*src)?,
         Instruction::VerifyParameter { slot: parameter, name, contract, variadic, by_ref } => {
             slot(*parameter)?;
             let frame = frame.ok_or(Error::InvalidProgram)?;
@@ -576,6 +686,7 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
                 || *by_ref != (frame.ref_mask & (1u32 << *parameter) != 0)
                 || last_parameter.is_some_and(|last| last >= *parameter)
                 || !classes::identifier(name.as_bytes()) || name.len() > limits.string_bytes
+                || matches!(contract.kind,ParameterKind::Array|ParameterKind::Object)
                 || (contract.kind == ParameterKind::Null && contract.nullable)
                 || (*variadic && (*by_ref || *parameter + 1 != frame.params))
             {
@@ -845,6 +956,21 @@ fn read_keys(heap: &Heap, slots: &PackedValues, keys: &[usize]) -> Result<Vec<Ar
     for k in keys { path.push(array_key(read(heap,slots,*k)?)?); }
     Ok(path)
 }
+fn object_snapshot(heap:&Heap,id:crate::ObjectId,source:Option<trace::Source<'_>>,body:Option<usize>,ancestors:&[u64],mode:ArrayMode)->Result<PhpArray,Error>{
+    let (tag,fields)=heap.comparison_fields(id)?;
+    if ThrowableClass::from_tag(tag).is_some(){return Err(Error::UnsupportedOperands)}
+    let scope=class_authority::scope(source,body);
+    let info=usize::from(tag).checked_sub(1).and_then(|index|source.and_then(|s|s.layout.authority.types.get(index)));
+    let mut result=empty_array(mode);
+    for (i,(name,field)) in fields.iter().enumerate(){
+        heap.charge_class_work(1+name.len())?;
+        if info.and_then(|t|t.fields.get(i)).is_some_and(|f|!f.permits(scope,ancestors)){continue}
+        let value=heap.dereference(field)?;
+        if matches!(value,Value::Undefined){continue}
+        result.set(ArrayKey::bytes(name.as_bytes()),value.share()).map_err(|(error,_)|Error::Data(error))?;
+    }
+    Ok(result)
+}
 fn array_key(v: &Value) -> Result<ArrayKey, Error> {
     match v {
         Value::Int(n) => Ok(ArrayKey::int(*n)),
@@ -869,7 +995,7 @@ pub fn execute_with_array_mode(program: &[Instruction], count: usize, limits: Li
 fn new_slots(count: usize) -> Result<PackedValues, Error> {
     Ok(PackedValues::undefined_slots(count)?)
 }
-struct SavedFrame<'a> { slots: PackedValues, bindings: usize, code: &'a [Instruction], resume: usize, dst: usize, method: bool, finally: bool, trace_body: Option<usize>, closure: Option<crate::ObjectId> }
+struct SavedFrame<'a> { clone_written:u64, request_argc: usize, slots: PackedValues, bindings: usize, code: &'a [Instruction], resume: usize, dst: usize, method: bool, finally: bool, trace_body: Option<usize>, closure: Option<crate::ObjectId> }
 
 // Arrays with identity-bearing entries are roots too; scalar-only arrays need no trace.
 #[cold]
@@ -1010,6 +1136,8 @@ fn execute_into<'a>(
     if let Some(source)=source { class_authority::validate_static_access(program,functions,&source.layout.bodies)?; }
     let mut builtin_names = [const { None }; 1 + ThrowableClass::BUILTINS.len()];
     let nested_domain=element_domain && element_alias::has_nested_paths(program,functions);
+    let mut request=request::State::new(program);
+    has_handlers|=request.start.is_some();
     if has_handlers && element_domain { return Err(Error::InvalidProgram); }
     if element_domain {let mut work=element_alias::MAX_ANALYSIS_WORK;let _=element_alias::validate_module_domain(program,count,None,functions,None,false,&mut work)?;}
     let mut warning_source = source.filter(|source| source.settings.is_some());
@@ -1039,6 +1167,8 @@ fn execute_into<'a>(
     // Shared by all frames of this request, never by separate executions.
     // Registered values have no object/reference edges and need no heap roots.
     let mut global_constants = global_constants::Registry::new();
+    let mut reclaim_objects=false;
+    let mut method_allocations=false;
     let mut next_gc = GC_INTERVAL;
     let mut gc_remaining = GC_TOTAL_WORK;
     let mut element_remaining = element_alias::TOTAL_WORK;
@@ -1063,6 +1193,7 @@ fn execute_into<'a>(
     let mut frame_storage = FrameStorage::default();
     let mut active_slots = count;
     let mut pc = 0;
+    let mut user_handlers=handlers::Handlers::default();
     let mut active_method=false;
     let mut active_closure: Option<crate::ObjectId> = None;
     let mut suspended = Vec::new();
@@ -1074,9 +1205,32 @@ fn execute_into<'a>(
             // Local assignments do not change that captured snapshot. In
             // contrast, use(&$v) writes through a shared heap ReferenceId.
             // Therefore neither path commits register values at frame exit.
-            if active_method && !scalar_or_closure(&heap, &result)? { return Err(Error::UnsupportedValue); }
+            // Consume the debug view while both frames and their heap roots
+            // are live. Never publish the method-local table to the caller.
+            let result = if active_method && stack.last().is_some_and(|frame|
+                matches!(frame.code.get(frame.resume.wrapping_sub(1)),Some(Instruction::DebugCall{..}))) {
+                let frame=stack.last().ok_or(Error::InvalidProgram)?;
+                let context=source.ok_or(Error::InvalidProgram)?;
+                let Value::Object(id)=read(&heap,&slots,0)? else{return Err(Error::InvalidProgram)};
+                let view=match &result {
+                    Value::Array(table)=>Some(table),
+                    Value::Null=>None,
+                    _=>{
+                        if php_fatal {
+                            let line=trace::site(context.layout,frame.trace_body,frame.resume-1).ok_or(Error::InvalidProgram)?.line;
+                            let mut bytes=Vec::new();
+                            diagnostics::render_at(&mut bytes,output_limit,context.file,line,b"\nFatal error: ",&[b"__debuginfo() must return an array"])?;
+                            *fatal=Some(bytes);
+                        }
+                        return Err(Error::UnsupportedValue);
+                    }
+                };
+                var_dump::debug_view(output,*id,view,output_limit,&heap,context.layout,classes)?;
+                Value::Null
+            } else {result};
+            if active_method && !(source.is_some() && compound_value(&result)) && !scalar_or_closure(&heap, &result)? { return Err(Error::UnsupportedValue); }
             if let Some(frame) = stack.pop() {
-                if frame.method && !scalar_or_closure(&heap, &result)? { return Err(Error::UnsupportedValue); }
+                if frame.method && !(source.is_some() && compound_value(&result)) && !scalar_or_closure(&heap, &result)? { return Err(Error::UnsupportedValue); }
                 active_method = frame.method;
                 active_closure = frame.closure;
                 active_finally = frame.finally;
@@ -1088,12 +1242,29 @@ fn execute_into<'a>(
                 bindings = frame.bindings;
                 program = frame.code;
                 pc = frame.resume;
+                if request.start.is_some() && matches!(program.get(pc.wrapping_sub(1)),Some(Instruction::Drain{..}|Instruction::RequestCall{..})){
+                    pc-=1;
+                    continue $label;
+                }
                 write_table_value(&mut heap, &mut slots, frame.dst, result, element_domain)?;
+                // The implicit clone handler has returned. Its local objects
+                // (including caught exceptions) die before the caller releases
+                // the clone. Trace all roots to preserve escaped aliases.
+                if matches!(program.get(pc.wrapping_sub(1)),Some(Instruction::CloneCall{..})) {
+                    collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure,&[])?;
+                    reclaim_objects=false;
+                }
                 continue $label;
             }
             // Execution-local identities cannot reach the external caller.
             if matches!(result, Value::Object(_)) || matches!(&result, Value::Array(a) if a.has_identity_edges()) {
                 return Err(Error::UnsupportedValue);
+            }
+            if let Some(start)=request.start{
+
+                replace(&mut slots,request.base,result)?;
+                pc=start;
+                continue $label;
             }
             return Ok(result);
         }};
@@ -1103,18 +1274,33 @@ fn execute_into<'a>(
         ($label:lifetime, $action:expr, $before:expr) => {{
             let action = $action;
             let resume_before = $before;
+            let depth_before=stack.len();
             let exit = Unwind {
                 program: &mut program, slots: &mut slots, stack: &mut stack, suspended: &mut suspended,
                 bindings: &mut bindings, active_slots: &mut active_slots, active_method: &mut active_method,
                 active_closure: &mut active_closure,
                 active_finally: &mut active_finally, trace_body: &mut trace_body,
-                php_fatal, file, fatal, trace_work: &mut trace_remaining,
+                request_hooks:request.start.is_some(),php_fatal, file, fatal, trace_work: &mut trace_remaining,
                 heap: &mut heap, frame_storage: &mut frame_storage, next_gc: &mut next_gc,
                 gc_remaining: &mut gc_remaining, work: &mut exception_remaining,
             }.route(action, pc, resume_before)?;
+            reclaim_objects |= stack.len()<depth_before && method_allocations;
             match exit {
                 Exit::Next(target) => { pc = target; continue $label; },
                 Exit::Return(value) => complete_return!($label, value),
+                Exit::Uncaught(id,terminal)=>{
+                    if !request.uncaught(&mut slots,id)? {
+                        if request.shutdown { request.stop_queue(); }
+                        if !php_fatal{return Err(terminal)}
+                        if warning_source.and_then(|s|s.settings).is_none_or(|s|s.displays(crate::ini::Settings::E_ERROR)){
+                            let bytes=trace::render(&heap,id,file,true,output_limit,&mut trace_remaining)?;
+                            append_output(output,&bytes,output_limit)?;
+                        }
+                        request.status=255;
+                    }
+                    pc=request.start.ok_or(Error::InvalidProgram)?;
+                    continue $label;
+                }
             }
         }};
     }
@@ -1143,6 +1329,30 @@ fn execute_into<'a>(
         }};
     }
 
+    // The offset is checked before a writable table is acquired. A caught
+    // TypeError must not commit a bucket or separate the destination.
+    macro_rules! offset_key {
+        ($label:lifetime,$value:expr,$prefix:expr,$suffix:expr) => {{
+            let raw=$value;
+            if matches!(raw,Value::Array(_)|Value::Object(_)) && (php_fatal || has_handlers) {
+                let name=match raw {
+                    Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,
+                    _=>b"array".as_slice(),
+                };
+                let message=ByteString::from_slices(&[$prefix,name,$suffix],limits.string_bytes,limits.string_bytes)?;
+                route_exception!($label,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
+            }
+            array_key(raw)?
+        }};
+    }
+    macro_rules! object_offset {
+        ($label:lifetime,$id:expr) => {{
+            if !php_fatal && !has_handlers {return Err(Error::UnsupportedOperands);}
+            let name=trace::object_name(&heap,*$id,source.map(|s|s.layout),classes)?;
+            let message=ByteString::from_slices(&[b"Cannot use object of type ",name,b" as array"],limits.string_bytes,limits.string_bytes)?;
+            route_exception!($label,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+        }};
+    }
     macro_rules! constant_name_argument {
         ($label:lifetime, $function:expr, $parameter:expr, $value:expr, $arguments:expr) => {{
             let value = $value;
@@ -1228,9 +1438,31 @@ fn execute_into<'a>(
             field
         }};
     }
+    // Only the VM's implicit __clone frame can reinitialize its own fields.
+    // A bit is consumed after a successful store, never on a failed coercion.
+    macro_rules! clone_bit {
+        ($id:expr,$name:expr) => {{
+            if stack.last().is_some_and(|f|matches!(f.code.get(f.resume.wrapping_sub(1)),Some(Instruction::CloneCall{..})))
+                && matches!(slots.get(0),Some(Value::Object(receiver)) if *receiver==$id) {
+                let tag=usize::from(heap.object_class($id)?);
+                let index=classes.get(tag.wrapping_sub(1)).and_then(|c|c.properties.iter().position(|(key,_)|key.as_bytes()==$name.as_bytes())).ok_or(Error::InvalidProgram)?;
+                1u64<<index
+            } else {0u64}
+        }};
+    }
     macro_rules! writable_field {
         ($label:lifetime,$id:expr,$name:expr,$action:expr) => {{
             let field=field_authority!($label,$id,$name);
+            if let Some(info)=field.filter(|f|f.readonly){
+                let bit=clone_bit!($id,$name);
+                let initialized=!matches!(heap.property($id,$name.as_bytes())?,Some(Value::Undefined));
+                let action:&[u8]=$action;
+                if (initialized && !stack.last().is_some_and(|f|bit & !f.clone_written != 0)) || action==b"indirectly modify" {
+                    let owner=source.and_then(|s|s.layout.classes.get(info.owner)).ok_or(Error::InvalidProgram)?;
+                    let message=ByteString::from_slices(&[b"Cannot ",action,b" readonly property ",owner.as_bytes(),b"::$",$name.as_bytes()],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!($label,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                }
+            }
             if let Some(info)=field.filter(|f|f.setter.is_some()){
                 let scope=class_authority::scope(source,trace_body);
                 if let Some(message)=class_authority::write_error(source.ok_or(Error::InvalidProgram)?,info,scope,&ancestors,$action,$name.as_bytes(),limits.string_bytes)?{
@@ -1253,6 +1485,21 @@ fn execute_into<'a>(
     'dispatch: for _ in 0..limits.steps {
         let instr = program.get(pc).ok_or(Error::MissingReturn)?;
         match instr {
+            Instruction::BindGlobal { dst, root } => {
+                if element_domain || (active_method && (*dst==0 || stack.is_empty())) || source.is_none(){return Err(Error::InvalidProgram)}
+                if heap.live_slots()>=next_gc {
+                    collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure,&[])?;
+                }
+                // The oldest saved frame is the request root, even in a nested call.
+                let (home,count)=match stack.first_mut(){
+                    Some(frame)=>(&mut frame.slots,&mut frame.bindings),
+                    None=>(&mut slots,&mut bindings),
+                };
+                let raw=home.get(*root).ok_or(Error::InvalidSlot)?;
+                let id=if matches!(raw,Value::Undefined){heap.reference_for(&Value::Null)?}else{heap.reference_for(raw)?};
+                replace_binding(&mut heap,home,count,*root,Value::Reference(id),false)?;
+                replace_binding(&mut heap,&mut slots,&mut bindings,*dst,Value::Reference(id),false)?;
+            },
             Instruction::BindAlias { dst, src } => {
                 // A bind to an existing cell does not allocate or trigger collection.
                 if heap.live_slots() >= next_gc && !matches!(slots.get(*src), Some(Value::Reference(_))) {
@@ -1261,10 +1508,15 @@ fn execute_into<'a>(
                 let raw=slots.get(*src).ok_or(Error::InvalidSlot)?;
                 let payload=heap.dereference(raw)?;
                 if !compound_value(payload) && !matches!(payload,Value::Undefined) {return Err(Error::UnsupportedValue);}
-                let id=if element_domain {
-                    if let Value::Array(table)=raw{heap.reference_flat_vm_table(table)?}else{heap.reference_for(raw)?}
-                }else{heap.reference_for(raw)?};
-                replace_binding(&mut heap,&mut slots,&mut bindings,*src,Value::Reference(id),element_domain)?;
+                // An existing, validated cell is already bound to the source.
+                // Avoid a second dereference and a no-op link transition.
+                let id=if let Value::Reference(id)=raw{*id}else{
+                    let id=if element_domain {
+                        if let Value::Array(table)=raw{heap.reference_flat_vm_table(table)?}else{heap.reference_for(raw)?}
+                    }else{heap.reference_for(raw)?};
+                    replace_binding(&mut heap,&mut slots,&mut bindings,*src,Value::Reference(id),element_domain)?;
+                    id
+                };
                 replace_binding(&mut heap,&mut slots,&mut bindings,*dst,Value::Reference(id),element_domain)?;
             },
             Instruction::ElementPathAlias { dst,array,parent,key } => {
@@ -1320,7 +1572,14 @@ fn execute_into<'a>(
                 }
                 let Value::Object(id)=read_value!(*object)? else {return Err(Error::UnsupportedOperands);};
                 let id=*id;
-                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some()) { return Err(Error::UnsupportedOperands); }
+                if let Some(field)=writable_field!('dispatch,id,name,b"indirectly modify").filter(|f|f.contract.is_some()){
+                    if field.contract.is_some_and(|c|!c.nullable)&&matches!(heap.property(id,name.as_bytes())?,Some(Value::Undefined)){
+                        let owner=source.and_then(|s|s.layout.classes.get(field.owner)).ok_or(Error::InvalidProgram)?;
+                        let message=ByteString::from_slices(&[b"Cannot access uninitialized non-nullable property ",owner.as_bytes(),b"::$",name.as_bytes(),b" by reference"],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                    }
+                    return Err(Error::UnsupportedOperands)
+                }
                 let reference=heap.reference_property(id,name)?;
                 replace_binding(&mut heap,&mut slots,&mut bindings,*dst,Value::Reference(reference),element_domain)?;
             },
@@ -1328,7 +1587,7 @@ fn execute_into<'a>(
                 let Value::Object(id)=read_value!(*object)? else {return Err(Error::UnsupportedOperands);};
                 let id=*id;
                 let Some(Value::Reference(reference))=slots.get(*src) else {return Err(Error::ReferenceArgument);};
-                if writable_field!('dispatch,id,name,b"modify").is_some_and(|f|f.contract.is_some()) { return Err(Error::UnsupportedOperands); }
+                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some()) { return Err(Error::UnsupportedOperands); }
                 heap.bind_property(id,name,*reference)?;
             },
             Instruction::PropertyUnset { object, name } => {
@@ -1338,6 +1597,32 @@ fn execute_into<'a>(
                     heap.set_property(id,name,&Value::Undefined)?;
                 } else { heap.unset_property(id,name.as_bytes())?; }
             },
+            Instruction::CloneObject{dst,src,temporary}=>{
+                method_allocations=true;
+                if reclaim_objects || heap.live_slots()>=next_gc || matches!(program.get(pc.wrapping_sub(1)),Some(Instruction::Clear{..})) {
+                    reclaim_objects=false;
+                    collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure,&[])?;
+                }
+                let Value::Object(id)=read_value!(*src)? else {
+                    let message=ByteString::from_slices(&[b"__clone method called on non-object"],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                };
+                let tag=heap.object_class(*id)?;
+                if tag>0 && tag<=64 && source.is_some_and(|s|s.layout.generator(tag).is_some() || s.layout.enum_mask&(1u64<<(tag-1))!=0){
+                    if !php_fatal && !has_handlers{return Err(Error::UnsupportedOperands);}
+                    let name=trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?;
+                    let message=ByteString::from_slices(&[b"Trying to clone an uncloneable object of class ",name],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                }
+                let copy=heap.shallow_clone(*id)?;
+                write(&mut heap,&mut slots,*dst,Value::Object(copy))?;
+                if *temporary {
+                    replace(&mut slots,*src,Value::Undefined)?;
+                    // Preserve the release order of nested temporaries. The
+                    // new object and all caller aliases are already roots.
+                    collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure,&[])?;
+                }
+            },
             Instruction::ObjectNew { dst } => {
                 // No unrooted instruction intermediate is live at this point.
                 if heap.live_slots() >= next_gc {
@@ -1346,10 +1631,20 @@ fn execute_into<'a>(
                 let id=heap.object()?;
                 write(&mut heap,&mut slots,*dst,Value::Object(id))?;
             },
-            Instruction::ThrowableNew { dst, class, args } => {
-                let [message, code, previous] = *args;
+            Instruction::ThrowableNew {dst,..}|Instruction::ErrorExceptionNew{dst,..}=>{
+                let (class,[message,code,severity,filename,line,previous])=match instr{
+                    Instruction::ThrowableNew{class,args:[m,c,p],..}=>(*class,[*m,*c,None,None,None,*p]),
+                    Instruction::ErrorExceptionNew{args,..}=>(ThrowableClass::ErrorException,*args),
+                    _=>return Err(Error::InvalidProgram)
+                };
                 let message = if let Some(slot) = message {
                     let value = read_value!(slot)?;
+                    if matches!(value,Value::Object(_)|Value::Array(_)) && (has_handlers||php_fatal){
+                        let ty=if let Value::Object(id)=value{trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?}else{b"array".as_slice()};
+                        let (owner,call):(&[u8],&[u8])=if class==ThrowableClass::ErrorException{(b"ErrorException",b"ErrorException->__construct")}else if CatchTypes::for_class(b"Error").matches(class){(b"Error",b"Error->__construct")}else{(b"Exception",b"Exception->__construct")};
+                        let message=ByteString::from_slices(&[owner,b"::__construct(): Argument #1 ($message) must be of type string, ",ty,b" given"],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},Some((call,&[value])));
+                    }
                     if matches!(value, Value::Null) { return Err(Error::UnsupportedOperands); }
                     let Value::Bytes(bytes) = scalar_cast::apply(CastKind::String, value, limits.string_bytes, &mut cast_remaining)?
                     else { return Err(Error::InvalidProgram); };
@@ -1371,10 +1666,25 @@ fn execute_into<'a>(
                 if heap.live_slots() >= next_gc {
                     collect_at_pressure(&mut heap, &slots, &stack, active_slots, &mut next_gc, &mut gc_remaining, &suspended, active_closure, &[])?;
                 }
-                let object = heap.new_throwable(*class, message, code, previous)?;
+                let severity=if let Some(s)=severity{integer_coercion::parameter(read_value!(s)?,limits.string_bytes)?}else{1};
+                let filename=if let Some(s)=filename{match read_value!(s)?{
+                    Value::Null=>None,Value::Bytes(b)=>Some(b.share()),_=>return Err(Error::UnsupportedOperands)
+                }}else{None};
+                let line=if let Some(s)=line{match read_value!(s)?{
+                    Value::Null=>None,v=>Some(u32::try_from(integer_coercion::parameter(v,limits.string_bytes)?).map_err(|_|Error::UnsupportedOperands)?)
+                }}else{None};
+                let object = heap.new_throwable(class, message, code, previous)?;
                 if let Some(source) = source {
-                    let location = trace::capture(source, trace::Active { body: trace_body, pc, slots: &slots },
+                    let mut location = trace::capture(source, trace::Active { body: trace_body, pc, slots: &slots },
                                                    &stack, &heap, None, &mut trace_remaining)?;
+                    if class==ThrowableClass::FiberError {
+                        if let Some(caller)=stack.last(){
+                            location.line=trace::site(source.layout,caller.trace_body,caller.resume.saturating_sub(1)).map_or(location.line,|s|s.line);
+                        }
+                    }
+                    location.severity=severity;
+                    if let Some(line)=line {location.line=line;}else if filename.is_some(){location.line=0;}
+                    location.filename=filename;
                     heap.set_throwable_trace(object, location)?;
                 }
                 write(&mut heap, &mut slots, *dst, Value::Object(object))?;
@@ -1382,6 +1692,17 @@ fn execute_into<'a>(
             Instruction::Throw { src } => {
                 let raised = Raised::from_operand(read_value!(*src)?, &heap)?;
                 route_exception!('dispatch, raised, None);
+            },
+            Instruction::MissingMethod{receiver,name}=>{
+                let target=read_value!(*receiver)?;
+                let message=if let Value::Object(id)=target{
+                    let owner=trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?;
+                    ByteString::from_slices(&[b"Call to undefined method ",owner,b"::",name.as_bytes(),b"()"],limits.string_bytes,limits.string_bytes)?
+                }else{
+                    let kind=diagnostics::Context::receiver_name(target)?;
+                    ByteString::from_slices(&[b"Call to a member function ",name.as_bytes(),b"() on ",kind],limits.string_bytes,limits.string_bytes)?
+                };
+                route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
             },
             Instruction::StaticConstructorFault { message } => {
                 let terminal = Error::UncaughtThrown(ThrowableClass::Error);
@@ -1447,7 +1768,13 @@ fn execute_into<'a>(
                     }
                 }
                 heap.charge_class_work(class_costs[*class])?;
-                if heap.live_slots()>=next_gc {collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure, &[])?;}
+                method_allocations |= active_method && source.is_some();
+                // A dropped method result or iterator may still be reachable through aliases,
+                // other frames or arrays. Reclaim only after a full root trace.
+                if reclaim_objects || heap.live_slots()>=next_gc {
+                    collect_at_pressure(&mut heap,&slots,&stack,active_slots,&mut next_gc,&mut gc_remaining,&suspended,active_closure, &[])?;
+                    reclaim_objects=false;
+                }
                 let tag=classes::tag(*class)?;
                 let id=if source.and_then(|s|s.layout.authority.types.get(*class)).is_some_and(|t|!t.fields.is_empty()) {
                     heap.class_object_with_uninitialized(tag,&c.properties,true)?
@@ -1463,6 +1790,7 @@ fn execute_into<'a>(
                             InstanceType::StdClass => tag == 0,
                             InstanceType::Throwable(types) =>
                                 ThrowableClass::from_tag(tag).is_some_and(|class| types.matches(class)),
+                            InstanceType::Generator=>source.is_some_and(|s|s.layout.generator(tag).is_some()),
                             InstanceType::Absent => false,
                         }
                     },
@@ -1477,9 +1805,12 @@ fn execute_into<'a>(
                         Value::Bool(type_inspection::declaration_exists(*op, name.as_bytes(), classes, source)?)
                     },
                     (TypeOperation::ClassExists | TypeOperation::InterfaceExists | TypeOperation::FunctionExists, _) => {
-                        // Conversion/error diagnostics for non-string names are
-                        // not yet linked to this introspection contract.
-                        return Err(Error::UnsupportedOperands);
+                        // Weak scalar conversions yield only numeric names or
+                        // the empty string, neither a PHP declaration name.
+                        if !source.is_some_and(|s|s.layout.strict_types) && matches!(read_value!(*src)?,Value::Int(_)|Value::Float(_)|Value::Bool(_)) {
+                            Value::Bool(false)
+                        }else{return Err(Error::UnsupportedOperands);}
+
                     },
                     (TypeOperation::MethodExists, value) => {
                         Value::Bool(type_inspection::method_exists(value, &heap, classes, source, &ancestors)?)
@@ -1567,15 +1898,35 @@ fn execute_into<'a>(
                         Value::Null
                     }
                 };
-                if active_method&&!scalar(&v){return Err(Error::UnsupportedValue);}
+                if active_method&&source.is_none()&&!scalar(&v){return Err(Error::UnsupportedValue);}
                 write(&mut heap,&mut slots,*dst,v)?;
+            },
+            Instruction::PropertyUpdateGuard {object,name,value,increment}=>{
+                if matches!((read_value!(*value)?,*increment),(Value::Int(i64::MAX),true)|(Value::Int(i64::MIN),false)){
+                    let Value::Object(id)=read_value!(*object)? else{return Err(Error::UnsupportedOperands)};
+                    if let Some(field)=class_authority::field(&heap,*id,name.as_bytes(),source,classes)?
+                        .filter(|f|f.contract.is_some_and(|c|c.kind==ParameterKind::Int)) {
+                        let owner=source.and_then(|s|s.layout.classes.get(field.owner)).ok_or(Error::InvalidProgram)?;
+                        let (action,bound):(&[u8],&[u8])=if *increment{(b"increment",b"maximal")}else{(b"decrement",b"minimal")};
+                        let ty=field.contract.ok_or(Error::InvalidProgram)?.name();
+                        let message=ByteString::from_slices(&[b"Cannot ",action,b" property ",owner.as_bytes(),b"::$",name.as_bytes(),b" of type ",ty,b" past its ",bound,b" value"],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
+                    }
+                }
             },
             Instruction::PropertySet { object, name, src } => {
                 let Value::Object(id)=read_value!(*object)? else {return Err(Error::UnsupportedOperands);};
                 let id=*id;
                 let field=writable_field!('dispatch,id,name,b"modify");
+                if field.is_none()&&source.is_some_and(|s|!s.layout.generators.is_empty()) {
+                    let tag=heap.object_class(id)?;
+                    if source.is_some_and(|s|s.layout.generator(tag).is_some()){
+                        let message=ByteString::from_slices(&[b"Cannot create dynamic property Generator::$",name.as_bytes()],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                    }
+                }
                 let v=read_value!(*src)?;
-                if !compound_value(v) || (active_method&&!scalar(v)) {return Err(Error::UnsupportedValue);}
+                if !compound_value(v) || (active_method&&source.is_none()&&!scalar(v)) {return Err(Error::UnsupportedValue);}
                 let v=if let Some((field,contract))=field.and_then(|f|f.contract.map(|c|(f,c))) {
                     let source=source.ok_or(Error::InvalidProgram)?;
                     let context=return_types::Context {heap:&heap,source,classes,ancestors:&ancestors,body:trace_body.unwrap_or(usize::MAX),pc};
@@ -1587,7 +1938,21 @@ fn execute_into<'a>(
                     };
                     value
                 }else{v.share()};
-                heap.set_property(id,name,&v)?;
+                let ty=if field.is_none() && source.is_some_and(|s|!s.layout.authority.types.is_empty()){
+                    let index=usize::from(heap.object_class(id)?).wrapping_sub(1);
+                    let ty=source.and_then(|s|s.layout.authority.types.get(index));
+                    if ty.is_some_and(|t|t.readonly_class) && heap.property(id,name.as_bytes())?.is_none(){
+                        let owner=source.and_then(|s|s.layout.classes.get(index)).ok_or(Error::InvalidProgram)?;
+                        let message=ByteString::from_slices(&[b"Cannot create dynamic property ",owner.as_bytes(),b"::$",name.as_bytes()],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                    }
+                    ty
+                }else{None};
+                heap.set_property_permitted(id,name,&v,ty.is_some_and(|t|t.dynamic))?;
+                if field.is_some_and(|f|f.readonly){
+                    let bit=clone_bit!(id,name);
+                    if let Some(frame)=stack.last_mut(){frame.clone_written|=bit;}
+                }
             },
             Instruction::MethodReceiver{dst,src,class}=>{
                 let Value::Object(id)=read_value!(*src)? else{return Err(Error::UnsupportedOperands);};
@@ -1637,9 +2002,94 @@ fn execute_into<'a>(
                 let object = heap.create_closure(*function, values)?;
                 write(&mut heap, &mut slots, *dst, Value::Object(object))?;
             },
-            Instruction::Call { dst, args, .. } | Instruction::MethodCall { dst, args, .. }
+            Instruction::ExceptionHandler{dst,src}=>{
+                let callback=if let Some(slot)=src{
+                    let value=read_value!(*slot)?.share();
+                    if !matches!(value,Value::Null){
+                        let context=source.ok_or(Error::InvalidProgram)?;
+                        match callables::resolve(&value,&heap,classes,context,class_authority::scope(source,trace_body),&ancestors,limits){
+                            Ok(target)=>{
+                                if target.method{method_authority!('dispatch,target.function,context.layout.bodies.get(target.function).ok_or(Error::InvalidFunction)?.name.as_bytes());}
+                            }
+                            Err(Error::UnsupportedOperands)=>{
+                                let message=request::invalid_callback(&value,limits.string_bytes)?;
+                                route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},Some((b"set_exception_handler".as_slice(),&[&value])));
+                            }
+                            Err(error)=>return Err(error)
+                        }
+                    }
+                    Some(value)
+                }else{None};
+                let previous=request.set(&mut stack,&mut slots,callback)?;
+                write(&mut heap,&mut slots,*dst,previous)?;
+            },
+            Instruction::ShutdownRegister{args}=>{
+                let callback=read_value!(args[0])?.share();
+                let context=source.ok_or(Error::InvalidProgram)?;
+                let target=callables::resolve(&callback,&heap,classes,context,class_authority::scope(source,trace_body),&ancestors,limits)?;
+                if target.method{method_authority!('dispatch,target.function,context.layout.bodies.get(target.function).ok_or(Error::InvalidFunction)?.name.as_bytes());}
+                request.register(&mut stack,&mut slots,&heap,args)?;
+            },
+            Instruction::TrackDestructor{src}=>{
+                let Value::Object(id)=read_value!(*src)? else{return Err(Error::InvalidProgram)};
+                let id=*id;
+                let index=usize::from(heap.object_class(id)?).checked_sub(1).ok_or(Error::InvalidProgram)?;
+                let class=classes.get(index).ok_or(Error::InvalidProgram)?;
+                heap.charge_class_work(class.methods.len()+1)?;
+                let function=classes::find_method(class,b"__destruct",true).ok_or(Error::InvalidFunction)?.function;
+                request.track(&mut stack,&mut slots,id,function)?;
+            },
+            Instruction::RequestEnd{base}=>{
+                if request.status!=0{return Err(Error::ExitStatus(request.status))}
+                let result=slots.get(*base).ok_or(Error::InvalidSlot)?;
+                return Ok(if matches!(result,Value::Undefined){Value::Null}else{result.share()})
+            },
+            Instruction::HandlerSet{dst,src,root,level}=>{
+                let callback=read_value!(*src)?.share();
+                let Value::Int(mask)=read_value!(*level)? else{return Err(Error::UnsupportedOperands)};
+                let mask=*mask;
+                if !matches!(callback,Value::Null){
+                    let context=source.ok_or(Error::InvalidProgram)?;
+                    let target=callables::resolve(&callback,&heap,classes,context,class_authority::scope(source,trace_body),&ancestors,limits)?;
+                    if target.method{method_authority!('dispatch,target.function,context.layout.bodies.get(target.function).ok_or(Error::InvalidFunction)?.name.as_bytes());}
+                }
+                let previous=user_handlers.install(&mut stack,&mut slots,*root,callback,mask)?;
+                write(&mut heap,&mut slots,*dst,previous)?;
+            },
+            Instruction::HandlerRestore{dst}=>{
+                user_handlers.restore(&mut stack,&mut slots)?;
+                write(&mut heap,&mut slots,*dst,Value::Bool(true))?;
+            },
+            Instruction::DiagnosticPrepare{base,src,level,event}=>{
+                let level=match level{
+                    Some(slot)=>match read_value!(*slot)?{Value::Int(n)=>*n,_=>return Err(Error::UnsupportedOperands)},
+                    None=>0
+                };
+                if matches!(event,DiagnosticEvent::User)&&!matches!(level,256|512|1024|16384){
+                    let message=ByteString::from_bytes(b"trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED",limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::ValueError,terminal:Error::UncaughtThrown(ThrowableClass::ValueError),message,trace:None},None);
+                }
+                let context=diagnostics::Context{source:source.ok_or(Error::InvalidProgram)?,body:trace_body,pc};
+                user_handlers.prepare(&heap,&mut slots,&stack,context,*base,*src,*event,level,limits.string_bytes,&mut string_update_remaining)?;
+            },
+            Instruction::DiagnosticFinish{base}=>{
+                handlers::finish(&mut slots,*base,warning_source.and_then(|s|s.settings),output,output_limit)?;
+            },
+            Instruction::RequestCall{dst,args,..}|Instruction::Drain{dst,args,..}
+            | Instruction::HandlerCall{dst,args,..}|Instruction::CloneCall{dst,args}|Instruction::DebugCall {dst,args} | Instruction::Call { dst, args, .. } | Instruction::MethodCall { dst, args, .. }
             | Instruction::MethodNamedCall { dst, args, .. } | Instruction::DynamicCall { dst, args, .. } => {
+                let args=if matches!(instr,Instruction::RequestCall{..}){
+                    let Some(count)=request.poll(&mut slots)? else{pc+=1;continue};
+                    args.get(..count).ok_or(Error::InvalidProgram)?
+                }else{args.as_slice()};
+                let mut magic_key=None;
                 let (function, next_method, bound_receiver, target_closure) = match instr {
+                    Instruction::Drain{shutdown,..}=>{
+                        replace(&mut slots,args[0],Value::Undefined)?;
+                        let Some((id,function))=request.take(&heap,&mut stack,&mut slots,&suspended,active_closure,*shutdown,&mut gc_remaining)? else{pc+=1;continue};
+                        replace(&mut slots,args[0],Value::Object(id))?;
+                        (function,true,None,None)
+                    },
                     Instruction::Call { function, .. } => {
                         if let Some(context)=source.filter(|s|!s.layout.authority.method_visibility.is_empty()) {
                             let name=context.layout.bodies.get(*function).ok_or(Error::InvalidProgram)?.name.as_bytes();
@@ -1647,18 +2097,69 @@ fn execute_into<'a>(
                         }
                         (*function,false,None,None)
                     },
-                    Instruction::DynamicCall { callable, .. } => {
+                    Instruction::RequestCall{callable,..}|Instruction::HandlerCall{callable,..}|Instruction::DynamicCall { callable, .. } => {
+                        let handling=matches!(instr,Instruction::HandlerCall{..});
+                        if handling && matches!(read_value!(*callable)?,Value::Null){
+                            write(&mut heap,&mut slots,*dst,Value::Bool(false))?;
+                            pc=pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                            continue
+                        }
                         // Snapshot the callable before class-work charging or frame creation.
                         let callback = read_value!(*callable)?.share();
                         let context = source.ok_or(Error::InvalidProgram)?;
-                        let target = callables::resolve(
+                        let target = match callables::resolve(
                             &callback, &heap, classes, context,
                             class_authority::scope(source, trace_body), &ancestors, limits,
-                        )?;
+                        ){
+                            Err(Error::UnsupportedOperands) if matches!(instr,Instruction::DynamicCall{..})=>{
+                                let direct=trace::site(context.layout,trace_body,pc).is_some_and(|s|s.direct);
+                                let this=if !direct && active_method{
+                                    let Value::Object(id)=read_value!(0)? else{return Err(Error::InvalidProgram)};
+                                    Some(*id)
+                                }else{None};
+                                let relative=if direct{None}else{match &callback{
+                                    Value::Bytes(raw) if raw.as_bytes().get(..6).is_some_and(|p|p.eq_ignore_ascii_case(b"self::"))=>Some(&raw.as_bytes()[6..]),
+                                    Value::Array(a) if a.len()==2 && matches!(a.get(&ArrayKey::int(0)),Some(Value::Bytes(n)) if n.as_bytes().eq_ignore_ascii_case(b"self"))=>{
+                                        match a.get(&ArrayKey::int(1)){Some(Value::Bytes(n))=>Some(n.as_bytes()),_=>None}
+                                    },
+                                    _=>None
+                                }};
+                                let converted;
+                                let callback=if let Some(member)=relative{
+                                    let Some(scope)=class_authority::scope(source,trace_body) else{
+                                        let message=ByteString::from_bytes(b"call_user_func(): Argument #1 ($callback) must be a valid callback, cannot access \"self\" when no class scope is active",limits.string_bytes)?;
+                                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
+                                    };
+                                    if warning_source.is_some_and(|s|s.settings.is_some_and(|ini|ini.displays(crate::ini::Settings::E_DEPRECATED))){
+                                        let line=trace::site(context.layout,trace_body,pc).ok_or(Error::InvalidProgram)?.line;
+                                        diagnostics::render_at(output,output_limit,context.file,line,b"\nDeprecated: ",&[b"Use of \"self\" in callables is deprecated"])?;
+                                    }
+                                    let owner=context.layout.classes.get(scope).ok_or(Error::InvalidProgram)?;
+                                    converted=Value::Bytes(ByteString::from_slices(&[owner.as_bytes(),b"::",member],limits.string_bytes,limits.string_bytes)?);
+                                    &converted
+                                }else{&callback};
+                                let resolved=if relative.is_some(){match callables::resolve(callback,&heap,classes,context,class_authority::scope(source,trace_body),&ancestors,limits){
+                                    Ok(t)=>Some(t),Err(Error::UnsupportedOperands)=>None,Err(e)=>return Err(e)
+                                }}else{None};
+                                if let Some(target)=resolved{target}
+                                else if let Some((target,key))=callables::magic(callback,this,&heap,classes,context,&ancestors,limits)? {
+                                    if element_domain{return Err(Error::UnsupportedOperands);}
+                                    magic_key=Some(key);
+                                    target
+                                }else{
+                                if !direct && !has_handlers && !php_fatal {return Err(Error::UnsupportedOperands);}
+                                let message=callables::invalid_dynamic(callback,&heap,classes,context,direct,stack.is_empty(),limits.string_bytes)?;
+                                let class=if !direct && (matches!(callback,Value::Array(_))||matches!(callback,Value::Bytes(s) if s.as_bytes().windows(2).any(|w|w==b"::"))){ThrowableClass::TypeError}else{ThrowableClass::Error};
+                                route_exception!('dispatch,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},None);
+                                }
+                            }
+                            other=>other?
+                        };
                         let function = target.function;
                         let f = functions.get(function).ok_or(Error::InvalidFunction)?;
                         if f.ref_mask != 0 { return Err(Error::ReferenceArgument); }
-                        let supplied = args.len().checked_add(usize::from(target.receiver.is_some())).ok_or(Error::ArgumentCount)?;
+                        let supplied = if magic_key.is_some(){2}else{args.len()}.checked_add(usize::from(target.receiver.is_some())).ok_or(Error::ArgumentCount)?;
+                        if magic_key.is_some() && supplied!=f.params {return Err(Error::ArgumentCount);}
                         let body = context.layout.bodies.get(function).ok_or(Error::InvalidProgram)?;
                         if body.variadic {
                             // The closed reference-table domain has a separate
@@ -1667,12 +2168,35 @@ fn execute_into<'a>(
                                 return Err(Error::UnsupportedOperands);
                             }
                             if supplied > MAX_ARGS { return Err(Error::ArgumentCount); }
-                        } else if supplied > f.params { return Err(Error::ArgumentCount); }
+                        } else if !handling && !matches!(instr,Instruction::RequestCall{..}) && supplied > f.params { return Err(Error::ArgumentCount); }
                         if target.method {
                             let name = context.layout.bodies.get(function).ok_or(Error::InvalidProgram)?.name.as_bytes();
                             method_authority!('dispatch,function,name);
                         }
                         (function,target.receiver.is_some(),target.receiver,target.closure)
+                    },
+                    Instruction::CloneCall{..}=>{
+                        let Value::Object(id)=read_value!(args[0])? else{return Err(Error::InvalidProgram)};
+                        let tag=usize::from(heap.object_class(*id)?);
+                        heap.charge_class_work(32)?;
+                        let Some(method)=classes.get(tag.wrapping_sub(1)).and_then(|class|classes::find_method(class,b"__clone",true)) else{pc+=1;continue};
+                        let function=method.function;
+                        method_authority!('dispatch,function,b"__clone");
+                        (function,true,None,None)
+                    },
+                    Instruction::DebugCall { .. } => {
+                        let value=read_value!(args[0])?;
+                        let hook=match value {
+                            Value::Object(id)=>classes::debug_hook(&heap,*id,classes)?,
+                            _=>None,
+                        };
+                        let Some(function)=hook else {
+                            var_dump::append(output,value,output_limit,&heap,source,classes)?;
+                            pc=pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                            continue;
+                        };
+                        method_authority!('dispatch,function,b"__debugInfo");
+                        (function,true,None,None)
                     },
                     Instruction::MethodCall { class, function, .. } => {
                         let Value::Object(id) = read(&heap, &slots, args[0])? else { return Err(Error::UnsupportedOperands); };
@@ -1694,7 +2218,9 @@ fn execute_into<'a>(
                                     classes::ThrowableMethod::Message => Value::Bytes(data.message(limits.string_bytes)?),
                                     classes::ThrowableMethod::Code => Value::Int(data.code),
                                     classes::ThrowableMethod::Previous => data.previous(),
-                                    classes::ThrowableMethod::File => Value::Bytes(throwable_file.read()?),
+                                    classes::ThrowableMethod::Severity if data.class()==ThrowableClass::ErrorException=>Value::Int(heap.throwable_trace(*id).map_or(1,|t|t.severity)),
+                                    classes::ThrowableMethod::Severity=>return Err(Error::UnsupportedOperands),
+                                    classes::ThrowableMethod::File => Value::Bytes(match heap.throwable_trace(*id).and_then(|t|t.filename.as_ref()){Some(b)=>b.share(),None=>throwable_file.read()?}),
                                     classes::ThrowableMethod::Line => {
                                         Value::Int(i64::from(heap.throwable_trace(*id).map_or(0, |entry| entry.line)))
                                     },
@@ -1719,10 +2245,10 @@ fn execute_into<'a>(
                 };
                 let f = functions.get(function).ok_or(Error::InvalidFunction)?;
                 let receiver_offset = usize::from(bound_receiver.is_some());
-                let supplied_count = args.len().checked_add(receiver_offset).ok_or(Error::ArgumentCount)?;
+                let supplied_count = if magic_key.is_some(){2+receiver_offset}else{args.len().checked_add(receiver_offset).ok_or(Error::ArgumentCount)?};
                 // Static Call already contains a compiler-packed variadic array.
                 // Only the dynamic positional ABI materializes a new rest table.
-                let dynamic = matches!(instr, Instruction::DynamicCall { .. });
+                let dynamic = matches!(instr, Instruction::DynamicCall { .. }|Instruction::HandlerCall{..}|Instruction::RequestCall{..});
                 let body = if dynamic { source.and_then(|source| source.layout.bodies.get(function)) } else { None };
                 let dynamic_rest = dynamic && body.is_some_and(|body| body.variadic);
                 let fixed = f.params.checked_sub(usize::from(dynamic_rest)).ok_or(Error::InvalidProgram)?;
@@ -1732,6 +2258,28 @@ fn execute_into<'a>(
                 let omitted = if supplied_fixed != fixed && (next_method || dynamic) {
                     let body = body.or_else(|| source.and_then(|source| source.layout.bodies.get(function)))
                         .ok_or(Error::ArgumentCount)?;
+                    let required=fixed.checked_sub(body.parameter_defaults.len()).ok_or(Error::InvalidProgram)?;
+                    if php_fatal && supplied_fixed<required && body.closure_identity.is_none() && matches!(instr,Instruction::DynamicCall{..}|Instruction::MethodNamedCall{..}){
+                        let ctx=source.ok_or(Error::InvalidProgram)?;
+                        let receiver=usize::from(next_method);
+                        let n=supplied_fixed.checked_sub(receiver).ok_or(Error::InvalidProgram)?;
+                        let owner=body.class.and_then(|c|ctx.layout.classes.get(c)).map_or(b"".as_slice(),|s|s.as_bytes());
+                        let sep=if owner.is_empty(){b"".as_slice()}else{b"::"};
+                        let name=ctx.layout.display_name(body);
+                        let line=trace::site(ctx.layout,trace_body,pc).ok_or(Error::InvalidProgram)?.line;
+                        let message=ByteString::from_slices(&[b"Too few arguments to function ",owner,sep,name,b"(), ",
+                            integer_bytes(n as i64,&mut [0;20]),b" passed in ",ctx.file,b" on line ",integer_bytes(i64::from(line),&mut [0;20]),
+                            if required==fixed && !body.variadic{b" and exactly "}else{b" and at least "},
+                            integer_bytes((required-receiver) as i64,&mut [0;20]),b" expected"],limits.string_bytes,limits.string_bytes)?;
+                        let mut values=Vec::new();
+                        values.try_reserve_exact(n).map_err(|_|Error::ResourceLimit)?;
+                        for &arg in args.iter().skip(receiver.checked_sub(receiver_offset).ok_or(Error::InvalidProgram)?){values.push(read_value!(arg)?);}
+                        let called=ByteString::from_slices(&[owner,sep,name],limits.string_bytes,limits.string_bytes)?;
+                        let mut trace=trace::capture(ctx,trace::Active{body:trace_body,pc,slots:&slots},&stack,&heap,Some((called.as_bytes(),&values)),&mut trace_remaining)?;
+                        if let Some(site)=body.sites.first(){trace.line=site.line;}
+                        let class=ThrowableClass::ArgumentCountError;
+                        route_exit!('dispatch,Action::Raise(Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:Some(trace)}),pc);
+                    }
                     // A direct named-method call already supplies its receiver
                     // as argument zero; a dynamic method supplies it separately.
                     callback_arguments::omitted(fixed, usize::from(next_method),
@@ -1739,7 +2287,16 @@ fn execute_into<'a>(
                 } else { &[] };
                 if next_method {
                     for (index, arg) in args.iter().enumerate().skip(usize::from(bound_receiver.is_none())) {
+                        if source.is_some() && matches!(read_value!(*arg)?,Value::Object(_)) {
+                            // The caller will clear argument slots on return.
+                            // A later allocation must trace other aliases first.
+                            reclaim_objects=true;
+                        }
                         if !scalar(read_value!(*arg)?) &&
+                            !(source.is_some() && f.ref_mask==0 && compound_value(read_value!(*arg)?)) &&
+                            !matches!(instr,Instruction::RequestCall{..}) &&
+                            !(index+receiver_offset==2 && matches!(read_value!(*arg)?,Value::Array(_)) &&
+                              source.and_then(|s|s.layout.bodies.get(function)).is_some_and(|b|b.name.as_bytes().eq_ignore_ascii_case(b"__call"))) &&
                             !f.code.iter().take_while(|entry| matches!(entry,
                                 Instruction::VerifyParameter { .. } | Instruction::VerifyGeneralParameter { .. }))
                                 .any(|entry| matches!(entry, Instruction::VerifyParameter { slot, .. } if *slot == index + receiver_offset))
@@ -1749,9 +2306,9 @@ fn execute_into<'a>(
                     }
                 }
                 if active_method {
-                    if next_method && bound_receiver.is_none() && args.first()!=Some(&0) { return Err(Error::InvalidProgram); }
+                    if source.is_none() && next_method && bound_receiver.is_none() && args.first()!=Some(&0) { return Err(Error::InvalidProgram); }
                     for arg in args.iter().skip(usize::from(next_method && bound_receiver.is_none())) {
-                        if !scalar(read_value!(*arg)?) { return Err(Error::UnsupportedValue); }
+                        if !scalar(read_value!(*arg)?) && !(source.is_some() && f.ref_mask==0 && compound_value(read_value!(*arg)?)) { return Err(Error::UnsupportedValue); }
                     }
                 }
                 if stack.len() >= MAX_CALL_DEPTH { return Err(Error::CallDepth); }
@@ -1771,6 +2328,16 @@ fn execute_into<'a>(
                 if let Some(receiver) = bound_receiver {
                     replace(&mut next, 0, Value::Object(receiver))?;
                 }
+                if let Some(key)=magic_key {
+                    let mut table=empty_array(mode);
+                    for arg in args{
+                        let value=read_value!(*arg)?;
+                        if !compound_value(value){return Err(Error::UnsupportedValue);}
+                        table.append(value.share()).map_err(|(e,_)|Error::Data(e))?;
+                    }
+                    replace(&mut next,receiver_offset,Value::Bytes(key))?;
+                    replace(&mut next,receiver_offset+1,Value::Array(table))?;
+                }else{
                 for (argument_index, arg) in args.iter().take(positional_count).enumerate() {
                     let i = argument_index + receiver_offset;
                     if element_domain {
@@ -1800,6 +2367,7 @@ fn execute_into<'a>(
                         replace_binding(&mut heap,&mut next,&mut next_bindings,i,value,element_domain)?;
                     } else { replace(&mut next,i,value)?; }
                 }
+                }
                 for (index, value) in (supplied_fixed..).zip(omitted) {
                     if !scalar(value) || f.ref_mask & (1u32 << index) != 0 { return Err(Error::InvalidProgram); }
                     replace(&mut next, index, value.share())?;
@@ -1826,7 +2394,7 @@ fn execute_into<'a>(
                 }
                 crate::memory::reserve(&mut stack,1,MAX_CALL_DEPTH)?;
                 let resume = pc.checked_add(1).ok_or(Error::InvalidTarget)?;
-                stack.push(SavedFrame { slots, bindings, code: program, resume, dst: *dst, method: active_method, finally: active_finally, trace_body, closure: active_closure });
+                stack.push(SavedFrame { clone_written:0, request_argc: args.len(), slots, bindings, code: program, resume, dst: *dst, method: active_method, finally: active_finally, trace_body, closure: active_closure });
                 active_closure = target_closure;
                 active_method=next_method;
                 active_finally=function_finally[function];
@@ -1839,7 +2407,12 @@ fn execute_into<'a>(
                 // becomes an alias to the callee's writable registers.
                 let callback = read_value!(*callable)?.share();
                 let raw = read_value!(*arguments)?;
-                let Value::Array(table) = raw else { return Err(Error::UnsupportedOperands); };
+                let Value::Array(table) = raw else {
+                    if !php_fatal && !has_handlers{return Err(Error::UnsupportedOperands);}
+                    let ty:&[u8]=match raw{Value::Null=>b"null",Value::Bytes(_)=>b"string",Value::Bool(_)=>b"bool",Value::Int(_)=>b"int",Value::Float(_)=>b"float",Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,_=>return Err(Error::UnsupportedOperands)};
+                    let message=ByteString::from_slices(&[b"call_user_func_array(): Argument #2 ($args) must be of type array, ",ty,b" given"],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
+                };
                 if table.len() > MAX_ARGS { return Err(Error::ArgumentCount); }
                 let context = source.ok_or(Error::InvalidProgram)?;
                 let target = callables::resolve(
@@ -1923,7 +2496,7 @@ fn execute_into<'a>(
                 }
                 crate::memory::reserve(&mut stack, 1, MAX_CALL_DEPTH)?;
                 let resume = pc.checked_add(1).ok_or(Error::InvalidTarget)?;
-                stack.push(SavedFrame { slots, bindings, code: program, resume, dst: *dst,
+                stack.push(SavedFrame { clone_written:0, request_argc: 0, slots, bindings, code: program, resume, dst: *dst,
                     method: active_method, finally: active_finally, trace_body, closure: active_closure });
                 active_closure = target.closure;
                 active_method = target.receiver.is_some();
@@ -1996,7 +2569,7 @@ fn execute_into<'a>(
                         message, trace: None,
                     }, Some((function, arguments)));
                 }
-                let inserted = global_constants.insert(&name, value, limits)?;
+                let inserted = name.as_bytes()!=b"__COMPILER_HALT_OFFSET__" && global_constants.insert(&name, value, limits)?;
                 if !inserted { context.constant_redefinition(name.as_bytes(), output, output_limit)?; }
                 write(&mut heap, &mut slots, *dst, Value::Bool(inserted))?;
             },
@@ -2050,12 +2623,12 @@ fn execute_into<'a>(
             Instruction::QuietArrayGet { dst, array, key } => {
                 let key=read_value!(*key)?;
                 let v=match read_raw(&heap,&slots,*array)? {
-                    Value::Array(a)=>match a.get(&array_key(key)?) {Some(v)=>heap.dereference(v)?.share(),None=>Value::Null},
+                    Value::Array(a)=>match a.get(&offset_key!('dispatch,key,b"Cannot access offset of type ",b" in isset or empty")) {Some(v)=>heap.dereference(v)?.share(),None=>Value::Null},
                     Value::Bytes(s) => match string_offset::read(s, key, limits.string_bytes, &mut string_operation_remaining, &mut offset_reads)? {
                         string_offset::OffsetRead::Present(value) => Value::Bytes(value),
                         string_offset::OffsetRead::Missing(_) => Value::Null,
                     },
-                    Value::Object(_) => return Err(Error::UnsupportedOperands),
+                    Value::Object(id) => object_offset!('dispatch,id),
                     _=>Value::Null,
                 };
                 write(&mut heap,&mut slots,*dst,v)?;
@@ -2069,7 +2642,7 @@ fn execute_into<'a>(
                     },
                     _=>Value::Null,
                 };
-                if active_method&&!scalar(&v){return Err(Error::UnsupportedValue);}
+                if active_method&&source.is_none()&&!scalar(&v){return Err(Error::UnsupportedValue);}
                 write(&mut heap,&mut slots,*dst,v)?;
             },
             Instruction::Cast { dst, kind, src } => {
@@ -2137,7 +2710,9 @@ fn execute_into<'a>(
                         string_increment::charge(&mut string_update_remaining,s.len())?;
                     }
                 }
-                let v=if array_union::applies(*op,a,b) {
+                let v=if let (Value::Int(x),Value::Int(y),Op::Add|Op::IncrementNumeric)=(a,b,*op){
+                    x.checked_add(*y).map(Value::Int).unwrap_or_else(||Value::Float(*x as f64+*y as f64))
+                }else if array_union::applies(*op,a,b) {
                     array_union::union(a,b,dst==left,&mut array_union_remaining)?
                 } else if array_compare::applies_with_heap(*op,a,b) {
                     let distinct_enum=if let (Value::Object(x),Value::Object(y))=(a,b){
@@ -2282,8 +2857,7 @@ fn execute_into<'a>(
                     // Unlike ordinary dimension access, PHP list assignment
                     // from a scalar produces null without an offset warning.
                     value if scalar(value) => Value::Null,
-                    // Objects would require the ArrayAccess contract. Keep
-                    // them outside this domain instead of inventing semantics.
+                    Value::Object(id) => object_offset!('dispatch,id),
                     _ => return Err(Error::UnsupportedOperands),
                 };
                 write(&mut heap, &mut slots, *dst, value)?;
@@ -2310,7 +2884,7 @@ fn execute_into<'a>(
                         }
                     },
                     Value::Array(a) => {
-                        let k = array_key(key)?;
+                        let k = offset_key!('dispatch,key,b"Cannot access offset of type ",b" on array");
                         if let Some(element) = a.get(&k) {
                             heap.dereference(element)?.share()
                         } else {
@@ -2321,6 +2895,7 @@ fn execute_into<'a>(
                             Value::Null
                         }
                     }
+                    Value::Object(id)=>object_offset!('dispatch,id),
                     value => context().ok_or(Error::UnsupportedOperands)?.scalar_offset(value, output, output_limit)?,
                 };
                 write(&mut heap,&mut slots,*dst,v)?;
@@ -2332,6 +2907,15 @@ fn execute_into<'a>(
                 let path=if element_domain{Vec::new()}else{read_keys(&heap,&slots,parents)?};
                 // Preserve the raw final offset: array keys and string offsets differ.
                 let k=read_value!(*key)?.share();
+                if property.is_none() && parents.is_empty() && !element_domain {
+                    match read_raw(&heap,&slots,*root)? {
+                        Value::Object(id)=>object_offset!('dispatch,id),
+                        Value::Array(_)|Value::Undefined|Value::Null if matches!(k,Value::Object(_)|Value::Array(_))=>{
+                            offset_key!('dispatch,&k,b"Cannot access offset of type ",b" on array");
+                        },
+                        _=>{}
+                    }
+                }
                 let mut context=dimension_assign::Context { mode, limit:limits.string_bytes, remaining:&mut string_operation_remaining };
                 let assigned=if element_domain {
                     let result=result.is_some().then(||v.share());
@@ -2370,7 +2954,7 @@ fn execute_into<'a>(
                 let v = v.share();
                 let k = match key { Some(k) => Some(if element_domain&&matches!(&v,Value::Array(_)){
                     element_alias::nested::key(read_value!(*k)?,&mut element_remaining)?
-                }else{array_key(read_value!(*k)?)?}), None => None };
+                 }else{offset_key!('dispatch,read_value!(*k)?,b"Cannot access offset of type ",b" on array")}), None => None };
                 if element_domain {
                     match v {
                         Value::Array(child)=>{
@@ -2422,7 +3006,7 @@ fn execute_into<'a>(
                 let v=v.share();
                 let path=read_keys(&heap,&slots,parents)?;
                 let k=match key {Some(k)=>Some(array_key(read_value!(*k)?)?),None=>None};
-                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some()) { return Err(Error::UnsupportedOperands); }
+                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some_and(|c|c.kind!=ParameterKind::Array)) { return Err(Error::UnsupportedOperands); }
                 if let Some(target)=heap.property_value_mut(id,name.as_bytes())? {
                     dimension_store_result!('dispatch, set_array_value(target,&path,k,v,mode));
                 } else {
@@ -2435,20 +3019,41 @@ fn execute_into<'a>(
                 let Value::Object(id)=read_value!(*object)? else {return Err(Error::UnsupportedOperands);};
                 let id=*id;
                 let path=read_keys(&heap,&slots,keys)?;
-                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some()) { return Err(Error::UnsupportedOperands); }
+                if writable_field!('dispatch,id,name,b"indirectly modify").is_some_and(|f|f.contract.is_some_and(|c|c.kind!=ParameterKind::Array)) { return Err(Error::UnsupportedOperands); }
                 if let Some(target)=heap.property_value_mut(id,name.as_bytes())? {unset_array_value(target,&path)?;}
             },
+            Instruction::ObjectVars{dst,src}=>{
+                let Value::Object(id)=read_value!(*src)? else{return Err(Error::UnsupportedOperands)};
+                let properties=object_snapshot(&heap,*id,source,trace_body,&ancestors,mode)?;
+                write(&mut heap,&mut slots,*dst,Value::Array(properties))?;
+            },
             Instruction::ArrayCount { dst, array } => {
+                if let Some(Value::Object(id))=slots.get(*array) {
+                    let tag=heap.object_class(*id)?;
+                    if source.is_some_and(|s|s.layout.generator(tag).is_some()){
+                        let message=ByteString::from_bytes(b"count(): Argument #1 ($value) must be of type Countable|array, Generator given",limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
+                    }
+                }
                 let Value::Array(a) = read_value!(*array)? else { return Err(Error::UnsupportedOperands); };
                 let n = i64::try_from(a.len()).map_err(|_| Error::ResourceLimit)?;
                 write(&mut heap,&mut slots,*dst,Value::Int(n))?;
             },
             Instruction::Clear { slot } => {
+                if !reclaim_objects && matches!(slots.get(*slot),Some(Value::Object(_))) && matches!(program.get(pc.wrapping_sub(1)),Some(Instruction::VarDump{..})){
+                    reclaim_objects=true;
+                }
+                if !reclaim_objects && (method_allocations || source.is_some_and(|s|!s.layout.generators.is_empty())){
+                    if let Some(Value::Object(id))=slots.get(*slot){
+                        let tag=heap.object_class(*id)?;
+                        reclaim_objects=method_allocations || source.is_some_and(|s|s.layout.generator(tag).is_some());
+                    }
+                }
                 if bindings == 0 { replace(&mut slots,*slot,Value::Undefined)?; }
                 else { replace_binding(&mut heap,&mut slots,&mut bindings,*slot,Value::Undefined,element_domain)?; }
             },
             Instruction::ArrayUnset { array, key } => {
-                let k = array_key(read_value!(*key)?)?;
+                let k = offset_key!('dispatch,read_value!(*key)?,b"Cannot unset offset of type ",b" on array");
                 if element_domain {
                     element_alias::with_table(&mut heap,&mut slots,*array,|h,a|element_alias::unset(h,a,&k,&mut element_remaining))?;
                 } else {
@@ -2510,8 +3115,14 @@ fn execute_into<'a>(
                 replace(&mut slots,*cursor,Value::Undefined)?;
             },
             Instruction::ForeachNext { snapshot, cursor, key, value, end } => {
-                let Value::Int(pos) = read_value!(*cursor)? else { return Err(Error::InvalidProgram); };
-                let index = usize::try_from(*pos).map_err(|_| Error::InvalidProgram)?;
+                let &Value::Int(pos) = read_value!(*cursor)? else { return Err(Error::InvalidProgram); };
+                let index = usize::try_from(pos).map_err(|_| Error::InvalidProgram)?;
+                if index==0 && source.is_some() {
+                    if let Some(Value::Object(id))=slots.get(*snapshot) {
+                        let properties=object_snapshot(&heap,*id,source,trace_body,&ancestors,mode)?;
+                        replace(&mut slots,*snapshot,Value::Array(properties))?;
+                    }
+                }
                 let snapshot_value = read_value!(*snapshot)?;
                 let Value::Array(a) = snapshot_value else {
                     let source = warning_source.ok_or(Error::UnsupportedOperands)?;
@@ -2588,7 +3199,7 @@ fn execute_into<'a>(
                         (None, heap.dereference(input)?)
                     } else { (None, input) };
                     if matches!(input, Value::Reference(_) | Value::Undefined) { return Err(Error::InvalidProgram); }
-                    if active_method && matches!(contract, parameters::Contract::General(_)) && !scalar(input) {
+                    if active_method && matches!(contract, parameters::Contract::General(_)) && !compound_value(input) {
                         return Err(Error::UnsupportedValue);
                     }
                     let context = return_types::Context { heap: &heap, source, classes, ancestors: &ancestors, body, pc };
@@ -2640,6 +3251,62 @@ fn execute_into<'a>(
                     }, None);
                 }
             },
+            Instruction::Terminate {src}=>{
+                let mut status=0;
+                // Request termination bypasses catches, callers and finally.
+                // The host owns process exit and flushes output first.
+                match read_value!(*src)? {
+                    Value::Int(0)=>{},
+                    Value::Int(code)=>status=*code as i32,
+                    Value::Bytes(bytes)=>append_output(output,bytes.as_bytes(),output_limit)?,
+                    value if !source.is_some_and(|s|s.layout.strict_types) && scalar(value)=>{
+                        let code=match value {
+                            Value::Bool(b)=>i32::from(*b),
+                            Value::Float(x) if (i64::MIN as f64..-(i64::MIN as f64)).contains(x)=>{
+                                if x.fract()!=0.0 {
+                                    if let Some(source)=warning_source {
+                                        diagnostics::Context{source,body:trace_body,pc}.integer_precision_loss(value,*x,output,output_limit)?;
+                                    }
+                                }
+                                *x as i32
+                            }
+                            Value::Null=>{
+                                if let Some(source)=warning_source {
+                                    diagnostics::Context{source,body:trace_body,pc}.null_builtin_argument(b"exit",b"1",b"status",b"string|int",output,output_limit)?;
+                                }
+                                0
+                            }
+                            _=>return Err(Error::UnsupportedOperands),
+                        };
+                        status=code;
+                    }
+                    value=>{
+                        let actual=match value {Value::Array(_)=>b"array".as_slice(),Value::Null=>b"null",Value::Bool(_)=>b"bool",Value::Float(_)=>b"float",Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,_=>return Err(Error::UnsupportedOperands)};
+                        let message=ByteString::from_slices(&[b"exit(): Argument #1 ($status) must be of type string|int, ",actual,b" given"],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},Some((b"exit".as_slice(),&[value])));
+                    }
+                }
+                if let Some(start)=request.start {
+                    suspended.clear();
+                    while let Some(frame)=stack.pop(){
+                        release_frame_bindings(&mut heap,&slots,bindings,element_domain)?;
+                        active_slots=active_slots.checked_sub(slots.len()).ok_or(Error::InvalidProgram)?;
+                        frame_storage.recycle(std::mem::replace(&mut slots,frame.slots));
+                        bindings=frame.bindings;
+                        program=frame.code;
+                    }
+                    active_method=false;
+                    active_finally=false;
+                    active_closure=None;
+                    trace_body=None;
+                    request.status=status;
+                    pc=if request.shutdown{start+1}else{start};
+
+                    continue
+                }
+                if status!=0{return Err(Error::ExitStatus(status))}
+                return Ok(Value::Null)
+            }
             Instruction::Return { src } => {
                 // A direct flat return moves its owner. A root reference is
                 // read by value before the frame releases its last binding.
@@ -2669,6 +3336,108 @@ fn execute_into<'a>(
                 };
                 write(&mut heap, &mut slots, *dst, Value::Int(quotient))?;
             },
+            Instruction::LexicalClass{dst,owner}=>{
+                let context=source.ok_or(Error::InvalidProgram)?;
+                if warning_source.is_some_and(|s|s.settings.is_some_and(|ini|ini.displays(crate::ini::Settings::E_DEPRECATED))){
+                    let line=trace::site(context.layout,trace_body,pc).ok_or(Error::InvalidProgram)?.line;
+                    diagnostics::render_at(output,output_limit,context.file,line,b"\nDeprecated: ",&[b"Calling get_class() without arguments is deprecated"])?;
+                }
+                let name=context.layout.classes.get(*owner).ok_or(Error::InvalidProgram)?.share();
+                write(&mut heap,&mut slots,*dst,Value::Bytes(name))?;
+            },
+            Instruction::Relation{dst,src,rhs,strict,allow_string,dynamic}=>{
+                let resolve=|value:&Value,object:bool,string:bool|->Result<Option<u16>,Error>{
+                    match value{
+                        Value::Object(id) if object=>Ok(Some(heap.object_class(*id)?)),
+                        Value::Bytes(s) if string=>{
+                            let key=s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
+                            heap.charge_class_work((1+MAX_CLASS_NAME)*classes.len())?;
+                            if key.eq_ignore_ascii_case(b"stdClass"){return Ok(Some(0))}
+                            if let Some(c)=ThrowableClass::named(key){return Ok(Some(c.class_tag()))}
+                            Ok(classes.iter().position(|c|c.name.as_bytes().eq_ignore_ascii_case(key)).map(|i|i as u16+1))
+                        }
+                        _=>Ok(None)
+                    }
+                };
+                let left=resolve(read_value!(*src)?,true,*allow_string)?;
+                let right=read_value!(*rhs)?;
+                let target=resolve(right,*dynamic,true)?;
+                let ok=match (left,target){
+                    (Some(a),Some(b)) if a==b=>!*strict,
+                    (Some(a),Some(b)) if b>0 && usize::from(b)<=classes.len()=>accepts_receiver(usize::from(b)-1,a),
+                    (Some(a),_)=>matches!(right,Value::Bytes(s) if ThrowableClass::from_tag(a).is_some_and(|c|CatchTypes::for_class(s.as_bytes()).matches(c))),
+                    _=>false
+                };
+                write(&mut heap,&mut slots,*dst,Value::Bool(ok))?;
+            },
+            Instruction::CalledClass{dst}=>{
+                let context=source.ok_or(Error::InvalidProgram)?;
+                let scope=class_authority::scope(source,trace_body);
+                let Some(owner)=scope else{
+                    let message=ByteString::from_slices(&[b"get_called_class() must be called from within a class"],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                };
+                let called=if active_method{
+                    let Value::Object(id)=read_value!(0)? else{return Err(Error::InvalidProgram);};
+                    usize::from(heap.object_class(*id)?).checked_sub(1).ok_or(Error::InvalidProgram)?
+                }else{
+                    stack.last().and_then(|f|trace::site(context.layout,f.trace_body,f.resume.wrapping_sub(1))).and_then(|s|s.called_class).map_or(owner,usize::from)
+                };
+                let name=context.layout.classes.get(called).ok_or(Error::InvalidProgram)?.share();
+                write(&mut heap,&mut slots,*dst,Value::Bytes(name))?;
+            },
+            Instruction::FrameArgs{dst,index,count}=>{
+                let context=source.ok_or(Error::InvalidProgram)?;
+                let Some(frame)=stack.last() else{
+                    let text:&[u8]=if *count{b"func_num_args() must be called from a function context"}else if index.is_some(){b"func_get_arg() cannot be called from the global scope"}else{b"func_get_args() cannot be called from the global scope"};
+                    let message=ByteString::from_slices(&[text],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
+                };
+                let offset=usize::from(active_method);
+                let body=context.layout.bodies.get(trace_body.ok_or(Error::InvalidProgram)?).ok_or(Error::InvalidProgram)?;
+                let fixed=body.params.checked_sub(offset+usize::from(body.variadic)).ok_or(Error::InvalidProgram)?;
+                let supplied=trace::site(context.layout,frame.trace_body,frame.resume.wrapping_sub(1)).map_or(frame.request_argc,|s|s.supplied).min(fixed);
+                let mut args=empty_array(mode);
+                for i in offset..offset+supplied{
+                    let value=read_raw(&heap,&slots,i)?;
+                    args.append(if matches!(value,Value::Undefined){Value::Null}else{value.share()}).map_err(|(e,_)|e)?;
+                }
+                if body.variadic {
+                    let Value::Array(rest)=read_value!(offset+fixed)? else{return Err(Error::InvalidProgram)};
+                    if rest.len()>MAX_ARGS{return Err(Error::ResourceLimit);}
+                    for i in 0..rest.len(){
+                        let (key,v)=rest.entry(i).ok_or(Error::InvalidProgram)?;
+                        if key.as_int().is_some(){args.append(v.share()).map_err(|(e,_)|e)?;}
+                    }
+                }
+                let result=if *count{Value::Int(args.len() as i64)}else if let Some(i)=index{
+                    let Value::Int(i)=read_value!(*i)? else{return Err(Error::UnsupportedOperands)};
+                    let Some(value)=args.get(&ArrayKey::int(*i)) else{
+                        let reason:&[u8]=if *i<0{b"greater than or equal to 0"}else{b"less than the number of the arguments passed to the currently executed function"};
+                        let message=ByteString::from_slices(&[b"func_get_arg(): Argument #1 ($position) must be ",reason],limits.string_bytes,limits.string_bytes)?;
+                        route_exception!('dispatch,Raised::Described{class:ThrowableClass::ValueError,terminal:Error::UncaughtThrown(ThrowableClass::ValueError),message,trace:None},None);
+                    };
+                    value.share()
+                }else{Value::Array(args)};
+                write(&mut heap,&mut slots,*dst,result)?;
+            },
+            Instruction::AliasConflict{name,interface,line}=>{
+                if show_warnings {
+                    let context=source.ok_or(Error::InvalidProgram)?;
+                    let at=trace::site(context.layout,trace_body,pc).ok_or(Error::InvalidProgram)?.line;
+                    let kind:&[u8]=if *interface{b"interface "}else{b"class "};
+                    let mut buf=[0u8;20];
+                    diagnostics::render_at(output,output_limit,context.file,at,b"\nWarning: ",&[b"Cannot redeclare ",kind,name.as_bytes(),b" (previously declared in ",context.file,b":",integer_bytes(i64::from(*line),&mut buf),b")"])?;
+                }
+            },
+            Instruction::Deprecation{message}=>{
+                if let Some(context)=warning_source.filter(|s|s.settings.is_some_and(|ini|ini.displays(crate::ini::Settings::E_DEPRECATED))){
+                    let caller=stack.last().ok_or(Error::InvalidProgram)?;
+                    let at=caller.resume.wrapping_sub(1);
+                    let line=if matches!(caller.code.get(at),Some(Instruction::RequestCall{..})){0}else{trace::site(context.layout,caller.trace_body,at).map_or(0,|s|s.line)};
+                    diagnostics::render_at(output,output_limit,if line==0{b"Unknown"}else{context.file},line,b"\nDeprecated: ",&[message.as_bytes()])?;
+                }
+            },
             Instruction::ErrorReporting{dst,src}=>{
                 let level=match read_value!(*src)? {
                     Value::Int(n)=>Some(*n as i32),Value::Null=>None,
@@ -2686,7 +3455,16 @@ fn execute_into<'a>(
                 write(&mut heap,&mut slots,*dst,Value::Int(i64::from(previous)))?;
             },
             Instruction::StringLength { dst, src } => {
-                let len = scalar_cast::string_length(read_value!(*src)?)?;
+                let value=read_value!(*src)?;
+                let len=if matches!(value,Value::Null) && warning_source.is_some_and(|s|!s.layout.strict_types) {
+                    let source=warning_source.ok_or(Error::UnsupportedOperands)?;
+                    diagnostics::Context{source,body:trace_body,pc}.null_builtin_argument(b"strlen",b"1",b"string",b"string",output,output_limit)?;
+                    0
+                }else if source.is_some_and(|s|s.layout.strict_types) && !matches!(value,Value::Bytes(_)){
+                    let actual=match value {Value::Array(_)=>b"array".as_slice(),Value::Null=>b"null",Value::Bool(_)=>b"bool",Value::Int(_)=>b"int",Value::Float(_)=>b"float",Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,_=>return Err(Error::UnsupportedOperands)};
+                    let message=ByteString::from_slices(&[b"strlen(): Argument #1 ($string) must be of type string, ",actual,b" given"],limits.string_bytes,limits.string_bytes)?;
+                    route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},Some((b"strlen".as_slice(),&[value])));
+                }else{scalar_cast::string_length(value)?};
                 write(&mut heap, &mut slots, *dst, Value::Int(len))?;
             },
             Instruction::StringRepeat { dst, src, times } => {
@@ -2770,7 +3548,7 @@ fn execute_into<'a>(
             Instruction::VarDump { args } => {
                 for &arg in args {
                     let value = read_value!(arg)?;
-                    var_dump::append(output, value, output_limit, &heap, source.map(|source| source.layout), classes)?;
+                    var_dump::append(output, value, output_limit, &heap, source, classes)?;
                 }
             },
             Instruction::Emit { src } => {

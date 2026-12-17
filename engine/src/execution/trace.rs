@@ -14,6 +14,8 @@ pub(crate) struct Site {
     pub pc: usize,
     pub line: u32,
     pub supplied: usize,
+    pub called_class:Option<u8>,
+    pub direct:bool,
 }
 
 /// Diagnostic-only lexical identity. It grants no class access rights.
@@ -46,7 +48,12 @@ pub(crate) struct Body {
 
 #[derive(Debug)]
 pub(crate) struct Layout {
+    pub internal_class:bool,
+    pub strict_types:bool,
+    pub generators:Vec<(usize, ByteString)>,
+    pub anonymous:Vec<(usize,u32)>,
     pub enum_mask:u64,
+    pub hook_names:Vec<(&'static [u8],ByteString)>,
     pub main: Vec<Site>,
     pub bodies: Vec<Body>,
     pub classes: Vec<ByteString>,
@@ -64,6 +71,8 @@ pub(crate) struct Source<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Trace {
+    pub severity:i64,
+    pub filename:Option<ByteString>,
     pub line: u32,
     pub frames: Vec<u8>,
     pub(crate) argument_type_failure: bool,
@@ -200,13 +209,20 @@ pub(super) fn capture(
     source: Source<'_>, active: Active<'_>, stack: &[SavedFrame<'_>], heap: &Heap,
     builtin: Option<(&[u8], &[&Value])>, remaining: &mut usize,
 ) -> Result<Trace, Error> {
-    let line = site(source.layout, active.body, active.pc).map_or(0, |site| site.line);
+    let mut line = site(source.layout, active.body, active.pc).map_or(0, |site| site.line);
+    // Internal constructors report the invoking frame, not the generated body.
+    if source.layout.internal_class && active.body.and_then(|i|source.layout.bodies.get(i)).and_then(|b|b.class)
+        .and_then(|c|source.layout.classes.get(c)).is_some_and(|n|n.as_bytes()==b"Deprecated"){
+        if let Some(caller)=stack.last(){
+            line=site(source.layout,caller.trace_body,caller.resume.saturating_sub(1)).map_or(line,|s|s.line);
+        }
+    }
     let limit = TRACE_LIMIT.min(*remaining);
     if stack.is_empty() && builtin.is_none() {
         // Keep both limits even though the root frame needs no owned bytes.
         crate::memory::checked_end(0, MAIN_FRAME.len(), limit)?;
         super::exceptions::charge(remaining, MAIN_FRAME.len() + 32)?;
-        return Ok(Trace { line, frames: Vec::new(), argument_type_failure: false });
+        return Ok(Trace { severity:1, filename:None, line, frames: Vec::new(), argument_type_failure: false });
     }
     let mut text = Text::new(limit);
     let mut index = 0;
@@ -226,8 +242,21 @@ pub(super) fn capture(
         let body = source.layout.bodies.get(current.ok_or(Error::InvalidProgram)?).ok_or(Error::InvalidProgram)?;
         let call_pc = caller.resume.checked_sub(1).ok_or(Error::InvalidProgram)?;
         let location = site(source.layout, caller.trace_body, call_pc).ok_or(Error::InvalidProgram)?;
-        text.frame(index, source.file, location.line)?;
-        if let Some(identity) = &body.closure_identity {
+        let fiber_callback=source.layout.internal_class && body.name.as_bytes().eq_ignore_ascii_case(b"advance") &&
+            body.class.and_then(|c|source.layout.classes.get(c)).is_some_and(|name|name.as_bytes()==b"Fiber");
+        let internal=fiber_callback || matches!(caller.code.get(call_pc),Some(super::Instruction::RequestCall{..}|super::Instruction::Drain{shutdown:true,..}));
+        if internal {
+            text.bytes(b"#")?;
+            text.number(i64::try_from(index).map_err(|_|Error::ResourceLimit)?)?;
+            text.bytes(b" [internal function]: ")?;
+        } else {text.frame(index, source.file, location.line)?;}
+        if fiber_callback {
+            text.bytes(b"{closure:")?;
+            text.bytes(source.file)?;
+            text.bytes(b":")?;
+            text.number(i64::from(body.sites.first().ok_or(Error::InvalidProgram)?.line))?;
+            text.bytes(b"}")?;
+        } else if let Some(identity) = &body.closure_identity {
             write_closure_name(&mut text, identity, source, true)?;
         } else {
             if let Some(class) = body.class {
@@ -235,15 +264,32 @@ pub(super) fn capture(
                 text.bytes(class.as_bytes())?;
                 text.bytes(if body.is_static { b"::" } else { b"->" })?;
             }
-            text.bytes(body.name.as_bytes())?;
+            text.bytes(source.layout.display_name(body))?;
         }
         text.bytes(b"(")?;
         let first = usize::from(body.class.is_some() && !body.is_static);
         let fixed = body.params.checked_sub(first + usize::from(body.variadic)).ok_or(Error::InvalidProgram)?;
-        let supplied = location.supplied.min(fixed);
+        // RequestCall reuses a fixed buffer across callbacks. Only its live
+        // prefix belongs to the current invocation, even for extra arguments.
+        let runtime_args = match caller.code.get(call_pc) {
+            Some(super::Instruction::RequestCall { args, .. }) =>
+                Some(args.get(..caller.request_argc).ok_or(Error::InvalidProgram)?),
+            Some(super::Instruction::HandlerCall { args, .. }) => Some(args.as_slice()),
+            _ => None,
+        };
+        let supplied = if fiber_callback{0}else{runtime_args.map_or(location.supplied, |args| args.len()).min(fixed)};
         for i in 0..supplied {
             if i != 0 { text.bytes(b", ")?; }
             text.argument(slots.get(first + i).ok_or(Error::InvalidSlot)?, source.layout, heap)?;
+        }
+        // PHP also exposes extra positional arguments passed by the runtime.
+        if !body.variadic {
+            if let Some(args) = runtime_args {
+                for (i,slot) in args.iter().enumerate().skip(supplied) {
+                    if i!=0 {text.bytes(b", ")?;}
+                    text.argument(caller.slots.get(*slot).ok_or(Error::InvalidSlot)?,source.layout,heap)?;
+                }
+            }
         }
         if body.variadic {
             let rest = slots.get(first + fixed).ok_or(Error::InvalidSlot)?;
@@ -268,11 +314,11 @@ pub(super) fn capture(
     text.number(i64::try_from(index).map_err(|_|Error::ResourceLimit)?)?;
     text.bytes(b" {main}")?;
     super::exceptions::charge(remaining, text.bytes.len().checked_add(32).ok_or(Error::ResourceLimit)?)?;
-    Ok(Trace { line, frames: text.bytes, argument_type_failure: false })
+    Ok(Trace { severity:1, filename:None, line, frames: text.bytes, argument_type_failure: false })
 }
 
 pub(super) fn main_trace(source: Source<'_>, pc: usize) -> Trace {
-    Trace { line: site(source.layout, None, pc).map_or(0, |site| site.line), frames: Vec::new(), argument_type_failure: false }
+    Trace { severity:1, filename:None, line: site(source.layout, None, pc).map_or(0, |site| site.line), frames: Vec::new(), argument_type_failure: false }
 }
 
 fn header(
@@ -370,8 +416,8 @@ mod tests {
 
     #[test]
     fn main_capture_preserves_limits_and_uses_static_frame() {
-        let layout = Layout {enum_mask:0,
-            main: vec![Site { pc: 4, line: 7, supplied: 0 }],
+        let layout = Layout {internal_class:false,strict_types:false,generators:Vec::new(),anonymous:Vec::new(),enum_mask:0,hook_names:Vec::new(),
+            main: vec![Site { direct:false,called_class:None,pc: 4, line: 7, supplied: 0 }],
             bodies: Vec::new(),
             classes: Vec::new(),
             variables: Vec::new(),
@@ -518,6 +564,18 @@ pub(super) fn render(
         previous = data.previous();
     }
     let mut text = Text::new(limit.min(TRACE_LIMIT).min(*remaining));
+    if fatal && heap.throwable(id)?.is_some_and(|data|data.class()==ThrowableClass::ParseError) {
+        let data=heap.throwable(id)?.ok_or(Error::InvalidProgram)?;
+        text.bytes(b"\nParse error: ")?;
+        text.bytes(data.raw_message())?;
+        text.bytes(b" in ")?;
+        text.bytes(file)?;
+        text.bytes(b" on line ")?;
+        text.number(i64::from(heap.throwable_trace(id).map_or(0,|t|t.line)))?;
+        text.bytes(b"\n")?;
+        super::exceptions::charge(remaining,text.bytes.len())?;
+        return Ok(text.bytes);
+    }
     if fatal { text.bytes(b"\nFatal error: Uncaught ")?; }
     let older = overflow.into_iter().rev().map(|node| {
         let data = heap.throwable(node)?.ok_or(Error::InvalidProgram)?;
@@ -528,11 +586,13 @@ pub(super) fn render(
         let (node, data) = entry?;
         if i > 0 { text.bytes(b"\n\nNext ")?; }
         let message = data.raw_message();
-        header(&mut text, data.class(), message, file, heap.throwable_trace(node))?;
+        let trace=heap.throwable_trace(node);
+        let origin=trace.and_then(|t|t.filename.as_ref()).map_or(file,ByteString::as_bytes);
+        header(&mut text,data.class(),message,origin,trace)?;
     }
     if fatal {
         text.bytes(b"\n  thrown in ")?;
-        text.bytes(file)?;
+        text.bytes(heap.throwable_trace(id).and_then(|t|t.filename.as_ref()).map_or(file,ByteString::as_bytes))?;
         text.bytes(b" on line ")?;
         text.number(i64::from(heap.throwable_trace(id).map_or(0, |trace| trace.line)))?;
         text.bytes(b"\n")?;
@@ -622,7 +682,7 @@ pub(super) fn parameter_type_message(
         None => (b"", b"", b""),
     };
     let closure = closure_name(body, source, limit, work)?;
-    let name_for_error = closure.as_ref().map_or(body.name.as_bytes(), ByteString::as_bytes);
+    let name_for_error = closure.as_ref().map_or(source.layout.display_name(body), ByteString::as_bytes);
     let message = ByteString::from_slices(
         &[owner, separator, name_for_error, b"(): Argument #", number, name_start, name, name_end,
             b" must be of type ", expected, b", ", given, b" given, called in ", source.file, b" on line ", line],
@@ -695,15 +755,24 @@ pub(super) fn match_message(
 ) -> Result<ByteString, Error> {
     // A diagnostic is independent of the script's string allocation limit,
     // with a fixed bound covering a class name or 15 escaped string bytes.
-    const LIMIT: usize = super::MAX_CLASS_NAME + 100;
+    const LIMIT: usize = 2*super::MAX_CLASS_NAME + 100;
     let mut text = Text::new(LIMIT);
     text.bytes(b"Unhandled match case ")?;
     match value {
         Value::Array(_) => text.bytes(b"of type array")?,
         Value::Object(id) => {
-            let name = object_name(heap.ok_or(Error::InvalidProgram)?, *id, layout, classes)?;
-            text.bytes(b"of type ")?;
-            text.bytes(name)?;
+            let heap=heap.ok_or(Error::InvalidProgram)?;
+            let name = object_name(heap, *id, layout, classes)?;
+            let tag=heap.object_class(*id)?;
+            if tag>0 && tag<=64 && layout.is_some_and(|l|l.enum_mask&(1u64<<(tag-1))!=0) {
+                let Some(Value::Bytes(case))=heap.property(*id,b"name")? else{return Err(Error::InvalidProgram)};
+                text.bytes(name)?;
+                text.bytes(b"::")?;
+                text.bytes(case.as_bytes())?;
+            }else{
+                text.bytes(b"of type ")?;
+                text.bytes(name)?;
+            }
         }
         value => text.scalar_argument(value)?,
     }
@@ -723,4 +792,19 @@ pub(super) fn numeric_fatal(
     text.number(i64::from(trace.line))?;
     text.bytes(b"\n")?;
     Ok(text.bytes)
+}
+
+impl Layout {
+    pub(super) fn display_name<'a>(&'a self,body:&'a Body)->&'a [u8]{
+        if body.class.is_some(){
+            if let Some((_,label))=self.hook_names.iter().find(|(method,_)|*method==body.name.as_bytes()){
+                return label.as_bytes()
+            }
+        }
+        body.name.as_bytes()
+    }
+    pub(super) fn generator(&self, tag:u16)->Option<&ByteString>{
+        let index=usize::from(tag).checked_sub(1)?;
+        self.generators.iter().find(|(i,_)|*i==index).map(|(_,name)|name)
+    }
 }

@@ -60,12 +60,12 @@ fn typed_result() {
 }
 #[test]
 fn legal_signatures_do_not_enable_unimplemented_dispatch() {
+    compile(b"<?php class X { function __clone():never {} }", DEFAULT_LIMITS).unwrap();
+    compile(b"<?php class X { function __call(mixed $n, iterable $args) {} }", DEFAULT_LIMITS).unwrap();
     for method in [
         "__get(?string $n)",
-        "__call(mixed $n, iterable $args)",
-        "__debugInfo():array",
         "__isset($n):true",
-        "__clone():never",
+        "__sleep()",
     ] {
         let s = format!("<?php class X {{ function {method} {{}} }}");
         let e = compile(s.as_bytes(), DEFAULT_LIMITS).unwrap_err();
@@ -106,5 +106,16 @@ fn ordered_and_bounded() {
             hidden.apply(option).unwrap();
             assert_eq!(run(1, hidden).output, b"7");
         }
+    }
+}
+
+#[test]
+fn debug_info_array_signature_and_dispatch() {
+    compile(b"<?php class X { function __debugInfo():array {} }", DEFAULT_LIMITS).unwrap();
+    let source = b"<?php class X { function __debugInfo():array {return [7];} } var_dump(new X);";
+    let program = compile(source, DEFAULT_LIMITS).unwrap();
+    for mode in [ArrayMode::Contiguous, ArrayMode::Segmented] {
+        let (_, output) = program.run_with_array_mode(DEFAULT_LIMITS, 1024, mode).unwrap();
+        assert_eq!(output, b"object(X)#1 (1) {\n  [0]=>\n  int(7)\n}\n");
     }
 }

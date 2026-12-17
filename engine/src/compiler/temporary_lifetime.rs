@@ -27,7 +27,7 @@ fn target(i: &I) -> Option<usize> {
     match i { I::Jump{target} | I::JumpIfFalse{target,..} => Some(*target), I::ForeachNext{end,..}|I::ForeachRefNext{end,..}|I::ForeachValueNext{end,..} => Some(*end), _ => None }
 }
 fn terminator(i: &I) -> bool {
-    matches!(i,I::Jump{..}|I::JumpIfFalse{..}|I::ForeachNext{..}|I::ForeachRefNext{..}|I::ForeachValueNext{..}|I::Return{..}|I::Throw{..}|I::StaticConstructorFault{..}|I::StaticCallArityFault|I::UnhandledMatch|I::MatchFailure{..})
+    matches!(i,I::Jump{..}|I::JumpIfFalse{..}|I::ForeachNext{..}|I::ForeachRefNext{..}|I::ForeachValueNext{..}|I::Terminate{..}|I::Return{..}|I::Throw{..}|I::StaticConstructorFault{..}|I::StaticCallArityFault|I::UnhandledMatch|I::MatchFailure{..})
 }
 fn kind(i: &I) -> u8 {
     match i { I::TypeInspect{op,..} if op.returns_bytes()=>2, I::ArrayNew{..}|I::IntegerRange{..}=>1, I::Binary{op:Op::Concat,..}|I::Cast{kind:CastKind::String,..}|I::Bin2Hex{..}|I::GetClass{..}|I::Interpolate{..}|I::StringRepeat{..}=>2, _=>0 }
@@ -46,6 +46,7 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
     macro_rules! keys { ($ss:expr)=>{for s in $ss {r!(s);}} }
     macro_rules! opt { ($s:expr)=>{if let Some(s)=$s {r!(s);}} }
     match i {
+        I::BindGlobal{dst,..}=>pin!(dst),
         I::BindAlias{dst,src}=>{pin!(dst);pin!(src);},
         I::ElementPathBind{array,parent,key,src}=>{pin!(array);pin!(src);r!(parent);r!(key);},
         I::ElementPathAlias{dst,array,parent,key}=>{pin!(dst);pin!(array);r!(parent);r!(key);},
@@ -60,20 +61,39 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
         I::ReadGlobalConstant{dst,..}=>w!(dst,0),
         I::DefineGlobalConstant{dst,name,value,case_insensitive}=>{r!(name);r!(value);opt!(case_insensitive);w!(dst,0);},
         I::LookupGlobalConstant{dst,name,..}=>{r!(name);w!(dst,0);},
+        I::MissingMethod{receiver,..}=>r!(receiver),
+        I::ErrorExceptionNew{dst,args}=>{for slot in args {opt!(slot);} w!(dst,0);},
         I::ThrowableNew{dst,args,..}=>{for slot in args {opt!(slot);} w!(dst,0);},
         I::Throw{src}=>r!(src),
         I::ArrayNew{dst}=>w!(dst,1),
         I::IntegerRange{dst,start,end,step}=>{r!(start);r!(end);opt!(step);w!(dst,1);},
         I::PropertyGet{dst,object,..}|I::QuietPropertyGet{dst,object,..}=>{r!(object);w!(dst,0);},
         I::PropertySet{object,src,..}=>{r!(object);r!(src);},
-        I::Call{dst,args,..}|I::MethodCall{dst,args,..}|I::MethodNamedCall{dst,args,..}=>{for s in args {pin!(s);} w!(dst,0);},
-        I::DynamicCall { dst, callable, args } => { pin!(callable); for s in args { pin!(s); } w!(dst,0); },
+        I::Call{dst,args,..}|I::MethodCall{dst,args,..}|I::CloneCall{dst,args}|I::DebugCall{dst,args}|I::MethodNamedCall{dst,args,..}=>{for s in args {pin!(s);} w!(dst,0);},
+        I::ExceptionHandler{dst,src}=>{opt!(src);w!(dst,0);},
+        I::ShutdownRegister{args}=>keys!(args),
+        I::TrackDestructor{src}=>r!(src),
+        I::RequestEnd{base}=>pin!(base),
+        I::Drain{dst,args,..}=>{for s in args{pin!(s);}pin!(dst);},
+        I::RequestCall{dst,callable,args}=>{pin!(callable);for s in args{pin!(s);}pin!(dst);},
+        I::HandlerSet{dst,src,level,..}=>{r!(src);r!(level);w!(dst,0);},
+        I::HandlerRestore{dst}=>w!(dst,0),
+        I::DiagnosticPrepare{base,src,level,..}=>{
+            r!(src);opt!(level);
+            for i in *base..=*base+7 {visit(i,Access::Pin);}
+        },
+        I::DiagnosticFinish{base}=>{for i in *base..=*base+7 {visit(i,Access::Pin);}},
+        I::HandlerCall{dst,callable,args}|I::DynamicCall { dst, callable, args } => { pin!(callable); for s in args { pin!(s); } w!(dst,0); },
         I::DynamicArrayCall { dst, callable, arguments } => { pin!(callable); pin!(arguments); w!(dst,0); },
         // Ref captures replace the source with a registered heap cell; it
         // remains a live variable and may not be reclaimed as a temporary.
         I::CreateClosure { dst, captures, .. } => { for (source, _, _) in captures { pin!(source); } w!(dst,0); },
-        I::Copy{dst,src}|I::MethodReceiver{dst,src,..}|I::MethodNamedReceiver{dst,src,..}|I::MoveTemporary{dst,src}|I::Unary{dst,src,..}|I::Truth{dst,src,..}|I::Presence{dst,src,..}|I::NullsafeCheck{dst,src}=>{r!(src);w!(dst,0);},
+        I::CloneObject{dst,src,..}|I::Copy{dst,src}|I::MethodReceiver{dst,src,..}|I::MethodNamedReceiver{dst,src,..}|I::MoveTemporary{dst,src}|I::Unary{dst,src,..}|I::Truth{dst,src,..}|I::Presence{dst,src,..}|I::NullsafeCheck{dst,src}=>{r!(src);w!(dst,0);},
         I::Cast{dst,src,..}=>{r!(src);w!(dst,kind(i));},
+        I::Relation{dst,src,rhs,..}=>{r!(src);r!(rhs);w!(dst,0);},
+        I::CalledClass{dst}|I::LexicalClass{dst,..}=>w!(dst,0),
+        I::FrameArgs{dst,index,..}=>{opt!(index);w!(dst,0);},
+        I::AliasConflict{..}|I::Deprecation{..}=>{},
         I::ErrorReporting{dst,src}|I::StringLength{dst,src}=>{r!(src);w!(dst,0);},
         I::TypeInspect{dst,src,..}=>{r!(src);w!(dst,kind(i));},
         I::StringRepeat{dst,src,times}=>{r!(src);r!(times);w!(dst,2);},
@@ -94,7 +114,7 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
         I::Jump{..}|I::UnhandledMatch|I::StaticConstructorFault{..}|I::StaticCallArityFault|I::StaticMethodAccess{..}=>{},
         I::ResolveStaticMethodName{target,name,..}=>{pin!(name);w!(target,0);},
         I::MatchFailure{subject}=>r!(subject),
-        I::JumpIfFalse{src,..}|I::Return{src}|I::Emit{src}=>r!(src),
+        I::Terminate{src}|I::JumpIfFalse{src,..}|I::Return{src}|I::Emit{src}=>r!(src),
         I::VerifyParameter { slot, .. } | I::VerifyGeneralParameter { slot, .. } => { r!(slot); w!(slot,0); },
         I::VerifyReturn { src, dst } => { opt!(src); w!(dst,0); },
         I::VarDump { args } => keys!(args),
@@ -106,6 +126,8 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
         I::ArrayPathUnset{array,keys}=>{r!(array);keys!(keys);},
         I::PropertyArraySet{object,parents,key,src,..}=>{r!(object);keys!(parents);opt!(key);r!(src);},
         I::PropertyArrayUnset{object,keys,..}=>{r!(object);keys!(keys);},
+        I::ObjectVars{dst,src}=>{r!(src);w!(dst,0);},
+        I::PropertyUpdateGuard{object,value,..}=>{r!(object);r!(value);},
         I::ArrayCount{dst,array}=>{r!(array);w!(dst,0);},
         I::Clear{slot}=>pin!(slot),
         I::ArrayUnset{array,key}=>{r!(array);r!(key);},

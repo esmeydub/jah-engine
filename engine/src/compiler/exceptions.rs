@@ -4,8 +4,20 @@ use crate::memory::reserve;
 
 impl Parser<'_> {
     pub(super) fn new_throwable(&mut self, class: ThrowableClass, depth: usize, site: usize) -> Result<usize, CompileError> {
-        if self.in_method {
+        if self.in_method && !self.linking {
             return Err(self.error("Throwable construction outside closed scalar method domain"));
+        }
+        if class==ThrowableClass::ErrorException {
+            let mut args=[None;6];
+            if self.eat(K::Lp){
+                let names=[b"message".as_slice(),b"code",b"severity",b"filename",b"line",b"previous"].map(Some);
+                let bound=self.bind_arguments(&names,0,None,depth)?;
+                args.copy_from_slice(&bound[..6]);
+            }
+            let dst=self.slot()?;
+            self.emit_at(I::ErrorExceptionNew{dst,args},site,0)?;
+            for slot in args.into_iter().flatten(){self.emit(I::Clear{slot})?;}
+            return Ok(dst);
         }
         let args = if self.eat(K::Lp) {
             let names = [Some(b"message".as_slice()), Some(b"code".as_slice()), Some(b"previous".as_slice())];
@@ -122,7 +134,7 @@ impl Parser<'_> {
                 types = types.union(self.catch_type()?);
             }
             let binding = if let K::Var(name) = self.cur().k {
-                if self.in_method {
+                if self.in_method && (!self.linking || name==b"this") {
                     return Err(self.error("catch variable outside closed scalar method domain"));
                 }
                 self.take();

@@ -114,7 +114,7 @@ impl Contract<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParameterKind { Int, Float, String, Bool, Null }
+pub enum ParameterKind { Int, Float, String, Bool, Null, Array, Object }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ParameterType {
@@ -133,6 +133,10 @@ impl ParameterType {
             (ParameterKind::String, true) => b"?string",
             (ParameterKind::Bool, false) => b"bool",
             (ParameterKind::Bool, true) => b"?bool",
+            (ParameterKind::Array, false) => b"array",
+            (ParameterKind::Array, true) => b"?array",
+            (ParameterKind::Object, false) => b"object",
+            (ParameterKind::Object, true) => b"?object",
             (ParameterKind::Null, _) => b"null",
         }
     }
@@ -144,6 +148,8 @@ impl ParameterType {
             Value::Float(_) => self.kind == ParameterKind::Float,
             Value::Bytes(_) => self.kind == ParameterKind::String,
             Value::Bool(_) => self.kind == ParameterKind::Bool,
+            Value::Array(_) => self.kind == ParameterKind::Array,
+            Value::Object(_) => self.kind == ParameterKind::Object,
             _ => false,
         }
     }
@@ -157,7 +163,7 @@ impl ParameterType {
         trace_work: &mut usize, output: &mut Vec<u8>, output_limit: usize,
     ) -> Result<Option<Value>, Error> {
         if self.matches_exactly(value) { return Ok(Some(value.share())); }
-        if self.kind == ParameterKind::Null { return Ok(None); }
+        if matches!(self.kind,ParameterKind::Null|ParameterKind::Object|ParameterKind::Array) { return Ok(None); }
         return_types::coerce(
             value, ScalarCoercion { int: self.kind == ParameterKind::Int, float: self.kind == ParameterKind::Float,
                 string: self.kind == ParameterKind::String, boolean: self.kind == ParameterKind::Bool },

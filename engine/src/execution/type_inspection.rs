@@ -166,7 +166,7 @@ pub(super) fn declaration_exists(
             }
             classes.iter().enumerate().any(|(i, class)| {
                 class.name.as_bytes().eq_ignore_ascii_case(name)
-                    && source.layout.authority.types.get(i).is_some_and(|info| {
+                    && source.layout.authority.types.get(i).map_or(!interface,|info| {
                         (info.kind == super::class_authority::Kind::Interface) == interface
                     })
             })
@@ -198,7 +198,8 @@ pub(super) fn method_exists(
     let member = method.as_bytes();
     let (class, class_name_only) = match heap.dereference(receiver)? {
         Value::Object(id) => {
-            if heap.throwable(*id)?.is_some() {
+            if let Some(data)=heap.throwable(*id)? {
+                if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(data.class()==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());
             }
             let tag = heap.object_class(*id)?;
@@ -207,7 +208,8 @@ pub(super) fn method_exists(
         },
         Value::Bytes(class) => {
             let bytes = class.as_bytes().strip_prefix(b"\\").unwrap_or(class.as_bytes());
-            if super::ThrowableClass::named(bytes).is_some() {
+            if let Some(class)=super::ThrowableClass::named(bytes) {
+                if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(class==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());
             }
             let Some(index) = classes.iter().position(|entry| entry.name.as_bytes().eq_ignore_ascii_case(bytes))

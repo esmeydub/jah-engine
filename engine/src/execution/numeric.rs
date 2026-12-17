@@ -39,6 +39,8 @@ impl Slot {
 #[derive(Clone, Copy)]
 enum Code {
     Const(usize, Slot), Copy(usize, usize),
+    // Retain the original second entry for jumps into the pair and fallback.
+    AddImmediate { slots: [u16; 3], immediate: i64, next: usize, jump: bool },
     Add(usize, Op, usize, usize), Less(usize, usize, usize),
     LessBranch { slots: [u16; 3], on_false: usize, on_true: usize, extra_jump: bool },
     Binary(usize, Op, usize, usize), Unary(usize, UnaryOp, usize), Truth(usize, usize, bool), Presence(usize, usize, bool), NullsafeCheck(usize, usize),
@@ -179,6 +181,20 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
                   else { lower(i).ok_or(Error::InvalidProgram)? });
     }
     fold_branches(&mut code);
+    if !CALLS {
+        for i in 0..code.len().saturating_sub(1) {
+            let (Code::Const(tmp, Slot::Int(immediate)), Code::Add(dst, _, left, right)) =
+                (code[i], code[i+1]) else { continue };
+            if tmp != right || tmp == left { continue; }
+            let (Ok(t), Ok(d), Ok(l)) = (u16::try_from(tmp), u16::try_from(dst), u16::try_from(left))
+                else { continue };
+            let (next, jump) = match code.get(i+2) {
+                Some(Code::Jump(target)) => (*target, true),
+                _ => (i+2, false),
+            };
+            code[i] = Code::AddImmediate { slots: [t,d,l], immediate, next, jump };
+        }
+    }
     let mut slots = Vec::new();
     slots.try_reserve_exact(count).map_err(|_| DataError::AllocationFailed)?;
     slots.resize(count, Slot::Undefined);
@@ -203,6 +219,20 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
     while remaining != 0 {
         remaining -= 1;
         match *code.get(pc).ok_or(Error::MissingReturn)? {
+            Code::AddImmediate {slots: operands, immediate, next, jump} => {
+                let [tmp,dst,left] = operands.map(usize::from);
+                write(slots,tmp,Slot::Int(immediate))?;
+                // On overflow or a non-integer, resume at the original Add.
+                // This preserves the warning position and PHP promotion rules.
+                if let Some(Slot::Int(x)) = slots.get(left) {
+                    if let Some(sum) = x.checked_add(immediate) {
+                        remaining = remaining.checked_sub(1 + usize::from(jump)).ok_or(Error::StepLimit)?;
+                        write(slots,dst,Slot::Int(sum))?;
+                        pc = next;
+                        continue;
+                    }
+                }
+            },
             Code::Const(d,v) => write(slots,d,v)?,
             Code::Copy(d,s) => { let v=read_value!(s)?; write(slots,d,v)?; },
             Code::Add(d,op,l,r) => {

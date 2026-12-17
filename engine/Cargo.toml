@@ -4,6 +4,8 @@ version = "0.65.0"
 edition = "2021"
 license = "MIT"
 publish = false
+# Integration files are registered by tools/group_tests.py.
+autotests = false
 
 [lib]
 name = "php_rust_engine"
@@ -14,3 +16,32 @@ overflow-checks = true
 
 lto = "fat"
 codegen-units = 1
+
+[profile.desarrollo]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+codegen-units = 16
+lto = false
+overflow-checks = true
+
+[[test]]
+name = "arrays"
+path = "suites/arrays.rs"
+
+[[test]]
+name = "classes"
+path = "suites/classes.rs"
+
+[[test]]
+name = "core"
+path = "suites/core.rs"
+
+[[test]]
+name = "revisions"
+path = "suites/revisions.rs"
+
+[[test]]
+name = "scalars"
+path = "suites/scalars.rs"

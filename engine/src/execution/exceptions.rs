@@ -55,11 +55,57 @@ pub enum ThrowableClass {
     TypeError,
     UnhandledMatchError,
     ValueError,
+    ErrorException,
+    CompileError,
+    ParseError,
+    ArgumentCountError,
+    AssertionError,
+    LogicException,
+    RuntimeException,
+    BadFunctionCallException,
+    BadMethodCallException,
+    DomainException,
+    InvalidArgumentException,
+    LengthException,
+    OutOfRangeException,
+    OutOfBoundsException,
+    OverflowException,
+    RangeException,
+    UnderflowException,
+    UnexpectedValueException,
+    ReflectionException,
+    FiberError,
 }
 
 impl ThrowableClass {
-    pub(super) const BUILTINS: [Self; 7] = [
-        Self::Exception, Self::Error, Self::ArithmeticError, Self::DivisionByZeroError, Self::TypeError, Self::UnhandledMatchError, Self::ValueError,
+    pub(super) const BUILTINS: [Self; 27] = [
+        Self::Exception,
+        Self::Error,
+        Self::ArithmeticError,
+        Self::DivisionByZeroError,
+        Self::TypeError,
+        Self::UnhandledMatchError,
+        Self::ValueError,
+        Self::ErrorException,
+        Self::CompileError,
+        Self::ParseError,
+        Self::ArgumentCountError,
+        Self::AssertionError,
+        Self::LogicException,
+        Self::RuntimeException,
+        Self::BadFunctionCallException,
+        Self::BadMethodCallException,
+        Self::DomainException,
+        Self::InvalidArgumentException,
+        Self::LengthException,
+        Self::OutOfRangeException,
+        Self::OutOfBoundsException,
+        Self::OverflowException,
+        Self::RangeException,
+        Self::UnderflowException,
+        Self::UnexpectedValueException,
+        Self::ReflectionException,
+        Self::FiberError,
     ];
 
     pub(crate) fn named(name: &[u8]) -> Option<Self> {
@@ -75,6 +121,40 @@ impl ThrowableClass {
             Self::TypeError => "TypeError",
             Self::UnhandledMatchError => "UnhandledMatchError",
             Self::ValueError => "ValueError",
+            Self::ErrorException => "ErrorException",
+            Self::CompileError => "CompileError",
+            Self::ParseError => "ParseError",
+            Self::ArgumentCountError => "ArgumentCountError",
+            Self::AssertionError => "AssertionError",
+            Self::LogicException => "LogicException",
+            Self::RuntimeException => "RuntimeException",
+            Self::BadFunctionCallException => "BadFunctionCallException",
+            Self::BadMethodCallException => "BadMethodCallException",
+            Self::DomainException => "DomainException",
+            Self::InvalidArgumentException => "InvalidArgumentException",
+            Self::LengthException => "LengthException",
+            Self::OutOfRangeException => "OutOfRangeException",
+            Self::OutOfBoundsException => "OutOfBoundsException",
+            Self::OverflowException => "OverflowException",
+            Self::RangeException => "RangeException",
+            Self::UnderflowException => "UnderflowException",
+            Self::UnexpectedValueException => "UnexpectedValueException",
+            Self::ReflectionException => "ReflectionException",
+            Self::FiberError => "FiberError",
+        }
+    }
+
+    fn parent(self) -> Option<Self> {
+        match self {
+            Self::Exception | Self::Error => None,
+            Self::ArithmeticError | Self::TypeError | Self::UnhandledMatchError | Self::ValueError | Self::CompileError | Self::AssertionError | Self::FiberError => Some(Self::Error),
+            Self::DivisionByZeroError => Some(Self::ArithmeticError),
+            Self::ErrorException | Self::LogicException | Self::RuntimeException | Self::ReflectionException => Some(Self::Exception),
+            Self::ParseError => Some(Self::CompileError),
+            Self::ArgumentCountError => Some(Self::TypeError),
+            Self::BadFunctionCallException | Self::DomainException | Self::InvalidArgumentException | Self::LengthException | Self::OutOfRangeException => Some(Self::LogicException),
+            Self::BadMethodCallException => Some(Self::BadFunctionCallException),
+            Self::OutOfBoundsException | Self::OverflowException | Self::RangeException | Self::UnderflowException | Self::UnexpectedValueException => Some(Self::RuntimeException),
         }
     }
 
@@ -91,14 +171,14 @@ impl ThrowableClass {
         tag > u16::MAX - Self::BUILTINS.len() as u16
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u32 {
         1 << self as u8
     }
 }
 
 /// A union of built-in Throwable classes accepted by a catch clause.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CatchTypes(u8);
+pub struct CatchTypes(u32);
 
 impl CatchTypes {
     pub const DIVISION_BY_ZERO: Self = Self(ThrowableClass::DivisionByZeroError.bit());
@@ -109,16 +189,21 @@ impl CatchTypes {
     }
 
     pub(crate) fn for_class(name: &[u8]) -> Self {
-        let errors = Self::ARITHMETIC.0 | ThrowableClass::TypeError.bit() | ThrowableClass::Error.bit() | ThrowableClass::UnhandledMatchError.bit() | ThrowableClass::ValueError.bit();
         if name.eq_ignore_ascii_case(b"Throwable") {
-            return Self(errors | ThrowableClass::Exception.bit());
+            return Self((1u32 << ThrowableClass::BUILTINS.len())-1);
         }
-        match ThrowableClass::named(name) {
-            Some(ThrowableClass::Error) => Self(errors),
-            Some(ThrowableClass::ArithmeticError) => Self::ARITHMETIC,
-            Some(class) => Self(class.bit()),
-            None => Self::default(),
+        let Some(base) = ThrowableClass::named(name) else {return Self::default()};
+        // Resolve the inheritance closure once per catch clause. Dispatch
+        // remains one bit test, including for a union of several classes.
+        let mut bits=base.bit();
+        for class in ThrowableClass::BUILTINS {
+            let mut cursor=class.parent();
+            while let Some(parent)=cursor {
+                if parent==base { bits|=class.bit();break; }
+                cursor=parent.parent();
+            }
         }
+        Self(bits)
     }
 
     pub(super) fn matches(self, class: ThrowableClass) -> bool {

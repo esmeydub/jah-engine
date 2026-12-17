@@ -103,15 +103,22 @@ pub(super) fn display_name(
     let index = usize::from(tag - 1);
     let declared = classes.get(index).ok_or(Error::InvalidProgram)?;
     let name = source.and_then(|source| source.layout.classes.get(index)).unwrap_or(&declared.name);
+    if let Some(source)=source {
+        if let Some((serial,(_,line)))=source.layout.anonymous.iter().enumerate().find(|(_,pair)|pair.0==index){
+            let mut number=[0u8;20];
+            return Ok(ByteString::from_slices(&[name.as_bytes(),b"\0",source.file,b":",super::integer_bytes(i64::from(*line),&mut number),b"$",&[b'0'+serial as u8]],limit,limit)?)
+        }
+    }
     if name.limit() == limit { Ok(name.share()) } else { Ok(ByteString::from_bytes(name.as_bytes(), limit)?) }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ThrowableMethod { Message, Code, Previous, File, Line, TraceString, ToString }
+pub(crate) enum ThrowableMethod { Severity, Message, Code, Previous, File, Line, TraceString, ToString }
 
 impl ThrowableMethod {
     pub(crate) fn named(name: &[u8]) -> Option<Self> {
-        if name.eq_ignore_ascii_case(b"getMessage") { Some(Self::Message) }
+        if name.eq_ignore_ascii_case(b"getSeverity") { Some(Self::Severity) }
+        else if name.eq_ignore_ascii_case(b"getMessage") { Some(Self::Message) }
         else if name.eq_ignore_ascii_case(b"getCode") { Some(Self::Code) }
         else if name.eq_ignore_ascii_case(b"getPrevious") { Some(Self::Previous) }
         else if name.eq_ignore_ascii_case(b"getFile") { Some(Self::File) }
@@ -124,7 +131,7 @@ impl ThrowableMethod {
 
 pub(super) fn validate_method_name(name: &ByteString, classes: &[Class], limits: Limits) -> Result<(), Error> {
     metadata_name(name, limits)?;
-    if (classes.is_empty() && ThrowableMethod::named(name.as_bytes()).is_none()) || !canonical(name.as_bytes()) || (name.as_bytes().starts_with(b"__") && ![b"__tostring".as_slice(), b"__invoke".as_slice()].contains(&name.as_bytes())) {
+    if (classes.is_empty() && ThrowableMethod::named(name.as_bytes()).is_none()) || !canonical(name.as_bytes()) || (name.as_bytes().starts_with(b"__") && ![b"__tostring".as_slice(), b"__invoke".as_slice(),b"__call",b"__get",b"__set",b"__isset",b"__unset",b"__clone"].contains(&name.as_bytes())) {
         return Err(Error::InvalidProgram);
     }
     Ok(())
@@ -142,7 +149,7 @@ fn lookup_work(count: usize, linked: bool) -> Result<usize, Error> {
     add(32, comparisons.checked_mul(1 + MAX_CLASS_NAME).ok_or(Error::ResourceLimit)?)
 }
 
-fn find_method<'a>(class: &'a Class, name: &[u8], linked: bool) -> Option<&'a Method> {
+pub(super) fn find_method<'a>(class: &'a Class, name: &[u8], linked: bool) -> Option<&'a Method> {
     if linked {
         class.methods.binary_search_by(|method| {
             method.name.as_bytes().iter().copied().cmp(name.iter().map(u8::to_ascii_lowercase))
@@ -195,6 +202,14 @@ pub(super) fn resolve_method<'heap>(
     found.map(|method| MethodTarget::User(method.function)).ok_or(Error::UnsupportedOperands)
 }
 
+pub(super) fn debug_hook(heap: &Heap, id: ObjectId, classes: &[Class]) -> Result<Option<usize>, Error> {
+    let tag = usize::from(heap.object_class(id)?);
+    let Some(index) = tag.checked_sub(1) else { return Ok(None) };
+    let class = classes.get(index).ok_or(Error::InvalidProgram)?;
+    heap.charge_class_work(lookup_work(class.methods.len(), true)?)?;
+    Ok(find_method(class, b"__debuginfo", true).map(|m|m.function))
+}
+
 pub(super) fn constructor_function(heap: &Heap, owner: usize, classes: &[Class]) -> Result<usize, Error> {
     let class = classes.get(owner).ok_or(Error::InvalidProgram)?;
     heap.charge_class_work(lookup_work(class.methods.len(), true)?)?;
@@ -232,7 +247,7 @@ pub(crate) fn validate_classes(
         for (i,m) in c.methods.iter().enumerate(){
             charge(&mut metadata,name_cost(&m.name,limits)?)?;
             let name = m.name.as_bytes();
-            if !canonical(name) || (name.starts_with(b"__") && name != CONSTRUCTOR_NAME && name != b"__invoke") {
+            if !canonical(name) || (name.starts_with(b"__") && name != CONSTRUCTOR_NAME && name != b"__invoke" && !(linked && [b"__call".as_slice(),b"__get",b"__set",b"__isset",b"__unset",b"__tostring",b"__debuginfo",b"__destruct",b"__clone"].contains(&name))) {
                 return Err(Error::InvalidProgram);
             }
             let f=functions.get(m.function).ok_or(Error::InvalidFunction)?;
@@ -280,17 +295,29 @@ pub(crate) fn validate_classes(
                 _=>{},
             }
             if let Some(c)=method {
-                validate_method_instruction(i,&classes[c],functions,&mut work,linked)?;
+                // Source array literals allocate a fresh table. Reading a
+                // receiver as an element does not bind or overwrite slot zero.
+                match i {
+                    I::ArrayNew{dst} if linked && *dst!=0 => {},
+                    I::ArraySet{array,key,..} if linked && *array!=0 && *key!=Some(0) => {},
+                    I::DimensionAssign{root,property:None,parents,key,src,result} if linked && *root!=0 && parents.is_empty() && *key!=0 && *src!=0 && *result!=Some(0) => {},
+                    I::ObjectNew{dst}|I::ClassNew{dst,..} if linked && *dst!=0 => {},
+                    I::Copy{dst,src:0} if linked && *dst!=0 => {},
+                    I::Return{src:0} if linked => {},
+                    I::VerifyReturn{src:Some(0),dst} if linked && *dst!=0 => {},
+                    I::PropertySet{object:0,name,src:0} if linked && classes[c].properties.iter().any(|(n,_)|n.as_bytes()==name.as_bytes())=>{},
+                    _ => validate_method_instruction(i,&classes[c],functions,&mut work,linked)?,
+                }
             }
         }
     }
     Ok(())
 }
 
-// Closed method domain: scalar locals and, for linked bodies, Closure
+// Closed method domain: scalar locals and, for linked bodies, tables and object
 // identities. Slot zero is the immutable receiver. It may be captured by
 // value into a separate heap environment; it cannot become an alias or a
-// destination. Other method-local alias and compound-value domains remain
+// destination. Other method-local alias domains remain
 // restricted; a constructor parameter may bind its existing scalar cell.
 fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut usize,linked:bool)->Result<(),Error>{
     let property=|name:&ByteString,work:&mut usize|->Result<(),Error>{
@@ -306,13 +333,23 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
         I::Leave { cleanup, .. } if !cleanup.contains(&0) => Ok(()),
         I::FinallyEnd { .. } => Ok(()),
         I::TryRegion { catches, cleanup, .. }
-            if catches.iter().all(|clause| clause.binding.is_none()) && !cleanup.contains(&0) => Ok(()),
-        I::PropertyGet{dst,object,name}|I::QuietPropertyGet{dst,object,name} if *object==0&&*dst!=0=>property(name,work),
-        I::PropertySet{object,name,src} if *object==0&&*src!=0=>property(name,work),
+            if catches.iter().all(|clause| clause.binding.is_none() || linked && clause.binding!=Some(0)) && !cleanup.contains(&0) => Ok(()),
+        I::Relation{dst,..} if linked && *dst!=0=>Ok(()),
+        I::CalledClass{dst}|I::LexicalClass{dst,..} if linked && *dst!=0=>Ok(()),
+        I::FrameArgs{dst,index,..} if linked && *dst!=0 && *index!=Some(0)=>Ok(()),
+        I::Deprecation{..} if linked=>Ok(()),
+        I::CloneObject{dst,..}|I::CloneCall{dst,..} if linked && *dst!=0=>Ok(()),
+        I::PropertyArraySet{object:0,name,parents,key,src} if linked && *src!=0 && *key!=Some(0) && !parents.contains(&0)=>property(name,work),
+        I::PropertyUpdateGuard{value,name,..} if *value!=0 && linked=>property(name,work),
+        I::PropertyGet{dst,object,name}|I::QuietPropertyGet{dst,object,name} if (*object==0||linked)&&*dst!=0=>property(name,work),
+        I::PropertySet{object,name,src} if (*object==0||linked)&&*src!=0=>property(name,work),
         // Scoped calls borrow the immutable receiver in slot zero. No
         // object-bearing temporary is introduced in a scalar method frame.
         I::MethodNamedReceiver {dst:0,src:0,..} if linked => Ok(()),
-        I::MethodNamedCall {dst,args,..} if linked && *dst!=0 && args.first()==Some(&0) && !args[1..].contains(&0) => Ok(()),
+        I::MethodNamedReceiver {dst,..} if linked && *dst!=0 => Ok(()),
+        I::MethodCall {dst,args,..} if linked && *dst!=0 && !args.contains(&0) => Ok(()),
+        I::ForeachNext{snapshot,cursor,key,value,..} if linked && *snapshot!=0 && *cursor!=0 && *key!=Some(0) && *value!=0=>Ok(()),
+        I::MethodNamedCall {dst,args,..} if linked && *dst!=0 && !args.is_empty() && !args[1..].contains(&0) => Ok(()),
         I::PropertyUnset {object:0,name} if linked => property(name,work),
         I::CreateClosure { dst, function, captures } if linked && *dst != 0 => {
             let body = functions.get(*function).ok_or(Error::InvalidFunction)?;
@@ -331,14 +368,25 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
             }
             Ok(())
         },
+        // Binding may change a local CV, never the immutable receiver.
+        I::BindGlobal { dst, .. } if linked && *dst != 0 => Ok(()),
+        I::VarDump {args} if linked && args.as_slice()==[0] => Ok(()),
+        I::ExceptionHandler{dst,src} if linked && *dst!=0 && *src!=Some(0)=>Ok(()),
+        I::ShutdownRegister{args} if linked && !args.contains(&0)=>Ok(()),
+        I::MissingMethod{..} if linked=>Ok(()),
         I::StaticMethodAccess { .. } if linked => Ok(()),
         I::ReadGlobalConstant { .. } | I::DefineGlobalConstant { .. } | I::LookupGlobalConstant { .. } if linked => {
             let mut receiver = false;
             crate::compiler::visit_instruction_slots(i, |slot| { receiver |= slot == 0; });
             if receiver { Err(Error::InvalidProgram) } else { Ok(()) }
         },
+        I::ErrorExceptionNew{dst,args} if linked && *dst!=0 && args.iter().flatten().all(|&s|s!=0)=>Ok(()),
+        I::ThrowableNew{dst,args,..} if linked && *dst!=0 && args.iter().flatten().all(|&s|s!=0)=>Ok(()),
+        I::Throw{src} if linked&&*src!=0=>Ok(()),
+        I::ArrayGet{dst,array,key} if linked && *dst!=0 && *array!=0 && *key!=0=>Ok(()),
+        I::ArrayCount{dst,array} if linked && *dst!=0 && *array!=0=>Ok(()),
         I::VerifyParameter { by_ref: true, .. } => Err(Error::InvalidProgram),
-        I::Const{..}|I::Copy{..}|I::MoveTemporary{..}|I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::GetClass{..}|I::TypeInspect{..}|I::InstanceOf{..}|I::Interpolate{..}|I::Jump{..}|I::JumpIfFalse{..}|I::VerifyParameter{..}|I::VerifyGeneralParameter{..}|I::VerifyReturn{..}|I::Return{..}|I::Emit{..}|I::VarDump{..}|I::PrintR{..}|I::Clear{..}|I::UnhandledMatch|I::MatchFailure{..}|I::Call{..}|I::DynamicCall{..}|I::DynamicArrayCall{..}=>{
+        I::Const{..}|I::Copy{..}|I::MoveTemporary{..}|I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::GetClass{..}|I::TypeInspect{..}|I::InstanceOf{..}|I::Interpolate{..}|I::Jump{..}|I::JumpIfFalse{..}|I::VerifyParameter{..}|I::VerifyGeneralParameter{..}|I::VerifyReturn{..}|I::Terminate{..}|I::Return{..}|I::Emit{..}|I::VarDump{..}|I::PrintR{..}|I::Clear{..}|I::UnhandledMatch|I::MatchFailure{..}|I::Call{..}|I::DynamicCall{..}|I::DynamicArrayCall{..}=>{
             if let I::Call{function,..}=i {
                 if functions.get(*function).ok_or(Error::InvalidFunction)?.ref_mask!=0{return Err(Error::InvalidProgram);}
             }

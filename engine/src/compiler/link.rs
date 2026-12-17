@@ -118,16 +118,86 @@ fn declarations<'a>(ts: &[Token<'a>], map: &[usize]) -> Result<Vec<Decl<'a>>> {
     }
     Ok(defs)
 }
+// Resolve one level at a time. A pass consumes only use clauses whose
+// dependencies have already been flattened. Cycles cannot make progress.
 fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
+    let mut v = Vec::new();
+    extend(&mut v, ts)?;
+    for _ in 0..16 {
+        let map = pairs(&v)?;
+        let defs = declarations(&v, &map)?;
+        let mut ready = 0u64;
+        let mut pending = 0u64;
+        for (idx, d) in defs.iter().enumerate().filter(|(_, d)| d.is_trait) {
+            let mut j = d.open + 1;
+            while j < d.end {
+                if v[j].k == Use {
+                    pending |= 1 << idx;
+                    break;
+                }
+                j = if v[j].k == Lb { map[j] + 1 } else { j + 1 };
+            }
+        }
+        if pending == 0 {
+            return flatten(&v, None);
+        }
+        for (idx, d) in defs
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| pending & (1 << idx) != 0)
+        {
+            let mut j = d.open + 1;
+            let mut blocked = false;
+            while j < d.end {
+                if v[j].k == Use {
+                    j += 1;
+                    while j < d.end && !matches!(v[j].k, Semi | Lb) {
+                        if v[j].k != Comma {
+                            let dep = defs
+                                .iter()
+                                .position(|e| e.is_trait && word(v[j].k, e.id))
+                                .ok_or_else(fail)?;
+                            blocked |= pending & (1 << dep) != 0;
+                        }
+                        j += 1;
+                    }
+                }
+                j = if v[j].k == Lb { map[j] + 1 } else { j + 1 };
+            }
+            if !blocked {
+                ready |= 1 << idx;
+            }
+        }
+        if ready == 0 {
+            return Err(fail());
+        }
+        v = flatten(&v, Some(ready))?;
+    }
+    Err(fail())
+}
+fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
     let map = pairs(ts)?;
     let defs = declarations(ts, &map)?;
     let mut out = Vec::new();
     let mut cursor = 0;
     let mut used = 0u64;
-    for d in &defs {
+    if defs.iter().all(|d| d.is_trait)
+        && defs
+            .last()
+            .is_some_and(|d| ts[d.end + 1..].iter().all(|t| matches!(t.k, Semi | Eof)))
+        && defs.first().is_some_and(|d| d.start == 0)
+    {
+        return Err(fail());
+    }
+    for (di, d) in defs.iter().enumerate() {
         extend(&mut out, &ts[cursor..d.start])?;
         cursor = d.end + 1;
-        if d.is_trait {
+        if let Some(mask) = ready {
+            if mask & (1 << di) == 0 {
+                extend(&mut out, &ts[d.start..=d.end])?;
+                continue;
+            }
+        } else if d.is_trait {
             continue;
         }
         extend(&mut out, &ts[d.start..=d.open])?;
@@ -140,6 +210,26 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
             j = if ts[j].k == Lb { map[j] + 1 } else { j + 1 }
         }
         let mut imports = Vec::new();
+        let mut origins = Vec::new();
+        let mut members: Vec<&[Token<'a>]> = Vec::new();
+        let mut a = d.open + 1;
+        while a < d.end {
+            let begin = a;
+            while a < d.end && !matches!(ts[a].k, Lb | Semi) {
+                a += 1;
+            }
+            if a == d.end {
+                break;
+            }
+            if ts[a].k == Lb {
+                a = map[a] + 1;
+                continue;
+            }
+            if ts[begin].k != Use && !ts[begin..a].iter().any(|t| t.k == Function) {
+                add(&mut members, &ts[begin..=a], 128)?;
+            }
+            a += 1;
+        }
         j = d.open + 1;
         while j < d.end {
             if ts[j].k != Use {
@@ -209,7 +299,13 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                     } else {
                         None
                     };
-                    let new = if ts[j].k == Semi {
+                    let seal = if visibility.is_none() && token(ts, j) == Final {
+                        j += 1;
+                        Some(ts[j - 1])
+                    } else {
+                        None
+                    };
+                    let new = if token(ts, j) == Semi {
                         None
                     } else {
                         j += 1;
@@ -219,7 +315,7 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                         return Err(fail());
                     }
                     j += 1;
-                    add(&mut aliases, (owner, m, visibility, new, false), 32)?;
+                    add(&mut aliases, (owner, m, visibility, seal, new, false), 32)?;
                 }
                 j += 1;
             }
@@ -248,7 +344,14 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                         if ts[semi].k != Semi {
                             return Err(fail());
                         }
-                        extend(&mut imports, &ts[from..=semi])?;
+                        let field = &ts[from..=semi];
+                        if !members
+                            .iter()
+                            .any(|prior| prior.iter().map(|t| t.k).eq(field.iter().map(|t| t.k)))
+                        {
+                            add(&mut members, field, 128)?;
+                            extend(&mut imports, field)?;
+                        }
                         x = semi + 1;
                         continue;
                     }
@@ -261,7 +364,20 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                     } else {
                         open + 1
                     };
-                    let mut emit = |new: &'a [u8], v: Option<Token<'a>>| -> Result<()> {
+                    let mut emit = |new: &'a [u8],
+                                    v: Option<Token<'a>>,
+                                    seal: Option<Token<'a>>|
+                     -> Result<()> {
+                        let origin = (ts[x].pos, new, v.map(|t| t.k), seal.is_some());
+                        if origins.contains(&origin) {
+                            return Ok(());
+                        }
+                        add(&mut origins, origin, 128)?;
+                        if let Some(tok) = seal {
+                            if !ts[from..x].iter().any(|t| t.k == Final) {
+                                add(&mut imports, tok, MAX)?
+                            }
+                        }
                         if let Some(tok) = v {
                             add(&mut imports, tok, MAX)?
                         }
@@ -283,15 +399,29 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                             let mut t = *t;
                             if word(t.k, b"__TRAIT__") {
                                 t.k = NameLiteral(tr.id)
+                            } else if word(t.k, b"__FUNCTION__") {
+                                t.k = NameLiteral(m)
                             } else if word(t.k, b"__METHOD__") {
-                                return Err(fail());
+                                for k in [
+                                    Lp,
+                                    NameLiteral(tr.id),
+                                    Dot,
+                                    NameLiteral(b"::"),
+                                    Dot,
+                                    NameLiteral(m),
+                                    Rp,
+                                ] {
+                                    add(&mut imports, Token { k, pos: t.pos }, MAX)?;
+                                }
+                                continue;
                             }
                             add(&mut imports, t, MAX)?
                         }
                         Ok(())
                     };
                     let mut visibility = None;
-                    for (owner, orig, v, new, seen) in &mut aliases {
+                    let mut sealed = None;
+                    for (owner, orig, v, seal, new, seen) in &mut aliases {
                         if owner.is_some_and(|o| !o.eq_ignore_ascii_case(id))
                             || !orig.eq_ignore_ascii_case(m)
                         {
@@ -302,9 +432,10 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                         }
                         *seen = true;
                         if let Some(new) = new {
-                            emit(new, *v)?
+                            emit(new, *v, *seal)?
                         } else {
-                            visibility = *v
+                            visibility = v.or(visibility);
+                            sealed = seal.or(sealed);
                         }
                     }
                     if excluded
@@ -315,9 +446,31 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                         continue;
                     }
                     if !methods.iter().any(|n| n.eq_ignore_ascii_case(m)) {
-                        emit(m, visibility)?
+                        emit(m, visibility, sealed)?
                     } else if ts[open].k == Semi {
-                        return Err(fail());
+                        // Require a matching concrete declaration. More general
+                        // variance needs the full type compatibility planner.
+                        if !ts[from..x].iter().any(|t| t.k == Abstract)
+                            || !((d.open + 1)..d.end).any(|p| {
+                                ts[p].k == Function
+                                    && word(token(ts, p + 1), m)
+                                    && token(ts, p + open - x) == Lb
+                                    && ts[x + 2..open]
+                                        .iter()
+                                        .map(|t| t.k)
+                                        .eq(ts[p + 2..p + open - x].iter().map(|t| t.k))
+                                    && ts[first(ts, p)..p]
+                                        .iter()
+                                        .map(|t| t.k)
+                                        .filter(|k| *k != Public)
+                                        .eq(ts[from..x]
+                                            .iter()
+                                            .map(|t| t.k)
+                                            .filter(|k| !matches!(k, Abstract | Public)))
+                            })
+                        {
+                            return Err(fail());
+                        }
                     }
                     x = stop;
                 }
@@ -329,17 +482,26 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                     a += 1;
                 }
             }
-            if aliases.iter().any(|a| !a.4) {
+            if aliases.iter().any(|a| !a.5) {
                 return Err(fail());
             }
         }
         extend(&mut out, &imports)?;
         add(&mut out, ts[d.end], MAX)?;
     }
-    if defs
-        .iter()
-        .enumerate()
-        .any(|(n, d)| d.is_trait && used & (1u64 << n) == 0)
+    if ready.is_none()
+        && defs.iter().enumerate().any(|(n, d)| {
+            d.is_trait
+                && used & (1u64 << n) == 0
+                && d.open + 1 != d.end
+                && !defs.iter().enumerate().any(|(m, x)| {
+                    x.is_trait
+                        && used & (1u64 << m) != 0
+                        && ts[x.open + 1..x.end]
+                            .iter()
+                            .any(|t| t.pos > ts[d.open].pos && t.pos < ts[d.end].pos)
+                })
+        })
     {
         return Err(fail());
     }
@@ -386,6 +548,7 @@ fn promote<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                     if ts[a].k == Lp && word(token(ts, a + 1), b"set") && token(ts, a + 2) == Rp {
                         a += 3
                     }
+                    if token(ts,a)==Readonly { a+=1; }
                     let ty = a;
                     if ts[a].k == Question {
                         a += 1
@@ -677,7 +840,11 @@ fn constants<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
     pool.expand(&mut out, cursor, ts.len(), None, 0)?;
     Ok(out)
 }
-pub(super) fn prepare<'a>(mut ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
+pub(super) fn prepare<'a>(
+    mut ts: Vec<Token<'a>>,
+    source: &'a [u8],
+    hook_names: &mut Vec<(&'static [u8], crate::ByteString)>,
+) -> Result<Vec<Token<'a>>> {
     let traits = ts.iter().any(|t| word(t.k, b"trait"));
     let promoted = ts
         .windows(2)
@@ -685,7 +852,7 @@ pub(super) fn prepare<'a>(mut ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
     let constants_present = ts.iter().any(|t| t.k == ConstKeyword)
         && ts.iter().any(|t| matches!(t.k, Class | Interface));
     if !traits && !promoted && !constants_present {
-        return Ok(ts);
+        return modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?);
     }
     if ts.iter().any(|t| t.k == Namespace) {
         if traits {
@@ -694,6 +861,52 @@ pub(super) fn prepare<'a>(mut ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
         return Ok(ts);
     }
     if traits {
+        // Keywords are legal as trait method names and alias targets. Resolve
+        // only these two positions, leaving the actual adaptation operator intact.
+        let map = pairs(&ts)?;
+        for d in declarations(&ts, &map)? {
+            let mut j = d.open + 1;
+            while j < d.end {
+                if ts[j].k == Use {
+                    j = (j + 1..d.end)
+                        .find(|&a| matches!(ts[a].k, Lb | Semi))
+                        .ok_or_else(fail)?;
+                    if ts[j].k == Lb {
+                        let mut start = j + 1;
+                        while start < map[j] {
+                            let semi = (start..map[j])
+                                .find(|&p| ts[p].k == Semi)
+                                .ok_or_else(fail)?;
+                            let m = start + if token(&ts, start + 1) == Scope { 2 } else { 0 };
+                            if m >= semi {
+                                return Err(fail());
+                            }
+                            let mut alias = m + 2;
+                            if vis(token(&ts, alias)) {
+                                alias += 1;
+                            } else if token(&ts, alias) == Final {
+                                alias += 1;
+                            }
+                            let has_alias = token(&ts, m + 1) == As && alias < semi;
+                            for a in [Some(m), has_alias.then_some(alias)].into_iter().flatten() {
+                                if matches!(ts[a].k, Name(_)) {
+                                    continue;
+                                }
+                                let bytes = source.get(ts[a].pos..).ok_or_else(fail)?;
+                                let len =
+                                    bytes.iter().take_while(|&&b| super::ident_more(b)).count();
+                                if len == 0 || !super::ident(bytes[0]) {
+                                    return Err(fail());
+                                }
+                                ts[a].k = Name(&bytes[..len]);
+                            }
+                            start = semi + 1;
+                        }
+                    }
+                }
+                j = if ts[j].k == Lb { map[j] + 1 } else { j + 1 };
+            }
+        }
         ts = compose(&ts)?
     }
     if promoted {
@@ -702,7 +915,7 @@ pub(super) fn prepare<'a>(mut ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
     if constants_present {
         ts = constants(&ts)?
     }
-    Ok(ts)
+    modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?)
 }
 
 #[derive(Default)]
@@ -774,7 +987,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-// Closed main-frame enums. One reserved CV per case keeps the singleton alive
+mod hooks;
+mod variants;
+// Closed module enums. One reserved CV per case keeps the singleton alive
 // across branches and loops. Names with a NUL cannot occur in PHP identifiers.
 #[derive(Clone, Copy)]
 struct Variant<'a> {
@@ -783,12 +998,21 @@ struct Variant<'a> {
     value: Option<K<'a>>,
     slot: K<'a>,
 }
-pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result<Vec<Token<'a>>> {
+pub(super) fn enums<'a>(
+    ts: Vec<Token<'a>>,
+    types: &mut Vec<&'a [u8]>,
+    source: &'a [u8],
+) -> Result<Vec<Token<'a>>> {
     if !ts.iter().any(|t| word(t.k, b"enum")) {
         return Ok(ts);
     }
+    use variants::{emit, exception, integer};
     let map = pairs(&ts)?;
+    let mut faults: Vec<(&[u8], &[u8], &[u8], bool)> = Vec::new();
+    let mut methods = Vec::new();
     let mut out = Vec::new();
+    let mut constants: Vec<(&[u8], &[u8], K<'a>)> = Vec::new();
+    let mut backing = Vec::new();
     let mut cases: Vec<Variant<'a>> = Vec::new();
     let mut body = Vec::new();
     let mut i = 0;
@@ -797,22 +1021,21 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
         if !word(t.k, b"enum") {
             if matches!(
                 t.k,
-                Function
-                    | Fn
-                    | Namespace
-                    | New
-                    | Amp
-                    | Unset
-                    | Class
-                    | Interface
-                    | Extends
-                    | Inc
-                    | Dec
-                    | Update(_)
-                    | CoalesceAssign
+                Namespace | Fn | Amp | Unset | Update(_) | CoalesceAssign
             ) || word(t.k, b"trait")
             {
                 return Err(fail());
+            }
+            if matches!(t.k, Inc | Dec) && i >= 2 && matches!(ts[i - 2].k, Member | Scope) {
+                return Err(fail());
+            }
+            if t.k == Interface {
+                let open = (i + 1..ts.len())
+                    .find(|&j| ts[j].k == Lb)
+                    .ok_or_else(fail)?;
+                extend(&mut out, &ts[i..=map[open]])?;
+                i = map[open] + 1;
+                continue;
             }
             if t.k == Assign && i >= 2 && matches!(ts[i - 2].k, Scope | Member | NullsafeMember) {
                 return Err(fail());
@@ -820,6 +1043,7 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
             if matches!(t.k, Member | NullsafeMember)
                 && !word(token(&ts, i + 1), b"name")
                 && !word(token(&ts, i + 1), b"value")
+                && token(&ts, i + 2) != Lp
             {
                 return Err(fail());
             }
@@ -832,6 +1056,7 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
         }
         let id = name(token(&ts, i + 1))?;
         let pos = t.pos;
+        let id_pos = ts[i + 1].pos;
         add(types, id, 64)?;
         i += 2;
         let backed = if token(&ts, i) == Colon {
@@ -844,12 +1069,22 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
         } else {
             None
         };
+        let interfaces = i;
+        if token(&ts, i) == Implements {
+            i = (i + 1..ts.len())
+                .find(|&a| ts[a].k == Lb)
+                .ok_or_else(fail)?;
+        }
         if token(&ts, i) != Lb {
             return Err(fail());
         }
+        add(&mut backing, (id, backed), 64)?;
         let end = map[i];
         i += 1;
-        for k in [Final, Class, Name(id), Lb, Public, Var(b"name"), Semi] {
+        emit(&mut out, pos, &[Final, Class])?;
+        emit(&mut out, id_pos, &[Name(id)])?;
+        extend(&mut out, &ts[interfaces..i - 1])?;
+        for k in [Lb, Public, Var(b"name"), Semi] {
             add(&mut out, Token { k, pos }, MAX)?
         }
         if backed.is_some() {
@@ -857,9 +1092,63 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
                 add(&mut out, Token { k, pos }, MAX)?
             }
         }
-        add(&mut out, Token { k: Rb, pos }, MAX)?;
+        let insertion = out.len();
+        methods.clear();
         while i < end {
             let pos = ts[i].pos;
+            let mut f = i;
+            while modifier(token(&ts, f)) {
+                f += 1;
+            }
+            if token(&ts, f) == Function {
+                let start = (f + 1..end).find(|&j| ts[j].k == Lb).ok_or_else(fail)?;
+                let stop = map[start];
+                if ts[start..stop]
+                    .iter()
+                    .any(|t| matches!(t.k, New | Unset | Inc | Dec | Update(_) | Amp))
+                    || ts[start..stop]
+                        .windows(3)
+                        .any(|w| w[0].k == Member && w[2].k == Assign)
+                {
+                    return Err(fail());
+                }
+                extend(&mut methods, &ts[i..=stop])?;
+                i = stop + 1;
+                continue;
+            }
+            if ts[i].k == Public && token(&ts, i + 1) == ConstKeyword {
+                i += 1
+            }
+            if ts[i].k == ConstKeyword {
+                let key = name(token(&ts, i + 1))?;
+                if token(&ts, i + 2) != Assign
+                    || constants
+                        .iter()
+                        .any(|(owner, k, _)| *owner == id && *k == key)
+                    || cases.iter().any(|c| c.owner == id && c.name == key)
+                {
+                    return Err(fail());
+                }
+                let mut value = token(&ts, i + 3);
+                i += 4;
+                if (word(value, b"self") || word(value, id)) && token(&ts, i) == Scope {
+                    let target = name(token(&ts, i + 1))?;
+                    value = cases
+                        .iter()
+                        .find(|c| c.owner == id && c.name == target)
+                        .ok_or_else(fail)?
+                        .slot;
+                    i += 2;
+                } else if !matches!(value, Num(_) | Str(..) | True | False | Null) {
+                    return Err(fail());
+                }
+                if token(&ts, i) != Semi {
+                    return Err(fail());
+                }
+                add(&mut constants, (id, key, value), CAP)?;
+                i += 1;
+                continue;
+            }
             if ts[i].k != Case {
                 return Err(fail());
             }
@@ -869,30 +1158,50 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
                 if token(&ts, i) != Assign {
                     return Err(fail());
                 }
-                let v = token(&ts, i + 1);
+                let neg = integer(&ts, i + 1, source);
+                let v = neg.unwrap_or_else(|| token(&ts, i + 1));
+                if neg.is_some() {
+                    i += 1;
+                }
                 i += 2;
                 match v {
                     Num(n)
                         if word(kind, b"int")
-                            && n.iter().all(u8::is_ascii_digit)
+                            && n.strip_prefix(b"-")
+                                .unwrap_or(n)
+                                .iter()
+                                .all(u8::is_ascii_digit)
                             && (n.len() == 1 || n[0] != b'0')
                             && std::str::from_utf8(n)
                                 .ok()
                                 .and_then(|s| s.parse::<i64>().ok())
                                 .is_some() => {}
                     Str(n, _) if word(kind, b"string") && !n.contains(&b'\\') => {}
+                    Name(n)
+                        if word(kind, b"string")
+                            && cases.iter().all(|c| c.owner != id)
+                            && [b"__FILE__".as_slice(), b"__DIR__"]
+                                .iter()
+                                .any(|x| n.eq_ignore_ascii_case(x)) => {}
+                    Str(..) if word(kind, b"int") => {
+                        add(&mut faults, (id, b"string", b"int", true), 64)?
+                    }
+                    Num(_) if word(kind, b"string") => {
+                        add(&mut faults, (id, b"int", b"string", true), 64)?
+                    }
                     _ => return Err(fail()),
                 }
                 Some(v)
             } else {
                 None
             };
-            if token(&ts, i) != Semi
-                || cases.iter().any(|c| {
-                    c.owner == id
-                        && (c.name == key || value.is_some() && same_literal(c.value, value))
-                })
+            if let Some(c) = cases
+                .iter()
+                .find(|c| c.owner == id && value.is_some() && same_literal(c.value, value))
             {
+                add(&mut faults, (id, c.name, key, false), 64)?;
+            }
+            if token(&ts, i) != Semi || cases.iter().any(|c| c.owner == id && c.name == key) {
                 return Err(fail());
             }
             i += 1;
@@ -931,15 +1240,133 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
                 }
             }
         }
+        let mut j = 0;
+        let before = out.len();
+        while j < methods.len() {
+            let t = methods[j];
+            if (word(t.k, b"self") || t.k == Static || word(t.k, id))
+                && token(&methods, j + 1) == Scope
+            {
+                let case = cases
+                    .iter()
+                    .find(|c| c.owner == id && token(&methods, j + 2) == Name(c.name))
+                    .ok_or_else(fail)?;
+                emit(&mut out, t.pos, &[case.slot])?;
+                j += 3;
+            } else {
+                add(&mut out, t, MAX)?;
+                j += 1;
+            }
+        }
+        emit(&mut out, pos, &[Rb])?;
+        out[insertion..].rotate_left(before - insertion);
         i += 1;
-    }
-    if cases.is_empty() {
-        return Err(fail());
     }
     let mut i = 0;
     while i < body.len() {
         let t = body[i];
         let pos = t.pos;
+        if t.k == New && types.iter().any(|id| word(token(&body, i + 1), id)) {
+            let owner = name(token(&body, i + 1))?;
+            exception(
+                &mut out,
+                pos,
+                b"Error",
+                &[NameLiteral(b"Cannot instantiate enum "), NameLiteral(owner)],
+            )?;
+            i += 2;
+            if token(&body, i) == Lp && token(&body, i + 1) == Rp {
+                i += 2
+            }
+            continue;
+        }
+        if word(t.k, b"clone")
+            && token(&body, i + 2) == Scope
+            && cases
+                .iter()
+                .any(|c| word(token(&body, i + 1), c.owner) && token(&body, i + 3) == Name(c.name))
+        {
+            exception(
+                &mut out,
+                pos,
+                b"Error",
+                &[
+                    NameLiteral(b"Trying to clone an uncloneable object of class "),
+                    NameLiteral(name(token(&body, i + 1))?),
+                ],
+            )?;
+            i += 4;
+            continue;
+        }
+        if word(t.k, b"unserialize") && token(&body, i + 1) == Lp {
+            if let Str(raw, _) = token(&body, i + 2) {
+                if token(&body, i + 3) != Rp {
+                    return Err(fail());
+                }
+                emit(&mut out, pos, &[variants::decode(raw, &cases)?])?;
+                i += 4;
+                continue;
+            }
+            if word(token(&body, i + 2), b"serialize")
+                && token(&body, i + 3) == Lp
+                && token(&body, i + 5) == Scope
+                && token(&body, i + 7) == Rp
+                && token(&body, i + 8) == Rp
+            {
+                let c = cases
+                    .iter()
+                    .find(|c| {
+                        word(token(&body, i + 4), c.owner) && token(&body, i + 6) == Name(c.name)
+                    })
+                    .ok_or_else(fail)?;
+                emit(&mut out, pos, &[c.slot])?;
+                i += 9;
+                continue;
+            }
+        }
+        if word(t.k, b"serialize")
+            && token(&body, i + 1) == Lp
+            && token(&body, i + 3) == Scope
+            && token(&body, i + 5) == Rp
+        {
+            let c = cases
+                .iter()
+                .find(|c| word(token(&body, i + 2), c.owner) && token(&body, i + 4) == Name(c.name))
+                .ok_or_else(fail)?;
+            // PHP serializes the canonical type and case, not the backing value.
+            for k in [
+                Lp,
+                NameLiteral(b"E:"),
+                Dot,
+                Name(b"strlen"),
+                Lp,
+                NameLiteral(c.owner),
+                Dot,
+                NameLiteral(b":"),
+                Dot,
+                c.slot,
+                Member,
+                Name(b"name"),
+                Rp,
+                Dot,
+                NameLiteral(b":\""),
+                Dot,
+                NameLiteral(c.owner),
+                Dot,
+                NameLiteral(b":"),
+                Dot,
+                c.slot,
+                Member,
+                Name(b"name"),
+                Dot,
+                NameLiteral(b"\";"),
+                Rp,
+            ] {
+                add(&mut out, Token { k, pos }, MAX)?;
+            }
+            i += 6;
+            continue;
+        }
         if let Some(id) = types.iter().find(|n| word(t.k, n)) {
             if token(&body, i + 1) == Scope {
                 let method = token(&body, i + 2);
@@ -955,28 +1382,146 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
                     i += 5;
                     continue;
                 }
-                if (word(method, b"from") || word(method, b"tryFrom"))
-                    && token(&body, i + 3) == Lp
-                    && token(&body, i + 5) == Rp
+                let lookup = word(method, b"from") || word(method, b"tryFrom");
+                let neg = integer(&body, i + 4, source);
+                let arg = neg.unwrap_or_else(|| token(&body, i + 4));
+                let width = if lookup {
+                    6 + usize::from(neg.is_some())
+                } else {
+                    3
+                };
+                let int = backing
+                    .iter()
+                    .any(|(o, k)| o == id && k.is_some_and(|ty| word(ty, b"int")));
+                if lookup && (token(&body, i + 3) != Lp || token(&body, i + width - 1) != Rp) {
+                    return Err(fail());
+                }
+                if lookup
+                    && int
+                    && matches!(arg,Str(raw,_) if std::str::from_utf8(raw).ok().and_then(|v|v.parse::<i64>().ok()).is_none())
                 {
-                    let arg = token(&body, i + 4);
-                    let mut values = of_type.peekable();
-                    let ty = values.peek().and_then(|c| c.value).ok_or_else(fail)?;
-                    if !matches!((arg, ty), (Num(_), Num(_)) | (Str(..), Str(..))) {
+                    exception(
+                        &mut out,
+                        pos,
+                        b"TypeError",
+                        &[
+                            NameLiteral(id),
+                            NameLiteral(b"::"),
+                            NameLiteral(if word(method, b"from") {
+                                b"from"
+                            } else {
+                                b"tryFrom"
+                            }),
+                            NameLiteral(
+                                b"(): Argument #1 ($value) must be of type int, string given",
+                            ),
+                        ],
+                    )?;
+                    i += width;
+                    continue;
+                }
+                if let Some((_, a, b, mismatch)) = faults.iter().find(|(o, _, _, _)| o == id) {
+                    if *mismatch {
+                        exception(
+                            &mut out,
+                            pos,
+                            b"TypeError",
+                            &[
+                                NameLiteral(b"Enum case type "),
+                                NameLiteral(a),
+                                NameLiteral(b" does not match enum backing type "),
+                                NameLiteral(b),
+                            ],
+                        )?;
+                    } else {
+                        exception(
+                            &mut out,
+                            pos,
+                            b"Error",
+                            &[
+                                NameLiteral(b"Duplicate value in enum "),
+                                NameLiteral(id),
+                                NameLiteral(b" for cases "),
+                                NameLiteral(a),
+                                NameLiteral(b" and "),
+                                NameLiteral(b),
+                            ],
+                        )?;
+                    }
+                    i += width;
+                    continue;
+                }
+                if lookup {
+                    if !backing.iter().any(|(o, k)| o == id && k.is_some())
+                        || !matches!(arg, Num(_) | Str(..) | Var(_))
+                    {
                         return Err(fail());
                     }
-                    let k = if let Some(c) = values.find(|c| same_literal(c.value, Some(arg))) {
-                        c.slot
-                    } else if word(method, b"tryFrom") {
-                        Null
+                    // Exact literals can reuse the case root without a dispatch.
+                    if let Some(c) = of_type.clone().find(|c| same_literal(c.value, Some(arg))) {
+                        emit(&mut out, pos, &[c.slot])?;
+                        i += width;
+                        continue;
+                    }
+                    if word(method, b"tryFrom")
+                        && !matches!(arg, Var(_))
+                        && matches!((int, arg), (true, Num(_)) | (false, Str(..)))
+                    {
+                        emit(&mut out, pos, &[Null])?;
+                        i += width;
+                        continue;
+                    }
+                    emit(&mut out, pos, &[Match, Lp, arg, Rp, Lb])?;
+                    for c in of_type {
+                        emit(
+                            &mut out,
+                            pos,
+                            &[c.value.ok_or_else(fail)?, Arrow, c.slot, Comma],
+                        )?;
+                    }
+                    emit(&mut out, pos, &[Default, Arrow])?;
+                    if word(method, b"tryFrom") {
+                        emit(&mut out, pos, &[Null])?
+                    } else if int {
+                        exception(
+                            &mut out,
+                            pos,
+                            b"ValueError",
+                            &[
+                                arg,
+                                NameLiteral(b" is not a valid backing value for enum "),
+                                NameLiteral(id),
+                            ],
+                        )?
                     } else {
-                        return Err(fail());
-                    };
-                    add(&mut out, Token { k, pos }, MAX)?;
-                    i += 6;
+                        exception(
+                            &mut out,
+                            pos,
+                            b"ValueError",
+                            &[
+                                NameLiteral(b"\""),
+                                arg,
+                                NameLiteral(b"\" is not a valid backing value for enum "),
+                                NameLiteral(id),
+                            ],
+                        )?
+                    }
+                    emit(&mut out, pos, &[Rb])?;
+                    i += width;
+                    continue;
+                }
+                if token(&body, i + 3) == Lp || method == Class {
+                    add(&mut out, t, MAX)?;
+                    i += 1;
                     continue;
                 }
                 let key = name(method)?;
+                if let Some((_, _, value)) = constants.iter().find(|(o, k, _)| o == id && *k == key)
+                {
+                    add(&mut out, Token { k: *value, pos }, MAX)?;
+                    i += 3;
+                    continue;
+                }
                 let c = of_type
                     .into_iter()
                     .find(|c| c.name == key)
@@ -989,7 +1534,7 @@ pub(super) fn enums<'a>(ts: Vec<Token<'a>>, types: &mut Vec<&'a [u8]>) -> Result
         add(&mut out, t, MAX)?;
         i += 1;
     }
-    Ok(out)
+    variants::bind(out)
 }
 fn same_literal(a: Option<K<'_>>, b: Option<K<'_>>) -> bool {
     match (a, b) {
@@ -1224,3 +1769,12 @@ impl Parser<'_> {
         Ok(dst)
     }
 }
+
+mod generators;
+mod fibers;
+mod modules;
+mod storage;
+pub(super) use modules::modules;
+
+
+pub(super) mod attributes;

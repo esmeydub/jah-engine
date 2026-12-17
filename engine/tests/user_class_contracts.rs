@@ -61,6 +61,9 @@ fn static_methods_are_receiverless_and_preserve_named_argument_order() {
 
 #[test]
 fn static_methods_enforce_the_closed_call_contract() {
+    // R56 adds per-request local statics. Validate declaration and reuse.
+    good("function f() { static $a = 1; }", b"");
+    good("function f() { static $a = 1; echo $a++; } f(); f();", b"12");
     for source in [
         "class X { static function __construct() {} }",
         "class X { static function f() { return $this; } }",
@@ -69,7 +72,7 @@ fn static_methods_enforce_the_closed_call_contract() {
         "class X { static function f() {} } f();",
         "class X { static function f() {} function F() {} }",
         "class X { public static $a; }",
-        "function f() { static $a = 1; }",
+        "function f() { static $this; }",
     ] {
         negative(source);
     }
@@ -263,21 +266,21 @@ fn constructor_optional_parentheses_and_early_return() {
 fn constructor_rejects_unsupported_calls() {
     negative(r###"class C01Box{public function __construct($x){}}$a=new C01Box;"###);
     negative(r###"class C01Box{public function __construct(){}}$a=new C01Box();$a->__construct();"###);
-    runtime(r###"class C01Box{public function __construct($x){}}$a=new C01Box([1]);"###, Error::UnsupportedValue);
+    good(r###"class C01Box{public function __construct($x){}}$a=new C01Box([1]);"###,b"");
 }
 
-#[test]fn reject_destructor(){negative(r###"class C01Box{public function __destruct(){}}"###);}
+#[test]fn destructor_signature(){good("class C01Box{public function __destruct(){}}",b"");negative("class C01Box{public function __destruct($arg){}}");}
 #[test]fn reject_magic(){negative(r###"class C01Box{public function __get($n){return 1;}}"###);}
 #[test]fn reject_unknown_parent(){negative(r###"class C01Other extends C01Missing{}"###);}
 #[test]fn reject_trait(){negative(r###"trait C01Box{}"###);}
 #[test]fn reject_interface(){negative(r###"interface C01Box{public function f(){}}"###);}
-#[test]fn reject_enum(){negative(r###"enum C01Box{}"###);}
+#[test]fn empty_enum(){good("enum C01Box{}",b"");negative("enum C01Box{case A;case A;}");}
 #[test]fn reject_conditional(){negative(r###"if(false){class C01Box{}}"###);}
 #[test]fn reject_nested_class(){negative(r###"function make_box(){class C01Box{}}"###);}
 #[test]fn reject_private(){negative(r###"class C01Box{private public $x=1;}"###);}
 #[test]fn reject_typed(){negative(r###"class C01Box{public int $x='invalid';}"###);}
 #[test]fn reject_static(){negative(r###"class C01Box{public static $x=1;}"###);}
-#[test]fn reject_readonly(){negative(r###"class C01Box{public readonly int $x;}"###);}
+#[test]fn reject_readonly(){negative(r###"class C01Box{public readonly $x;}"###);}
 #[test]fn reject_property_array_default(){negative(r###"class C01Box{public $x=[1];}"###);}
 #[test]fn reject_property_this(){negative(r###"class C01Box{public $this;}"###);}
 #[test]fn reject_unknown_class(){negative(r###"if(false){$a=new C01Missing;}"###);}
@@ -312,10 +315,10 @@ fn shared_name_keeps_receiver_across_argument_effects_and_collection() {
 #[test]fn reject_this_reassign(){negative(r###"class C01Box{public function f(){if(false){$this=1;}}}"###);}
 #[test]fn reject_this_unset(){negative(r###"class C01Box{public function f(){unset($this);}}"###);}
 #[test]fn reject_this_alias(){negative(r###"class C01Box{public function f(){$r=&$this;}}"###);}
-#[test]fn reject_this_return(){negative(r###"class C01Box{public function f(){return $this;}}"###);}
+#[test]fn method_receiver_identity(){good("class C01Box{public function f(){return $this;}}$o=new C01Box;echo (int)($o->f()===$o);",b"1");}
 #[test]fn reject_method_missing_property(){negative(r###"class C01Box{public function f(){if(false){return $this->missing;}}}"###);}
-#[test]fn reject_method_nested_call(){negative(r###"class C01Box{public function f(){return 1;}public function g(){$x=new C01Box;return $x->f();}}"###);}
-#[test]fn reject_method_array_local(){negative(r###"class C01Box{public function f(){$a=[1];return 1;}}"###);}
+#[test]fn method_nested_call(){good(r###"class C01Box{public function f(){return 1;}public function g(){$x=new C01Box;return $x->f();}}$o=new C01Box;echo $o->g();"###,b"1");}
+#[test]fn method_array_local(){good("class C01Box{public function f(){$a=[1];return $a;}}$o=new C01Box;$a=$o->f();echo $a[0];",b"1");}
 #[test]fn reject_method_ref_helper(){negative(r###"function helper(&$v){return 1;}class C01Box{public function f($v){return helper($v);}}"###);}
 #[test]fn reject_element_domain(){negative(r###"class C01Box{}$a=[1];$r=&$a[0];$x=new C01Box;"###);}
 #[test]fn reject_element_domain_unreachable(){negative(r###"class C01Box{}$a=[1];$r=&$a[0];if(false){$x=new C01Box;}"###);}
@@ -331,10 +334,10 @@ fn shared_name_keeps_receiver_across_argument_effects_and_collection() {
 #[test]fn runtime_wrong_receiver(){runtime(r###"class C01Box{public function f(){return 1;}}class C01Other{}$a=new C01Other;echo $a->f();"###,Error::UnsupportedOperands);}
 #[test]fn runtime_scalar_receiver(){runtime(r###"class C01Box{public function f(){return 1;}}$a=1;echo $a->f();"###,Error::UnsupportedOperands);}
 #[test]fn runtime_std_receiver(){runtime(r###"class C01Box{public function f(){return 1;}}$a=new stdClass();echo $a->f();"###,Error::UnsupportedOperands);}
-#[test]fn runtime_method_object_arg(){runtime(r###"class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f($a);"###,Error::UnsupportedValue);}
-#[test]fn runtime_method_array_arg(){runtime(r###"class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f([1]);"###,Error::UnsupportedValue);}
-#[test]fn runtime_method_object_field(){runtime(r###"class C01Box{public $x;public function f(){return $this->x;}}$a=new C01Box;$a->x=new C01Box;echo $a->f();"###,Error::UnsupportedValue);}
-#[test]fn runtime_method_helper_object_return(){runtime(r###"function help_box(){return new stdClass();}class C01Box{public function f(){return help_box();}}$a=new C01Box;echo $a->f();"###,Error::UnsupportedValue);}
+#[test]fn runtime_method_object_arg(){good(r###"class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f($a);"###,b"1");}
+#[test]fn runtime_method_array_arg(){good(r###"class C01Box{public function f($v){return 1;}}$a=new C01Box;echo $a->f([1]);"###,b"1");}
+#[test]fn runtime_method_object_field(){runtime(r###"class C01Box{public $x;public function f(){return $this->x;}}$a=new C01Box;$a->x=new C01Box;echo $a->f();"###,Error::UnsupportedOperands);}
+#[test]fn runtime_method_helper_object_return(){runtime(r###"function help_box(){return new stdClass();}class C01Box{public function f(){return help_box();}}$a=new C01Box;echo $a->f();"###,Error::UnsupportedOperands);}
 #[test]fn runtime_main_object_escape(){runtime(r###"class C01Box{}return new C01Box;"###,Error::UnsupportedValue);}
 #[test]fn runtime_main_array_identity_escape(){runtime(r###"class C01Box{}return [new C01Box];"###,Error::UnsupportedValue);}
 #[test]fn class_source_limits_exact(){

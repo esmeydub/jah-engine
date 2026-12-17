@@ -32,6 +32,8 @@ pub(super) struct MethodPlan<'a> {
 }
 impl MethodPlan<'_> { pub(super) fn return_type_start(&self) -> usize { self.return_start } }
 pub(super) struct ClassPlan<'a> {
+    pub(super) readonly: bool,
+    pub(super) dynamic: bool,
     pub(super) name: &'a [u8],
     pub(super) parent: Option<usize>,
     pub(super) kind: Kind,
@@ -58,6 +60,7 @@ pub(super) fn resolve_method<'p, 'a: 'p>(
 
 #[derive(Default)]
 pub(super) struct Modifiers {
+    pub(super) readonly: bool,
     pub(super) setter: Option<Visibility>,
     pub(super) visibility: Option<Visibility>,
     pub(super) is_static: bool,
@@ -70,7 +73,7 @@ impl Modifiers {
         if let Some(visibility) = visibility {
             if self.visibility.replace(visibility).is_some() { return Err(err(pos, "duplicate visibility modifier")); }
         } else {
-            let flag = match token { K::Static => &mut self.is_static, K::Abstract => &mut self.is_abstract, K::Final => &mut self.is_final, _ => return Ok(false) };
+            let flag = match token { K::Readonly => &mut self.readonly, K::Static => &mut self.is_static, K::Abstract => &mut self.is_abstract, K::Final => &mut self.is_final, _ => return Ok(false) };
             if std::mem::replace(flag, true) { return Err(err(pos, "duplicate class member modifier")); }
         }
         Ok(true)
@@ -94,7 +97,7 @@ fn add_interfaces<'a>(ts: &[Token<'a>], plans: &[ClassPlan<'a>], at: &mut usize,
     Ok(())
 }
 
-pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut Option<super::DeclarationDiagnostic>, notices:&mut super::Notices)->Result<Vec<ClassPlan<'a>>,CompileError>{
+pub(super) fn plans<'a>(ts:&[Token<'a>], linking:bool, php_diagnostics:bool, diagnostic:&mut Option<super::DeclarationDiagnostic>, notices:&mut super::Notices)->Result<Vec<ClassPlan<'a>>,CompileError>{
     let mut classes:Vec<ClassPlan<'a>>=Vec::new();
     // No extra scan for historic modules beyond this cheap detection.
     if !ts.iter().any(|t|matches!(t.k,K::Class|K::Interface)){return Ok(classes);}
@@ -127,9 +130,10 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                 }
                 if !execution::classes::class_name(name)||name.len()>MAX_CLASS_NAME||classes.iter().any(|c|c.name.eq_ignore_ascii_case(name)){return Err(err(t.pos,"invalid or duplicate class name"));}
                 let kind = if t.k == K::Interface { Kind::Interface }
-                    else if i > 0 && token(i-1)==K::Abstract { Kind::Abstract }
-                    else if i > 0 && token(i-1)==K::Final { Kind::Final }
+                    else if (before..i).any(|j|token(j)==K::Abstract) { Kind::Abstract }
+                    else if (before..i).any(|j|token(j)==K::Final) { Kind::Final }
                     else { Kind::Concrete };
+                if readonly_class && kind==Kind::Interface{return Err(err(t.pos,"readonly interface"));}
                 let mut opening=i+2;
                 let mut interfaces=0u64;
                 let mut parent=None;
@@ -173,6 +177,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                                     Err(error)=>return Err(modifier_error(error,php_diagnostics,diagnostic)),
                                 }
                             }
+                            if modifiers.readonly{return Err(err(t.pos,"readonly method"));}
                             let is_static=modifiers.is_static;
                             let is_abstract=modifiers.is_abstract || kind==Kind::Interface;
                             let visibility=modifiers.visibility.unwrap_or(Visibility::Public);
@@ -187,7 +192,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                                 }
                             }
                             let constructor = m.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME);
-                            if (is_static || is_abstract) && constructor { return Err(err(t.pos, "static or abstract constructor unsupported")); }
+                            if (is_static || is_abstract && !linking) && constructor { return Err(err(t.pos, "static or abstract constructor unsupported")); }
                             let name_position = ts[i + 1].pos;
                             let call_static = m.eq_ignore_ascii_case(CALL_STATIC);
                             if call_static && (!is_static || is_abstract || visibility!=Visibility::Public) {
@@ -206,7 +211,9 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                             if invoke && (is_static || is_abstract || visibility != Visibility::Public) {
                                 return Err(err(name_position, "__invoke must be a public concrete instance method"));
                             }
-                            if m.starts_with(b"__") && !constructor && !call_static && !invoke {
+                            let overload=linking && !is_static && !is_abstract && visibility==Visibility::Public &&
+                                [b"__call".as_slice(),b"__get",b"__set",b"__isset",b"__unset",b"__toString",b"__debugInfo",b"__destruct",b"__clone"].iter().any(|s|m.eq_ignore_ascii_case(s));
+                            if m.starts_with(b"__") && !constructor && !call_static && !invoke && !overload {
                                 return Err(err(name_position, "magic method unsupported"));
                             }
                             if token(i+2)!=K::Lp{return Err(err(t.pos,"expected method parameters"));}
@@ -252,6 +259,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                                 if token(j)!=K::Comma{return Err(err(t.pos,"method defaults/references unsupported"));}
                                 j+=1;
                             }
+                            if (m.eq_ignore_ascii_case(b"__destruct") || m.eq_ignore_ascii_case(b"__clone")) && n!=0 {return Err(err(name_position,"destructor arguments"));}
                             if call_static && n != 2 {
                                 return Err(err(name_position, "__callStatic requires two parameters"));
                             }
@@ -305,7 +313,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], php_diagnostics:bool, diagnostic:&mut O
                         inherited.push((owner, index));
                     }
                 }
-                let plan=ClassPlan { name, parent, kind, interfaces, opening, declaration, methods, inherited };
+                let plan=ClassPlan { readonly:readonly_class,dynamic:false,name, parent, kind, interfaces, opening, declaration, methods, inherited };
                 if php_diagnostics && leaf==b"_" {
                     let message:&[u8]=if kind==Kind::Interface {b"Using \"_\" as an interface name is deprecated since 8.4"}
                         else {b"Using \"_\" as a class name is deprecated since 8.4"};

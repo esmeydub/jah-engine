@@ -85,6 +85,7 @@ fn run() -> Result<(),String> {
         stdout.flush().map_err(|e| e.to_string())?;
     }
     if fatal.is_some() { std::process::exit(255); }
+    if let Err(php_rust_engine::execution::Error::ExitStatus(code))=outcome.result {std::process::exit(code);}
     outcome.result.map_err(|error| format!("execution error: {error:?}"))?;
     if inspect { std::io::stderr().lock().write_all(&record.0).map_err(|e| e.to_string())?; }
     Ok(())

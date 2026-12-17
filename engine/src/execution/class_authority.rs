@@ -24,6 +24,7 @@ impl Visibility {
 }
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Field {
+    pub(crate) readonly: bool,
     pub(crate) owner: usize,
     // The non-private declaration that established access for this field.
     // Redeclarations may replace its value and diagnostic owner, not its scope.
@@ -40,6 +41,8 @@ impl Field {
 }
 #[derive(Debug)]
 pub(crate) struct TypeInfo {
+    pub(crate) readonly_class: bool,
+    pub(crate) dynamic: bool,
     pub(crate) kind: Kind,
     pub(crate) interfaces: u64,
     // Same order as the immutable Class.properties descriptor.

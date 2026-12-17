@@ -2,6 +2,8 @@
 use crate::{ByteString, Value};
 use std::path::Path;
 use crate::execution::trace::{Body, ClosureIdentity, Layout, Site};
+mod handlers;
+mod request;
 mod string_literal;
 mod precedence;
 mod classes;
@@ -88,7 +90,7 @@ impl Program {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum K<'a> { Eof, Cast(CastKind), BoolCast, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
+enum K<'a> { Eof, Cast(CastKind), BoolCast, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), FoldedName(&'a [u8]), AliasConflict(&'a [u8],bool,usize), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
     Try, Catch, Finally, Throw, NamespaceSeparator, If, Else, ElseIf, EndIf, EndWhile, EndFor, EndForeach, EndSwitch, Switch, Case, WordAnd, WordOr, WordXor, While, Do, For, Foreach, As, Unset, Break, Continue, Return, Echo, Print, Count, Lp, Rp, Lb, Rb, Ls, Rs, Arrow, Semi, Comma, Question, Coalesce, CoalesceAssign, Colon, Assign, Inc, Dec, Update(Op), Add, Sub, Mul, Pow, Div, Mod, Dot, Less, LessEq, Greater, GreaterEq, Eq, Ne, LooseEq, LooseNe, Spaceship, Not, BitNot, BitOr, BitXor, ShiftLeft, ShiftRight, And, Or }
 #[derive(Clone, Copy)]
 struct Token<'a> { k: K<'a>, pos: usize }
@@ -209,14 +211,14 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
             if i == s.len() { return Err(err(pos,"unterminated comment")); }
             i += 2; continue;
         }
-        let k = if inspect && tail.starts_with(b"#["){i+=2;K::Ls} else if c == b'(' {
+        let k = if (inspect||linking) && tail.starts_with(b"#["){i+=2;K::Ls} else if c == b'(' {
             if let Some((k,end))=cast_token(s,i) {i=end;k} else {i+=1;K::Lp}
         } else if c == b'$' {
             i += 1; let start = i;
             if !s.get(i).is_some_and(|&b| ident(b)) { return Err(err(pos,"unsupported variable name")); }
             i += 1; while s.get(i).is_some_and(|&b| ident_more(b)) { i += 1; }
             let name = &s[start..i];
-            if !inspect && special_variable(name) {
+            if !inspect && special_variable(name) && !(linking && name==b"GLOBALS") {
                 return Err(err(pos,"special variable unsupported"));
             }
             K::Var(name)
@@ -308,7 +310,8 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
             else if word.eq_ignore_ascii_case(b"default") { K::Default }
             else if word.eq_ignore_ascii_case(b"isset") { K::Isset }
             else if word.eq_ignore_ascii_case(b"empty") { K::Empty }
-            else if linking && [b"trait".as_slice(),b"goto",b"enum",b"insteadof"].iter().any(|n|word.eq_ignore_ascii_case(n)){ K::Name(word) }
+            else if linking && word.eq_ignore_ascii_case(b"__halt_compiler") { K::Name(word) }
+            else if linking && [b"trait".as_slice(),b"clone",b"goto",b"enum",b"insteadof",b"yield",b"from",b"global",b"declare",b"exit",b"die"].iter().any(|n|word.eq_ignore_ascii_case(n)){ K::Name(word) }
             else if !inspect && [b"class".as_slice(),b"trait",b"interface",b"enum",b"new",b"yield",b"from",b"fn",b"global",b"public",b"private",b"protected",b"abstract",b"final",b"readonly",b"declare",b"goto",b"include",b"include_once",b"require",b"require_once",b"eval",b"exit",b"die",b"isset",b"empty",b"clone",b"implements",b"insteadof",b"enddeclare",b"__halt_compiler"].iter().any(|w|word.eq_ignore_ascii_case(w)) { return Err(err(pos,"unsupported keyword")); }
             else { K::Name(word) }
         } else if tail.starts_with(b"===") { i += 3; K::Eq }
@@ -350,6 +353,26 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
             match c { b'('=>K::Lp,b')'=>K::Rp,b'{'=>K::Lb,b'}'=>K::Rb,b'['=>K::Ls,b']'=>K::Rs,b';'=>K::Semi,b','=>K::Comma,b'?'=>K::Question,b':'=>K::Colon,b'='=>K::Assign,b'+'=>K::Add,b'-'=>K::Sub,b'*'=>K::Mul,b'/'=>K::Div,b'%'=>K::Mod,b'.'=>K::Dot,b'<'=>K::Less,b'>'=>K::Greater,b'!'=>K::Not,b'&'=>K::Amp,b'|'=>K::BitOr,b'^'=>K::BitXor,b'~'=>K::BitNot,b'\\'=>K::NamespaceSeparator,_=>return Err(err(pos,"unsupported token")) }
         };
         push_token(&mut ts, k, pos)?;
+        // Payload bytes need not be PHP or UTF-8. Recognise only the full
+        // outer statement, never the same text inside strings or comments.
+        if linking && k==K::Semi && ts.len()>=4 {
+            let start=ts.len()-4;
+            if matches!(ts[start].k,K::Name(n) if n.eq_ignore_ascii_case(b"__halt_compiler"))
+                && ts[start+1].k==K::Lp && ts[start+2].k==K::Rp
+                && (start==0 || matches!(ts[start-1].k,K::Semi|K::Rb|K::InlineText(_))) {
+                let mut depth=0usize;
+                for token in &ts[..start] {
+                    match token.k {
+                        K::Lb=>depth+=1,
+                        K::Rb=>depth=depth.checked_sub(1).ok_or_else(||err(pos,"unbalanced block"))?,
+                        _=>{}
+                    }
+                }
+                if depth!=0{return Err(err(pos,"halt outside outer scope"));}
+                push_token(&mut ts,K::Eof,i)?;
+                return Ok((ts,docs));
+            }
+        }
     }
     push_token(&mut ts, K::Eof, s.len())?;
     Ok((ts, docs))
@@ -467,7 +490,7 @@ struct ArrowCapture<'a> {
     // No placeholder may survive into an emitted CreateClosure instruction.
     unresolved: Vec<(&'a [u8], usize)>,
 }
-struct Parser<'a> { labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
+struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
 impl<'a> Parser<'a> {
     fn cur(&self) -> Token<'a> { self.ts[self.at] }
     fn error(&self, m: &'static str) -> CompileError { err(self.cur().pos,m) }
@@ -583,7 +606,7 @@ impl<'a> Parser<'a> {
         let pc = self.push_instruction(i)?;
         crate::memory::reserve(&mut self.sites, 1, self.limits.instructions)
             .map_err(|_| err(offset, "source location capacity"))?;
-        self.sites.push(Site { pc, line: self.line(offset), supplied });
+        self.sites.push(Site { pc, line: self.line(offset), supplied, direct:false,called_class:None });
         Ok(pc)
     }
 
@@ -705,6 +728,7 @@ impl<'a> Parser<'a> {
             K::Var(n)=>{
                 let target=self.variable(n)?;
                 if self.cur().k == K::Lp {
+                    let target=self.handler_read(target,t.pos)?;
                     return self.dynamic_function_call(target,d+1,t.pos);
                 }
                 if matches!(self.cur().k,K::Inc|K::Dec){
@@ -713,7 +737,7 @@ impl<'a> Parser<'a> {
                     return self.update_expression(target,op,false);
                 }
                 if self.path_update_ahead(){return self.compound_update(target,None,d);}
-                return Ok(target);
+                return self.handler_read(target,t.pos);
             },
             K::Inc|K::Dec=>{
                 let target=self.named_slot()?;
@@ -721,12 +745,47 @@ impl<'a> Parser<'a> {
                 if matches!(self.cur().k,K::Ls|K::Member){return self.compound_update(target,Some(t.k),d);}
                 return self.update_expression(target,t.k,true);
             },
+            K::FoldedName(name) => {
+                let lower=ByteString::from_byte_fn(name.len(),self.limits.string_bytes,|i|name[i].to_ascii_lowercase()).map_err(|_|self.error("alias capacity"))?;
+                return self.constant(Value::Bytes(lower));
+            },
             K::NameLiteral(name) => {
                 let value = ByteString::from_bytes(name, self.limits.string_bytes).map_err(|_| err(t.pos, "name literal capacity"))?;
                 return self.constant(Value::Bytes(value));
             },
             K::ConstantName(name, fallback) => return self.read_global_constant(name, fallback, t.pos),
             K::Name(name) => {
+                if self.linking && name.eq_ignore_ascii_case(b"clone") {
+                    if self.destructors {return Err(err(t.pos,"clone with destructor tracking"));}
+                    let start=self.code.len();
+                    let first=self.slots;
+                    let src=self.expr(90,d+1)?;
+                    // A receiver allocated only to evaluate this operand can
+                    // die before the copy. Never drop named variables or a
+                    // receiver borrowed from the surrounding expression.
+                    let end=self.code.len();
+                    for pc in start..end {
+                        if let I::ClassNew{dst:temp,..}|I::ObjectNew{dst:temp}=self.code[pc] {
+                            if temp!=src && temp>=first && !self.vars.iter().any(|(_,s)|*s==temp){
+                                self.emit(I::Clear{slot:temp})?;
+                            }
+                        }
+                    }
+                    let temporary=src>=first && !self.vars.iter().any(|(_,s)|*s==src)
+                        && self.code[start..end].iter().any(|i|matches!(i,
+                            I::ClassNew{dst,..}|I::ObjectNew{dst}|I::MethodCall{dst,..}|
+                            I::MethodNamedCall{dst,..}|I::PropertyGet{dst,..} if *dst==src));
+                    let dst=self.slot()?;
+                    self.emit_at(I::CloneObject{dst,src,temporary},t.pos,0)?;
+                    if self.class_plans.iter().any(|p|p.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__clone"))){
+                        let mut args=Vec::new();
+                        crate::memory::reserve(&mut args,1,1).map_err(|_|self.error("clone receiver capacity"))?;
+                        args.push(dst);
+                        let ignored=self.slot()?;
+                        self.emit_at(I::CloneCall{dst:ignored,args},t.pos,0)?;
+                    }
+                    return Ok(dst);
+                }
                 if self.eat(K::Scope) { return self.static_call(name, d + 1, t.pos); }
                 if self.cur().k != K::Lp {
                     if name == b"PHP_EOL" { return self.platform_eol(t.pos); }
@@ -755,6 +814,7 @@ impl<'a> Parser<'a> {
             },
             K::Function=>return self.anonymous_function(d+1,t.pos,false),
             K::Fn=>return self.arrow_function(d+1,t.pos,false),
+            K::Static if self.linking && self.in_method && self.eat(K::Scope)=>return self.static_call(b"static",d+1,t.pos),
             K::Static=>{
                 // At global scope a static Closure has no `$this` binding,
                 // the same explicit restriction already enforced on ordinary
@@ -856,6 +916,7 @@ impl<'a> Parser<'a> {
             }
             if let Some(interpolation) = interpolation {
                 let array = self.variable(interpolation.name)?;
+                let array=self.handler_read(array,offset)?;
                 let part = if let Some(raw_key) = interpolation.offset {
                     let value = match crate::ArrayKey::bytes(raw_key).as_int() {
                         Some(index) => Value::Int(index),
@@ -869,6 +930,9 @@ impl<'a> Parser<'a> {
                 } else {
                     array
                 };
+                let part=if self.handlers.is_some()&&!self.in_method{
+                    self.diagnostic_event(execution::DiagnosticEvent::Interpolation,part,None,offset)?
+                }else{part};
                 parts.push(part);
             }
         }
@@ -950,6 +1014,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let next=match i {
+                I::DiagnosticPrepare{base,event,..} if *base==wanted && matches!(event,execution::DiagnosticEvent::Read)=>{
+                    *event=execution::DiagnosticEvent::Quiet;
+                    None
+                }
                 I::ElementPathGet{dst,array,parent,key,..} if *dst==wanted=>Some((I::ElementPathGet{dst:*dst,array:*array,parent:*parent,key:*key,quiet:true},*array)),
                 I::ArrayGet{dst,array,key} if *dst==wanted=>Some((I::QuietArrayGet{dst:*dst,array:*array,key:*key},*array)),
                 I::PropertyGet{dst,object,name} if *dst==wanted=>Some((I::QuietPropertyGet{dst:*dst,object:*object,name:name.share()},*object)),
@@ -997,6 +1065,8 @@ impl<'a> Parser<'a> {
             return Err(err(token.pos, "instanceof scope or namespace unsupported"));
         }
         if name.eq_ignore_ascii_case(b"stdClass") { return Ok(InstanceType::StdClass); }
+        if self.linking && [b"Generator".as_slice(),b"Iterator",b"Traversable"].iter().any(|s|name.eq_ignore_ascii_case(s))
+            && !self.class_plans.iter().any(|c|c.name.eq_ignore_ascii_case(name)){return Ok(InstanceType::Generator)}
         let builtin = execution::CatchTypes::for_class(name);
         if builtin != execution::CatchTypes::default() {
             return Ok(InstanceType::Throwable(builtin));
@@ -1041,9 +1111,14 @@ impl<'a> Parser<'a> {
                 if last_nonassoc == power { return Err(self.error("chained instanceof requires parentheses")); }
                 self.finish_nullsafe(left,chain)?;
                 self.take();
-                let target = self.instance_type()?;
                 let dst = self.slot()?;
-                self.emit(I::InstanceOf { dst, src: left, target })?;
+                if matches!(self.cur().k,K::Var(_)) {
+                    let rhs=self.named_slot()?;
+                    self.emit(I::Relation{dst,src:left,rhs,strict:false,allow_string:false,dynamic:true})?;
+                }else{
+                    let target = self.instance_type()?;
+                    self.emit(I::InstanceOf { dst, src: left, target })?;
+                }
                 left = dst;
                 last_nonassoc = power;
                 continue;
@@ -1120,6 +1195,21 @@ impl<'a> Parser<'a> {
         let K::Name(name) = token.k else {
             return Err(err(token.pos, "expected static class name"));
         };
+        if name == b"\0FiberError" && self.linking {
+            return self.new_throwable(execution::ThrowableClass::FiberError,depth,token.pos);
+        }
+        if name.eq_ignore_ascii_case(b"FiberError"){
+            if self.eat(K::Lp){self.expect(K::Rp)?;}
+            let message=ByteString::from_bytes(br#"The "FiberError" class is reserved for internal use and cannot be manually instantiated"#,self.limits.string_bytes).map_err(|_|err(token.pos,"constructor message capacity"))?;
+            self.emit_at(I::StaticConstructorFault{message:Some(message)},token.pos,0)?;
+            return self.constant(Value::Null)
+        }
+        if name.eq_ignore_ascii_case(b"Generator") && self.php_diagnostics {
+            if self.eat(K::Lp){self.expect(K::Rp)?;}
+            let message=ByteString::from_bytes(b"The \"Generator\" class is reserved for internal use and cannot be manually instantiated",self.limits.string_bytes).map_err(|_|err(token.pos,"constructor message capacity"))?;
+            self.emit_at(I::StaticConstructorFault{message:Some(message)},token.pos,0)?;
+            return self.constant(Value::Null);
+        }
         if let Some(class) = execution::ThrowableClass::named(name) {
             return self.new_throwable(class, depth, token.pos);
         }
@@ -1178,6 +1268,10 @@ impl<'a> Parser<'a> {
         } else if parenthesized {
             self.expect(K::Rp)?;
         }
+        if self.destructors && classes::resolve_method(&self.class_plans,class,b"__destruct").is_some(){
+            // Construction failure bypasses this point.
+            self.emit(I::TrackDestructor{src:instance})?;
+        }
         Ok(instance)
     }
 
@@ -1195,7 +1289,7 @@ impl<'a> Parser<'a> {
                 if args.len() > max_count { return Err(self.error("method argument count")); }
                 let src = self.expr(0, depth + 1)?;
                 let dst = self.slot()?;
-                self.emit(I::Copy { dst, src })?;
+                self.capture_argument(dst,src)?;
                 args.push(dst);
                 if self.eat(K::Rp) { break; }
                 self.expect(K::Comma)?;
@@ -1205,10 +1299,33 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    // Capture the actual object before argument side effects. MethodNamedCall
+    // reuses the normal visibility, frame, and result checks for __call.
+    fn missing_method(&mut self,receiver:usize,member:&[u8],site:usize,depth:usize)->Result<usize,CompileError>{
+        self.expect(K::Lp)?;
+        let object=if self.in_method && receiver==0{0}else{self.slot()?};
+        let name=self.class_identifier(b"__call",true)?;
+        self.emit(I::MethodNamedReceiver{dst:object,src:receiver,name:name.share()})?;
+        let key=ByteString::from_bytes(member,self.limits.string_bytes).map_err(|_|err(site,"method name capacity"))?;
+        let key=self.constant(Value::Bytes(key))?;
+        let table=self.slot()?;
+        self.emit(I::ArrayNew{dst:table})?;
+        self.bind_arguments(&[],0,Some(table),depth)?;
+        let mut args=Vec::new();
+        crate::memory::reserve(&mut args,3,MAX_ARGS).map_err(|_|err(site,"magic arguments"))?;
+        args.extend([object,key,table]);
+        let dst=self.slot()?;
+        self.emit_at(I::MethodNamedCall{dst,name,args},site,2)?;
+        for slot in [object,key,table]{
+            if slot!=receiver{self.emit(I::Clear{slot})?;}
+        }
+        Ok(dst)
+    }
     fn method_call(&mut self,receiver:usize,name:&[u8],d:usize)->Result<usize,CompileError>{
         self.depth(d)?;
         let site = self.ts[self.at.saturating_sub(1)].pos;
-        if name.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME) {
+        if name.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME) &&
+            !(self.linking && self.class_plans.len()==1 && matches!(self.class_plans[0].name,b"Deprecated"|b"Fiber")) {
             return Err(self.error("direct constructor call unsupported"));
         }
         // Static dispatch through an object has no VM representation. A static
@@ -1236,6 +1353,25 @@ impl<'a> Parser<'a> {
         let throwable_method = execution::classes::ThrowableMethod::named(name).is_some();
         let first = matches.next();
         if first.is_none() && !throwable_method {
+            if self.linking && self.class_plans.iter().any(|p|p.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__call") && !m.is_static && m.params==2)){
+                return self.missing_method(receiver,name,site,d);
+            }
+            // A missing method is a runtime failure. The nullsafe guard
+            // must be able to skip both the lookup and all operand effects.
+            if self.php_diagnostics && self.linking {
+                if name.eq_ignore_ascii_case(b"__invoke") && self.ts.iter().any(|t|matches!(t.k,K::Function|K::Fn)){
+                    return self.dynamic_function_call(receiver,d+1,site);
+                }
+                let key=self.class_identifier(name,false)?;
+                self.expect(K::Lp)?;
+                self.emit_at(I::MissingMethod{receiver,name:key},site,0)?;
+                if !self.eat(K::Rp){
+                    let array=self.slot()?;
+                    self.emit(I::ArrayNew{dst:array})?;
+                    self.bind_arguments(&[],0,Some(array),d)?;
+                }
+                return self.constant(Value::Null);
+            }
             return Err(self.error("unknown static instance method"));
         }
         accepted_counts[0] = throwable_method;
@@ -1251,12 +1387,12 @@ impl<'a> Parser<'a> {
             max_count = max_count.max(params);
             shared_name = true;
         }
-        let scoped=self.in_method;
+        let scoped=self.in_method && (!self.linking || receiver==0);
         if scoped && receiver!=0 { return Err(self.error("method receiver outside immutable this domain")); }
-        if scoped { shared_name=true; }
+        if scoped || (self.php_diagnostics && first.is_some_and(|f|f.2>0) && self.ts.get(self.at+1).is_some_and(|t|t.k==K::Rp)) { shared_name=true; }
         let object=if scoped {receiver}else{self.slot()?};
         // Resolve and retain the receiver before evaluating arguments.
-        let named = if shared_name {
+        let named = if shared_name || self.in_method {
             let name = self.class_identifier(name, true)?;
             self.emit(I::MethodNamedReceiver { dst: object, src: receiver, name: name.share() })?;
             Some(name)
@@ -1269,7 +1405,7 @@ impl<'a> Parser<'a> {
         let (args, supplied) = if named.is_some() {
             let args = self.positional_method_args(object, max_count, d)?;
             let supplied = args.len() - 1;
-            if !accepted_counts[supplied] { return Err(self.error("method argument count")); }
+            if !accepted_counts[supplied] && !(self.php_diagnostics && supplied==0 && !throwable_method) { return Err(self.error("method argument count")); }
             (args, supplied)
         } else {
             let (_, _, _, count, names, defaults) = first.ok_or_else(|| self.error("unknown static instance method"))?;
@@ -1303,8 +1439,9 @@ impl<'a> Parser<'a> {
     }
     fn class_declaration(&mut self)->Result<(),CompileError>{
         use execution::class_authority::{Field, Kind, TypeInfo, Visibility};
-        let kind = if self.eat(K::Abstract) { self.expect(K::Class)?; Kind::Abstract }
-            else if self.eat(K::Final) { self.expect(K::Class)?; Kind::Final }
+        self.eat(K::Readonly);
+        let kind = if self.eat(K::Abstract) { self.eat(K::Readonly); self.expect(K::Class)?; Kind::Abstract }
+            else if self.eat(K::Final) { self.eat(K::Readonly); self.expect(K::Class)?; Kind::Final }
             else if self.eat(K::Interface) { Kind::Interface }
             else { self.expect(K::Class)?; Kind::Concrete };
         let t=self.take();let K::Name(n)=t.k else{return Err(err(t.pos,"expected class name"));};
@@ -1316,8 +1453,12 @@ impl<'a> Parser<'a> {
         let plan=&self.class_plans[class];
         if plan.kind!=kind || plan.opening<self.at { return Err(err(t.pos,"class declaration plan mismatch")); }
         let parent=plan.parent;
+        let readonly_class=plan.readonly;
+        if parent.is_some_and(|i|self.class_plans[i].readonly!=readonly_class){return Err(err(t.pos,"readonly inheritance mismatch"));}
+        let dynamic=plan.dynamic || parent.is_some_and(|i|self.type_infos[i].dynamic);
+        if dynamic && readonly_class{return Err(err(t.pos,"dynamic readonly class"));}
         let interfaces=plan.interfaces;
-        let constructor=classes::resolve_method(&self.class_plans,class,execution::classes::CONSTRUCTOR_NAME).map(|(owner,m)|(owner,m.visibility));
+        let constructor=classes::resolve_method(&self.class_plans,class,execution::classes::CONSTRUCTOR_NAME).filter(|(_,m)|!m.is_abstract).map(|(owner,m)|(owner,m.visibility));
         self.at=plan.opening; // Header grammar, names and graph have been verified by plans().
         self.expect(K::Lb)?;
         let mut fields=Vec::new();
@@ -1325,7 +1466,7 @@ impl<'a> Parser<'a> {
             let inherited = &self.classes[parent];
             crate::memory::reserve(&mut fields,inherited.properties.len(),execution::MAX_CLASS_PROPERTIES).map_err(|_|self.error("inherited field metadata capacity"))?;
             for (i,_) in inherited.properties.iter().enumerate() {
-                fields.push(self.type_infos[parent].fields.get(i).copied().unwrap_or(Field {owner:parent,prototype_owner:parent,visibility:Visibility::Public,setter:None,contract:None}));
+                fields.push(self.type_infos[parent].fields.get(i).copied().unwrap_or(Field {readonly:false,owner:parent,prototype_owner:parent,visibility:Visibility::Public,setter:None,contract:None}));
             }
             let mut cost = 0usize;
             for (key, value) in &inherited.properties {
@@ -1400,8 +1541,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if is_static { return Err(self.error("static properties unsupported")); }
-            if kind==Kind::Interface || modifiers.is_abstract || modifiers.is_final || (modifiers.visibility.is_none() && modifiers.setter.is_none()) { return Err(self.error("invalid property declaration modifiers")); }
-            let contract=parameters::prefix(&self.ts,self.at).map(|(c,next)|{self.at=next;c});
+            if kind==Kind::Interface || modifiers.is_abstract || modifiers.is_final || (!modifiers.readonly && modifiers.visibility.is_none() && modifiers.setter.is_none()) { return Err(self.error("invalid property declaration modifiers")); }
+            let contract=parameters::property_prefix(&self.ts,self.at).map(|(c,next)|{self.at=next;c});
+            let readonly=readonly_class || modifiers.readonly;
+            if readonly {
+                if contract.is_none() || self.ts.get(self.at+1).is_some_and(|t|t.k==K::Assign){return Err(self.error("invalid readonly declaration"));}
+                if visibility==Visibility::Public && modifiers.setter.is_none(){modifiers.setter=Some(Visibility::Protected);}
+            }
             if modifiers.setter.is_some_and(|set|contract.is_none() || set.rank()>visibility.rank()) {return Err(self.error("invalid property set visibility"));}
             if contract.is_some_and(|c|c.kind==execution::ParameterKind::Null) { return Err(self.error("unsupported property type")); }
             loop{
@@ -1411,6 +1557,7 @@ impl<'a> Parser<'a> {
                 crate::memory::reserve(&mut declared_properties, 1, execution::MAX_CLASS_PROPERTIES)
                     .map_err(|_| self.error("declared property capacity"))?;
                 declared_properties.push(n);
+                if readonly && self.cur().k==K::Assign{return Err(self.error("readonly default"));}
                 let mut value=if self.eat(K::Assign){self.default_value()?}else{
                     if contract.is_some(){Value::Undefined}else{Value::Null}
                 };
@@ -1424,9 +1571,10 @@ impl<'a> Parser<'a> {
                     if ty.kind==execution::ParameterKind::Float { if let Value::Int(n)=value { value=Value::Float(n as f64); } }
                 }
                 self.class_metadata(execution::classes::linked_property_cost(&name,&value,self.limits,true).map_err(|_|self.error("property metadata"))?)?;
-                let mut field=Field {owner:class,prototype_owner:class,visibility,setter:modifiers.setter,contract};
+                let mut field=Field {readonly,owner:class,prototype_owner:class,visibility,setter:modifiers.setter,contract};
                 if let Some(index) = descriptor.properties.iter().position(|(key, _)| key.as_bytes() == n) {
                     let previous=fields[index];
+                    if previous.readonly!=readonly{return Err(err(t.pos,"readonly mismatch"));}
                     let at=self.ts[self.class_plans[class].declaration].pos;
                     let parent_name=self.class_plans[previous.owner].name;
                     if previous.setter==Some(Visibility::Private) && previous.visibility!=Visibility::Private {
@@ -1468,19 +1616,35 @@ impl<'a> Parser<'a> {
         if fields.iter().all(|f|f.visibility==Visibility::Public && f.contract.is_none()) { fields.clear(); }
         else { self.class_metadata(fields.len().checked_mul(32).ok_or_else(||self.error("field metadata limit"))?)?; }
         crate::memory::reserve(&mut self.type_infos,1,execution::MAX_CLASSES).map_err(|_|self.error("type graph capacity"))?;
-        self.type_infos.push(TypeInfo {kind,interfaces,fields,constructor});
+        self.type_infos.push(TypeInfo {readonly_class,dynamic,kind,interfaces,fields,constructor});
         self.classes.push(descriptor);Ok(())
     }
-    fn var_dump(&mut self, depth: usize) -> Result<usize, CompileError> {
+    fn var_dump(&mut self, depth: usize, site: usize) -> Result<usize, CompileError> {
         if self.cur().k == K::Rp { return Err(self.error("var_dump requires at least one argument")); }
         let mut args = Vec::new();
         loop {
             crate::memory::reserve(&mut args, 1, MAX_ARGS)
                 .map_err(|_| self.error("var_dump argument capacity"))?;
+            let first=self.code.len();
             let src = self.expr(0, depth + 1)?;
+            // The receiver stays rooted by this frame. Borrow it for a single
+            // argument, without copying an object into a scalar temporary.
+            if self.linking && self.in_method && src==0 && self.immutable_this(src)
+                && args.is_empty() && self.eat(K::Rp) {
+                args.push(src);
+                self.emit(I::VarDump {args})?;
+                return self.constant(Value::Null)
+            }
             let dst = self.slot()?;
-            // Capture the value now. All arguments are evaluated before the dump.
+            // Capture the value now. A fresh call result has no later
+            // consumer once this snapshot owns it. Never clear a named CV.
+            let ephemeral=(self.code[first..].iter().any(|i|matches!(i,I::ClassNew{dst,..}|I::ObjectNew{dst} if *dst==src))
+                || matches!(self.code.last(),Some(I::CloneObject{dst,..}) if *dst==src) || matches!(self.code.last(),Some(I::CloneCall{args,..}) if args.first()==Some(&src)) || self.linking && matches!(self.code.last(),Some(I::Call{dst,..}) if *dst==src)
+                || self.code.iter().rev().skip_while(|i|matches!(i,I::Clear{..})).next()
+                    .is_some_and(|i|matches!(i,I::MethodCall{dst,..}|I::MethodNamedCall{dst,..} if *dst==src)))
+                && !self.vars.iter().any(|(_,s)|*s==src);
             self.emit(I::Copy { dst, src })?;
+            if ephemeral {self.emit(I::Clear{slot:src})?;}
             args.push(dst);
             if self.eat(K::Rp) { break; }
             self.expect(K::Comma)?;
@@ -1489,7 +1653,20 @@ impl<'a> Parser<'a> {
         let mut captured = [0; MAX_ARGS];
         captured[..args.len()].copy_from_slice(&args);
         let count = args.len();
-        self.emit(I::VarDump { args })?;
+        // Capture all arguments before invoking user code. Resolve each hook
+        // against its actual receiver, including inherited overrides.
+        if self.linking && !self.in_method && self.class_plans.iter().any(|class|
+            class.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__debugInfo"))) {
+            let dst = self.slot()?;
+            for src in args {
+                let mut one = Vec::new();
+                crate::memory::reserve(&mut one,1,1).map_err(|_|self.error("debug receiver capacity"))?;
+                one.push(src);
+                self.emit_at(I::DebugCall {dst,args:one},site,0)?;
+            }
+        } else {
+            self.emit(I::VarDump { args })?;
+        }
         for &slot in &captured[..count] {
             self.emit(I::Clear { slot })?;
         }
@@ -1498,13 +1675,23 @@ impl<'a> Parser<'a> {
     fn static_call(&mut self, name: &'a [u8], depth: usize, site: usize) -> Result<usize, CompileError> {
         self.depth(depth)?;
         let token = self.take();
-        let class = self.class_plans.iter().position(|plan| plan.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| err(site, "unknown explicit static class"))?;
+        let class = if self.linking && self.in_method && (name.eq_ignore_ascii_case(b"self")||name.eq_ignore_ascii_case(b"parent")||name.eq_ignore_ascii_case(b"static")){
+            let scope=self.lexical_class.ok_or_else(||err(site,"class scope missing"))?;
+            if name.eq_ignore_ascii_case(b"parent"){self.class_plans[scope].parent.ok_or_else(||err(site,"parent missing"))?}else{scope}
+        }else{
+            self.class_plans.iter().position(|plan| plan.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| err(site, "unknown explicit static class"))?
+        };
         let member = match token.k {
             K::Name(member) => member,
             K::Var(variable) => {
                 let src = self.variable(variable)?;
                 return self.dynamic_static_call(class, src, token.pos, depth);
+            },
+            K::Lb if self.linking && matches!(self.cur().k,K::Str(_,_))=>{
+                let key=self.expr(0,depth+1)?;
+                self.expect(K::Rb)?;
+                return self.dynamic_static_call(class,key,token.pos,depth);
             },
             K::Lb if matches!(self.cur().k, K::Var(_)) => {
                 let start = self.cur().pos;
@@ -1519,11 +1706,23 @@ impl<'a> Parser<'a> {
             return self.static_constructor_fault(class, token.pos, depth);
         }
         let Some((owner, method)) = classes::resolve_method(&self.class_plans, class, member) else {
+            if self.linking && self.in_method && classes::resolve_method(&self.class_plans,class,b"__call").is_some_and(|(_,m)|!m.is_static && m.params==2){
+                let mut cursor=self.lexical_class;
+                while let Some(index)=cursor{
+                    if index==class{return self.missing_method(0,member,token.pos,depth);}
+                    cursor=self.class_plans[index].parent;
+                }
+            }
             let (owner, handler) = classes::resolve_method(&self.class_plans, class, classes::CALL_STATIC)
                 .ok_or_else(|| err(token.pos, "unknown static method"))?;
             let function = self.symbol_in(handler.name, Some(owner))?;
             return self.call_static_fallback(function, member, token.pos, depth);
         };
+        if self.linking && self.in_method && !method.is_static && method.visibility==execution::class_authority::Visibility::Private
+            && self.lexical_class.is_some_and(|c|self.class_plans[c].parent==Some(class))
+            && classes::resolve_method(&self.class_plans,class,b"__call").is_some(){
+            return self.missing_method(0,member,token.pos,depth);
+        }
         if !method.is_static || method.is_abstract {
             return Err(err(token.pos, "static method must have a concrete body"));
         }
@@ -1542,6 +1741,7 @@ impl<'a> Parser<'a> {
         // The class and member were resolved at compile time. A static
         // call has the same frame contract as an ordinary receiverless call.
         self.emit_at(I::Call { dst, function, args }, token.pos, supplied)?;
+        self.sites.last_mut().ok_or_else(||err(site,"missing static call site"))?.called_class=Some(class as u8);
         for &slot in &captured[..count] { self.emit(I::Clear { slot })?; }
         Ok(dst)
     }
@@ -1637,6 +1837,7 @@ impl<'a> Parser<'a> {
         let mut cleanup = [0usize; MAX_ARGS];
         cleanup[..supplied].copy_from_slice(&args);
         self.emit_at(I::DynamicCall { dst: result, callable: captured, args }, site, supplied)?;
+        self.sites.last_mut().ok_or_else(||err(site,"missing dynamic call site"))?.direct=true;
         for slot in cleanup[..supplied].iter().copied() { self.emit(I::Clear {slot})?; }
         self.emit(I::Clear {slot: captured})?;
         Ok(result)
@@ -1679,6 +1880,76 @@ impl<'a> Parser<'a> {
 
     fn call(&mut self,name:&'a [u8],d:usize,site:usize)->Result<usize,CompileError>{
         self.depth(d)?;
+        if name.eq_ignore_ascii_case(b"is_a") || name.eq_ignore_ascii_case(b"is_subclass_of"){
+            let strict=name.eq_ignore_ascii_case(b"is_subclass_of");
+            self.expect(K::Lp)?;
+            let src=self.slot()?;
+            let value=self.expr(0,d+1)?;
+            self.emit(I::Copy{dst:src,src:value})?;
+            self.expect(K::Comma)?;
+            let rhs=self.expr(0,d+1)?;
+            let allow_string=if self.eat(K::Comma){match self.take().k{K::True=>true,K::False=>false,_=>return Err(self.error("expected boolean allow_string"))}}else{strict};
+            self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            self.emit_at(I::Relation{dst,src,rhs,strict,allow_string,dynamic:false},site,2)?;
+            self.emit(I::Clear{slot:src})?;
+            return Ok(dst);
+        }
+        if name.eq_ignore_ascii_case(b"get_called_class") {
+            self.expect(K::Lp)?;self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            self.emit_at(I::CalledClass{dst},site,0)?;
+            return Ok(dst);
+        }
+        let count=name.eq_ignore_ascii_case(b"func_num_args");
+        let single=name.eq_ignore_ascii_case(b"func_get_arg");
+        if count || single || name.eq_ignore_ascii_case(b"func_get_args") {
+            self.expect(K::Lp)?;
+            let index=if single {Some(self.expr(0,d+1)?)}else{None};
+            self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            self.emit_at(I::FrameArgs{dst,index,count},site,0)?;
+            return Ok(dst);
+        }
+        if self.request.is_some() {
+            if let Some(dst)=self.request_builtin(name,d,site)? {return Ok(dst)}
+        }
+        if self.handlers.is_some() {
+            if let Some(dst)=self.handler_builtin(name,d,site)? {return Ok(dst)}
+        }
+        if self.linking && (name.eq_ignore_ascii_case(b"exit")||name.eq_ignore_ascii_case(b"die")){
+            self.expect(K::Lp)?;
+            let args=self.bind_arguments(&[Some(b"status".as_slice())],0,None,d)?;
+            let src=match args[0]{Some(s)=>s,None=>self.constant(Value::Int(0))?};
+            self.emit_at(I::Terminate{src},site,usize::from(args[0].is_some()))?;
+            return self.constant(Value::Null)
+        }
+        if name.eq_ignore_ascii_case(b"dirname") && self.ts.get(self.at+1).is_some_and(|t|matches!(t.k,K::Name(v) if v.eq_ignore_ascii_case(b"__FILE__")))
+            && self.ts.get(self.at+2).is_some_and(|t|t.k==K::Rp){
+            self.expect(K::Lp)?;self.take();self.expect(K::Rp)?;
+            let path=self.source_constant(SourceConstant::Directory,site)?;
+            return self.constant(path)
+        }
+        if (name.eq_ignore_ascii_case(b"get_required_files")||name.eq_ignore_ascii_case(b"get_included_files"))&&!self.in_method {
+            // Source programs currently have one compilation unit. Includes
+            // require extending this registry before they can be enabled.
+            self.expect(K::Lp)?;self.expect(K::Rp)?;
+            let file=self.source_constant(SourceConstant::File,site)?;
+            let src=self.constant(file)?;
+            let dst=self.slot()?;
+            self.emit(I::ArrayNew{dst})?;
+            self.emit(I::ArraySet{array:dst,key:None,src})?;
+            return Ok(dst)
+        }
+        if name.eq_ignore_ascii_case(b"get_object_vars") && !self.in_method {
+            self.expect(K::Lp)?;
+            let src=self.expr(0,d+1)?;
+            self.eat(K::Comma);
+            self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            self.emit_at(I::ObjectVars{dst,src},site,1)?;
+            return Ok(dst);
+        }
         if name.eq_ignore_ascii_case(b"call_user_func_array") {
             // Preserve evaluation order and capture the callable before evaluating
             // the argument table. Named top-level arguments may only name the
@@ -1745,7 +2016,7 @@ impl<'a> Parser<'a> {
             return Ok(dst)
         }
         if global_constants::builtin(name) { return self.global_constant_call(name, d, site); }
-        if name.eq_ignore_ascii_case(b"var_dump") { return self.var_dump(d); }
+        if name.eq_ignore_ascii_case(b"var_dump") { return self.var_dump(d,site); }
         if name.eq_ignore_ascii_case(b"print_r") {
             let names = [Some(b"value".as_slice()), Some(b"return".as_slice())];
             let [value, return_flag, ..] = self.bind_arguments(&names, 0, None, d)?;
@@ -1845,6 +2116,12 @@ impl<'a> Parser<'a> {
             return Ok(dst);
         }
         if name.eq_ignore_ascii_case(b"get_class") {
+            if let Some(owner)=self.lexical_class.filter(|_|self.cur().k==K::Rp){
+                self.expect(K::Rp)?;
+                let dst=self.slot()?;
+                self.emit_at(I::LexicalClass{dst,owner},site,0)?;
+                return Ok(dst);
+            }
             let names = [Some(b"object".as_slice())];
             let [src, ..] = self.bind_arguments(&names, 0, None, d)?;
             let src = src.ok_or_else(|| self.error("get_class requires an explicit object"))?;
@@ -1888,7 +2165,10 @@ impl<'a> Parser<'a> {
             self.eat(K::Comma);
             self.expect(K::Rp)?;
             let dst = self.slot()?;
-            self.emit(I::StringLength { dst, src })?;
+            let src=if self.handlers.is_some()&&!self.in_method {
+                self.diagnostic_event(execution::DiagnosticEvent::Length,src,None,site)?
+            }else{src};
+            self.emit_at(I::StringLength { dst, src },site,1)?;
             return Ok(dst);
         }
         if name.eq_ignore_ascii_case(b"range") {
@@ -1938,6 +2218,19 @@ impl<'a> Parser<'a> {
             self.emit(I::Clear { slot: right })?;
             return Ok(dst);
         }
+        // Let the runtime bind an incomplete positional call so that a
+        // surrounding catch sees the same error as a dynamic invocation.
+        let passed=bound[..fixed].iter().take_while(|a|a.is_some()).count();
+        if self.php_diagnostics && mask==0 && !variadic && passed<fixed &&
+           defaults[passed].is_none() && bound[passed..fixed].iter().all(Option::is_none) {
+            let callable=self.constant(Value::Bytes(self.class_identifier(name,false)?))?;
+            let mut args=Vec::new();
+            crate::memory::reserve(&mut args,passed,MAX_ARGS).map_err(|_|self.error("argument capacity"))?;
+            args.extend(bound[..passed].iter().flatten().copied());
+            let dst=self.slot()?;
+            self.emit_at(I::DynamicCall{dst,callable,args},site,passed)?;
+            return Ok(dst);
+        }
         // Fill only missing parameters, then pass slots in declaration order.
         let (mut args, supplied) = self.fill_defaults(&bound[..fixed], &defaults, None)?;
         if let Some(rest)=rest{
@@ -1969,6 +2262,14 @@ impl<'a> Parser<'a> {
             args.push(slot);
         }
         Ok((args, supplied))
+    }
+    // A constructor-free allocation has a unique compiler-owned temporary.
+    // Once the argument slot owns it there is no additional receiver root.
+    fn capture_argument(&mut self,dst:usize,src:usize)->Result<(),CompileError>{
+        let fresh=matches!(self.code.last(),Some(I::ClassNew{dst,..}|I::CloneObject{dst,..}) if *dst==src) || matches!(self.code.get(self.code.len().saturating_sub(2)),Some(I::CloneCall{args,..}) if args.first()==Some(&src));
+        self.emit(I::Copy{dst,src})?;
+        if fresh {self.emit(I::Clear{slot:src})?;}
+        Ok(())
     }
     fn bind_arguments(
         &mut self, names: &[Option<&[u8]>], mask: u32, rest: Option<usize>, d: usize,
@@ -2013,7 +2314,7 @@ impl<'a> Parser<'a> {
             if by_ref {
                 self.reference_source(temp,d+1)?;
                 if !matches!(self.cur().k,K::Comma|K::Rp){return Err(self.error("reference argument must be a simple variable, property or element"));}
-            } else {let arg=self.expr(0,d+1)?;self.emit(I::Copy{dst:temp,src:arg})?;}
+            } else {let arg=self.expr(0,d+1)?;self.capture_argument(temp,arg)?;}
             bound[index]=Some(temp);
             if self.eat(K::Rp){break;} self.expect(K::Comma)?; if self.eat(K::Rp){break;}
         }}
@@ -2464,6 +2765,15 @@ impl<'a> Parser<'a> {
             } else { return_types::parse(self)? };
             self.return_type = Some(contract);
         }
+        if let Some(message)=self.attributes.notice(declaration_pos,class.map(|c|self.class_plans[c].name),name)?{
+            if self.handlers.is_some(){
+                let src=self.constant(Value::Bytes(message))?;
+                self.diagnostic_event(execution::DiagnosticEvent::DeprecatedCall,src,None,declaration_pos)?;
+                self.emit(I::Clear{slot:src})?;
+            }else{
+                self.emit(I::Deprecation{message})?;
+            }
+        }
         self.block(1)?;
         self.resolve_labels()?;self.labels=main_labels;
         let end = self.ts[self.at - 1].pos;
@@ -2594,6 +2904,12 @@ impl<'a> Parser<'a> {
     // Shared update lowering. Discarded results need no temporary.
     fn increment(&mut self,dst:usize,k:K<'a>)->Result<(),CompileError>{
         if self.immutable_this(dst) { return Err(self.error("cannot modify this")); }
+        if self.handlers.is_some()&&!self.in_method {
+            let site=self.ts[self.at.saturating_sub(1)].pos;
+            let old=self.handler_read(dst,site)?;
+            self.handler_update(dst,old,k,site)?;
+            return Ok(())
+        }
         let op=if k==K::Inc {Op::IncrementNumeric}else{Op::DecrementNumeric};
         let one=self.constant(Value::Int(1))?;
         self.emit(I::Binary{dst,op,left:dst,right:one})?;Ok(())
@@ -2766,6 +3082,9 @@ impl<'a> Parser<'a> {
         let readback=if self.typed_properties && key.is_none(){name.as_ref().map(ByteString::share)}else{None};
         let result=self.slot()?;
         if prefix.is_none(){self.emit(I::Copy{dst:result,src:value})?;}
+        if self.typed_properties && key.is_none(){
+            if let Some(n)=&name{ self.emit(I::PropertyUpdateGuard{object:root,name:n.share(),value,increment:k==K::Inc})?; }
+        }
         self.increment(value,k)?;
         if let Some(name)=name{
             if key.is_some(){self.emit(I::PropertyArraySet{object:root,name,parents,key,src:value})?;}
@@ -2798,6 +3117,13 @@ impl<'a> Parser<'a> {
             return Err(self.error("compound or chained update expression unsupported"));
         }
         let result=self.slot()?;
+        if self.handlers.is_some()&&!self.in_method {
+            let site=self.ts[self.at.saturating_sub(1)].pos;
+            let old=self.handler_read(target,site)?;
+            self.handler_update(target,old,k,site)?;
+            self.emit(I::Copy{dst:result,src:if prefix{target}else{old}})?;
+            return Ok(result)
+        }
         if !prefix {self.emit(I::Copy{dst:result,src:target})?;}
         self.increment(target,k)?;
         if prefix {self.emit(I::Copy{dst:result,src:target})?;}
@@ -2824,7 +3150,17 @@ impl<'a> Parser<'a> {
             K::Update(op)=>{let right=self.expr(0,d+1)?;self.emit(I::Binary{dst,op,left:dst,right})?;},
             K::Assign=>{
                 if aliases && self.eat(K::Amp){self.reference_source(dst,d+1)?;}
-                else{let src=self.expr(0,d)?;self.emit(I::Copy{dst,src})?;}
+                else{
+                    let first=self.slots;
+                    let src=self.expr(0,d)?;
+                    self.emit(I::Copy{dst,src})?;
+                    // Release an allocation temporary once the named variable
+                    // owns the instance. Never clear a CV or an alias.
+                    let allocated=matches!(self.code.get(self.code.len().saturating_sub(2)),Some(I::ClassNew{dst,..}) if *dst==src);
+                    if (self.destructors || allocated) && src>=first && !self.vars.iter().any(|(_,s)|*s==src) {
+                        self.emit(I::Clear{slot:src})?;
+                    }
+                }
             },
             _=>return Err(self.error("expected variable assignment or update")),
         } Ok(())
@@ -2969,13 +3305,36 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn statement(&mut self,d:usize)->Result<(),CompileError>{
+        let t=self.cur();
+        self.statement_inner(d)?;
+        if self.destructors && !self.method_body && !self.in_method &&
+            matches!(t.k,K::Var(_)|K::New|K::Unset|K::Name(_)|K::Static|K::Lp|K::List|K::Ls){
+            self.drain(false,t.pos)?;
+        }
+        Ok(())
+    }
+    fn statement_inner(&mut self,d:usize)->Result<(),CompileError>{
         self.depth(d)?;
+        if let K::AliasConflict(name,interface,previous)=self.cur().k{
+            let pos=self.take().pos;
+            self.expect(K::Semi)?;
+            let name=ByteString::from_bytes(name,self.limits.string_bytes).map_err(|_|err(pos,"alias length"))?;
+            return self.emit_at(I::AliasConflict{name,interface,line:self.line(previous)},pos,0).map(|_|());
+        }
+        if self.linking && matches!(self.cur().k,K::Name(n) if n.eq_ignore_ascii_case(b"exit")||n.eq_ignore_ascii_case(b"die"))
+            && self.ts.get(self.at+1).is_some_and(|t|t.k==K::Semi){
+            self.take();self.take();let src=self.constant(Value::Int(0))?;
+            self.emit(I::Terminate{src})?;return Ok(())
+        }
         if self.linking && self.cur().k==K::Lb {return self.block(d+1)}
+        if self.linking && self.static_statement(d)? {return Ok(())}
+        if self.linking && self.global_statement()? {return Ok(())}
         if self.linking && self.branch()? {return Ok(())}
         let first = self.cur().k;
         let next = self.ts.get(self.at + 1).map(|token| token.k);
         let ends_after_next = self.ts.get(self.at + 2).is_some_and(|token| token.k == K::Semi);
         let expression = match first {
+            K::Static if self.linking && self.in_method && next==Some(K::Scope)=>true,
             K::Var(_) => {
                 let direct = self.assignment_ahead(self.at + 1)
                     || matches!(next, Some(K::Inc | K::Dec)) && ends_after_next;
@@ -3300,24 +3659,47 @@ fn compile_inner(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_pat
     let result=compile_pass(source,source_path,limits,nested_paths,closed_foreach,php_diagnostics,declaration,notices,false);
     let Err(ref error)=result else{return result};
     if declaration.is_some() || source.len()>32768 || !matches!(error.message,
-        "unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
-        "expected untyped public property"|"expected supported expression"|"unexpected token"|"unknown function"|
-        "unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method") {
+        "catch variable outside closed scalar method domain"|"static or abstract constructor unsupported"|"unsupported token"|"method receiver outside immutable this domain"|"unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
+        "unknown static instance method"|"expected untyped public property"|"expected supported expression"|"unexpected token"|"unknown function"|
+        "special variable unsupported"|"expected user class name"|"magic method unsupported"|"parent must be a preceding user class"|
+        "static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
         return result;
     }
     // A PHP diagnostic takes precedence over any extended grammar. Speculative
     // lowering owns its own notices and never publishes a partially linked unit.
     if diagnostics::inspect(source,error).is_some(){return result}
     let mut next=Vec::new();
-    if let Ok(program)=compile_pass(source,source_path,limits,false,false,php_diagnostics,&mut None,&mut next,true){
-        *notices=next;return Ok(program)
+    let mut linked_diagnostic=None;
+    match compile_pass(source,source_path,limits,false,false,php_diagnostics,&mut linked_diagnostic,&mut next,true){
+        Ok(program)=>{*notices=next;Ok(program)}
+        // A resolved override uses the original function token and the
+        // parent method contract. No speculative notices escape on failure.
+        Err(e) if (e.message=="final method override" || e.message=="missing override target" && php_diagnostics) && linked_diagnostic.is_some()=>{
+            *declaration=linked_diagnostic;Err(e)
+        }
+        Err(_)=>result
     }
-    result
 }
 fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_paths:bool,closed_foreach:bool,php_diagnostics:bool,
                  declaration: &mut Option<DeclarationDiagnostic>, notices:&mut Notices,linking:bool)->Result<Program,CompileError>{
     notices.clear();
-    let (original,doc_specs)=if linking{lex_mode(source,false,true)?}else{lex(source)?};
+    let (mut original,doc_specs)=if linking{lex_mode(source,false,true)?}else{lex(source)?};
+    let mut halt=None;
+    if linking && original.len()>=5 {
+        let n=original.len()-5;
+        if matches!(original[n].k,K::Name(name) if name.eq_ignore_ascii_case(b"__halt_compiler"))
+            && original[n+1].k==K::Lp && original[n+2].k==K::Rp && original[n+3].k==K::Semi {
+            halt=Some(original[n+4].pos);
+            original.drain(n..n+4);
+        }
+    }
+    if source_path.is_some() && source.starts_with(b"#!") {
+        if let Some(Token{k:K::InlineText(text),..})=original.first_mut(){
+            let skip=text.iter().position(|b|*b==b'\n').map_or(text.len(),|i|i+1);
+            *text=&text[skip..];
+            if text.is_empty(){original.remove(0);}
+        }
+    }
     let documents=document::prepare_all(&doc_specs)?;
     let raw=if documents.is_empty() { original } else {
         let mut lowered=Vec::new();
@@ -3334,8 +3716,27 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     // keyword + colon in argument position before declaration pre-scans;
     // otherwise `class:` would look like a class declaration to classes::plans.
     // Keep original source spelling: named parameter labels are case-sensitive.
+    let mut hook_names=Vec::new();
     let mut enum_types=Vec::new();
-    let mut raw=if linking {link::prepare(link::enums(raw,&mut enum_types)?)?}else{raw};
+    let mut attributes=link::attributes::Attributes::default();
+    let mut generator_types=Vec::new();
+    let mut anonymous=Vec::new();
+    let mut strict_types=false;
+    let mut internal_class=false;
+    let mut raw=if linking {
+        let mut raw=raw;
+        if let [Token{k:K::Name(keyword),..},Token{k:K::Lp,..},Token{k:K::Name(option),..},Token{k:K::Assign,..},Token{k:K::Num(level),..},Token{k:K::Rp,..},Token{k:K::Semi,..},..]=raw.as_slice(){
+            if keyword.eq_ignore_ascii_case(b"declare") && option.eq_ignore_ascii_case(b"strict_types") && matches!(*level,b"0"|b"1"){
+                strict_types=*level==b"1";
+                raw.drain(..7);
+            }
+        }
+        let raw=attributes.collect(raw,source,strict_types)?;
+        let no_classes=!raw.iter().any(|t|t.k==K::Class);
+        let raw=link::modules(raw,&mut generator_types,&mut anonymous)?;
+        internal_class=no_classes && raw.windows(2).any(|w|w[0].k==K::Class && matches!(w[1].k,K::Name(b"Fiber"|b"Deprecated")));
+        link::prepare(link::enums(raw,&mut enum_types,source)?,source,&mut hook_names)?
+    }else{raw};
     for i in 1..raw.len().saturating_sub(1) {
         if !matches!(raw[i - 1].k, K::Lp | K::Comma) || raw[i + 1].k != K::Colon {
             continue;
@@ -3363,8 +3764,11 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         normalized.extend(names.iter().map(|name| name.token()));
         normalized
     } else { raw };
-    let class_plans=classes::plans(&ts,php_diagnostics,declaration,notices)?; let signatures=signatures(&ts, &class_plans)?;
-    let typed_properties=ts.iter().enumerate().any(|(i,t)|(matches!(t.k,K::Public|K::Private|K::Protected) || (t.k==K::Rp && i>=3 && matches!(ts[i-3].k,K::Public|K::Private|K::Protected))) && parameters::prefix(&ts,i+1).is_some_and(|(_,next)|matches!(ts.get(next).map(|t|t.k),Some(K::Var(_)))));
+    let mut class_plans=classes::plans(&ts,linking,php_diagnostics,declaration,notices)?;
+    for plan in &mut class_plans {plan.dynamic=attributes.dynamic.contains(&ts[plan.declaration].pos);}
+    attributes.validate(&ts,&class_plans,&anonymous,declaration)?;
+    let signatures=signatures(&ts, &class_plans)?;
+    let typed_properties=ts.iter().enumerate().any(|(i,t)|(matches!(t.k,K::Public|K::Private|K::Protected|K::Readonly) || (t.k==K::Rp && i>=3 && matches!(ts[i-3].k,K::Public|K::Private|K::Protected))) && parameters::property_prefix(&ts,i+1).is_some_and(|(_,next)|matches!(ts.get(next).map(|t|t.k),Some(K::Var(_)))));
     let mut line_breaks = Vec::new();
     for (i, &byte) in source.iter().enumerate() {
         if byte == b'\n' || (byte == b'\r' && source.get(i + 1) != Some(&b'\n')) {
@@ -3373,7 +3777,19 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         }
     }
     let has_word_logic=ts.iter().any(|t|matches!(t.k,K::WordAnd|K::WordOr|K::WordXor));
-    let mut p=Parser{labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
+    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
+    if linking {p.plan_globals()?;p.plan_statics()?;p.plan_request()?;}
+    if linking && p.ts.windows(2).any(|pair|pair[1].k==K::Lp && matches!(pair[0].k,K::Name(n) if
+        [b"set_error_handler".as_slice(), b"restore_error_handler", b"trigger_error", b"user_error"].iter().any(|s|n.eq_ignore_ascii_case(s)))) {
+        p.handlers=Some(p.slots);
+        for _ in 0..execution::handlers::MAX {p.slot()?;}
+    }
+    if let Some(offset)=halt {
+        let name=ByteString::from_bytes(b"__COMPILER_HALT_OFFSET__",p.limits.string_bytes).map_err(|_|err(offset,"halt name capacity"))?;
+        let src=p.constant(Value::Int(offset as i64))?;
+        p.emit_at(I::DeclareGlobalConstant{name,src},offset,0)?;
+        p.emit(I::Clear{slot:src})?;
+    }
     if let Err(error)=method_contracts::link(&mut p) {
         *declaration=p.declaration.take();
         return Err(error);
@@ -3381,7 +3797,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     while p.cur().k != K::Eof {
         let result = match p.cur().k {
             K::Function => p.declaration(),
-            K::Class | K::Interface | K::Abstract | K::Final => p.class_declaration(),
+            K::Class | K::Interface | K::Abstract | K::Final | K::Readonly => p.class_declaration(),
             K::NamespaceBoundary => { p.take(); Ok(()) },
             K::ConstKeyword => p.global_constant_declaration(),
             _ => p.statement(0),
@@ -3396,6 +3812,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     // Included files without an explicit return yield integer 1; CLI ignores return value.
     let src=p.constant(Value::Int(1))?;p.emit(I::Return{src})?;
     let pos=p.cur().pos;
+    p.epilogue(pos)?;
     temporary_lifetime::lower_all(&mut p.code,p.slots,&p.vars,p.limits.instructions-p.emitted,pos,&mut p.sites)?;
     let mut functions=Vec::new(); functions.try_reserve_exact(p.symbols.len()).map_err(|_|err(pos,"function reservation"))?;
     let mut function_variables=Vec::new();function_variables.try_reserve_exact(p.symbols.len()).map_err(|_|err(pos,"function variables reservation"))?;
@@ -3407,8 +3824,27 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     let mut deprecations = Vec::new();
     crate::memory::reserve(&mut deprecations,notices.len(),execution::MAX_CLASSES).map_err(|_|err(pos,"declaration diagnostic capacity"))?;
     for &(offset,message) in notices.iter() { deprecations.push((p.line(offset),message)); }
-    for class in &p.class_plans {
-        class_names.push(ByteString::from_bytes(class.name, limits.string_bytes).map_err(|_|err(pos,"trace class name"))?);
+    let mut generators=Vec::new();
+    let mut anonymous_classes=Vec::new();
+    for (idx,class) in p.class_plans.iter().enumerate() {
+        let label=if let Some((_,function))=generator_types.iter().find(|(id,_)|*id==class.name){
+            crate::memory::reserve(&mut generators,1,8).map_err(|_|err(pos,"generator metadata"))?;
+            generators.push((idx,ByteString::from_bytes(function,limits.string_bytes).map_err(|_|err(pos,"generator name"))?));
+            b"Generator".as_slice()
+        }else if anonymous.contains(&class.name){
+            crate::memory::reserve(&mut anonymous_classes,1,8).map_err(|_|err(pos,"anonymous metadata"))?;
+            anonymous_classes.push((idx,p.line(p.ts[class.declaration].pos)));
+            // PHP uses the first directly named interface, not the first
+            // ancestor in the transitive interface mask.
+            let header=&p.ts[class.declaration..class.opening];
+            let first=header.windows(2).find_map(|pair|match (pair[0].k,pair[1].k){
+                (K::Implements,K::Name(n))=>Some(n),_=>None,
+            });
+            let base=class.parent.and_then(|i|p.class_plans.get(i)).map(|c|c.name).or(first).unwrap_or(b"class");
+            class_names.push(ByteString::from_slices(&[base,b"@anonymous"],limits.string_bytes,limits.string_bytes).map_err(|_|err(pos,"anonymous name"))?);
+            continue;
+        }else {class.name};
+        class_names.push(ByteString::from_bytes(label, limits.string_bytes).map_err(|_|err(pos,"trace class name"))?);
     }
     let mut method_visibility=Vec::new();
     method_visibility.try_reserve_exact(p.symbols.len()).map_err(|_|err(pos,"method visibility capacity"))?;
@@ -3453,7 +3889,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
             parameter_names.push(ByteString::from_bytes(name, SOURCE_LIMIT)
                 .map_err(|_|err(pos,"callable formal-name capacity"))?);
         }
-        let variables = if php_diagnostics { diagnostic_variables(&symbol.variables, pos)? } else { Vec::new() };
+        let variables = if php_diagnostics || symbol.closure_identity.is_some() || p.handlers.is_some() { diagnostic_variables(&symbol.variables, pos)? } else { Vec::new() };
         bodies.push(Body { closure_identity: symbol.closure_identity, parameter_names, parameter_defaults: symbol.parameter_defaults, return_type: symbol.return_type, name, class: symbol.class, is_static, sites: symbol.sites, variadic: variadic_functions[id], params: function.params, variables });
         functions.push(function);
         function_variables.push(symbol.variables);
@@ -3506,9 +3942,9 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
             if final_returns!=table_returns{return Err(err(pos,"return shape changed during lowering"));}
         }
     }
-    let variables = if php_diagnostics { diagnostic_variables(&p.vars, pos)? } else { Vec::new() };
+    let variables = if php_diagnostics || p.handlers.is_some() { diagnostic_variables(&p.vars, pos)? } else { Vec::new() };
     use execution::class_authority::{Authority,Kind,Visibility};
-    let authority=if p.type_infos.iter().any(|t|t.kind!=Kind::Concrete || t.interfaces!=0 || !t.fields.is_empty()) || method_visibility.iter().any(|&v|v!=Visibility::Public) {
+    let authority=if p.type_infos.iter().any(|t|t.dynamic || t.readonly_class || t.kind!=Kind::Concrete || t.interfaces!=0 || !t.fields.is_empty()) || method_visibility.iter().any(|&v|v!=Visibility::Public) {
         Authority {types:p.type_infos,method_visibility,method_prototypes}
     } else { Authority::empty() };
     execution::class_authority::validate(&authority,&p.classes,&parents,&functions,&bodies,limits).map_err(|_|err(pos,"type graph verification"))?;
@@ -3517,5 +3953,5 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         let id=p.class_plans.iter().position(|plan|plan.name==n).ok_or_else(||err(0,"enum metadata"))?;
         enum_mask |= 1u64<<id;
     }
-    Ok(Program{deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
+    Ok(Program{deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{internal_class,hook_names,strict_types,generators,anonymous:anonymous_classes,enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
 }

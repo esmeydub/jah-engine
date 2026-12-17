@@ -75,7 +75,7 @@ fn rejects_unverified_property_contracts_and_shadowing() {
         "class A{public int $x=1;} class B extends A{public string $x='x';}",
         "class A{public $x=1;} class B extends A{protected $x=2;}",
         "class A{public static int $x=1;}",
-        "class A{public readonly int $x;}",
+        "class A{public readonly $x;}",
         "class A{public array $x=[];}",
     ] { assert!(compile(format!("<?php {source}").as_bytes(), DEFAULT_LIMITS).is_err(), "{source}"); }
 }

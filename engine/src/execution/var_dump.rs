@@ -32,6 +32,7 @@ impl Ancestor<'_> {
 }
 
 struct Dump<'a> {
+    source: Option<trace::Source<'a>>,
     heap: &'a Heap,
     layout: Option<&'a trace::Layout>,
     classes: &'a [Class],
@@ -41,9 +42,9 @@ struct Dump<'a> {
 
 pub(super) fn append(
     output: &mut Vec<u8>, value: &Value, limit: usize,
-    heap: &Heap, layout: Option<&trace::Layout>, classes: &[Class],
+    heap: &Heap, source: Option<trace::Source<'_>>, classes: &[Class],
 ) -> Result<(), Error> {
-    Dump { heap, layout, classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output, value, 0)
+    Dump { heap, source,layout:source.map(|s|s.layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output, value, 0)
 }
 
 impl<'a> Dump<'a> {
@@ -117,9 +118,27 @@ impl<'a> Dump<'a> {
             }
             Value::Object(id) => {
                 if heap.throwable(*id)?.is_some() { return Err(Error::UnsupportedValue); }
+                if let Some(function)=heap.closure_function(*id)?{
+                    return self.closure(output,*id,function,depth);
+                }
                 let name = trace::object_name(heap, *id, self.layout, self.classes)?;
                 let (tag, fields) = heap.comparison_fields(*id)?;
                 let descriptor=usize::from(tag).checked_sub(1).and_then(|index|self.layout.and_then(|l|l.authority.types.get(index)));
+                if let Some(function)=self.layout.and_then(|l|l.generator(tag)){
+                    append_output(output,b"object(Generator)#",limit)?;
+                    append_size(output,heap.object_display_handle(*id)?,limit)?;
+                    append_output(output,b" (1) {\n",limit)?;
+                    indent(output,depth+1,limit)?;
+                    append_output(output,b"[\"function\"]=>\n",limit)?;
+                    indent(output,depth+1,limit)?;
+                    append_output(output,b"string(",limit)?;
+                    append_size(output,function.len(),limit)?;
+                    append_output(output,b") \"",limit)?;
+                    append_output(output,function.as_bytes(),limit)?;
+                    append_output(output,b"\"\n",limit)?;
+                    indent(output,depth,limit)?;
+                    return append_output(output,b"}\n",limit)
+                }
                 if tag>0 && tag<=64 && self.layout.is_some_and(|l| l.enum_mask & (1u64<<(tag-1)) != 0) {
                     let Some((_,Value::Bytes(case)))=fields.first() else{return Err(Error::InvalidProgram)};
                     append_output(output,b"enum(",limit)?;
@@ -132,6 +151,7 @@ impl<'a> Dump<'a> {
                 append_output(output, name, limit)?;
                 append_output(output, b")#", limit)?;
                 append_size(output, heap.object_display_handle(*id)?, limit)?;
+                if name==b"Fiber" && self.layout.is_some_and(|l|l.internal_class) {return append_output(output,b" (0) {\n}\n",limit);}
                 append_output(output, b" (", limit)?;
                 append_size(output, fields.iter().filter(|(_,v)|!matches!(v,Value::Undefined)).count(), limit)?;
                 append_output(output, b") {\n", limit)?;
@@ -199,7 +219,7 @@ pub(super) fn print_r(
     string_limit: usize, heap: &Heap, layout: Option<&trace::Layout>, classes: &[Class],
     work: &mut usize,
 ) -> Result<Value, Error> {
-    let mut dump = Dump { heap, layout, classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
+    let mut dump = Dump { source:None,heap, layout, classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
     if wants_return {
         let value = heap.dereference(value)?;
         // A scalar already has the exact PHP string-conversion contract;
@@ -346,5 +366,134 @@ mod print_contracts {
         assert!(result.shares_storage(&bytes));
         assert!(output.is_empty());
         assert_eq!(work, 60);
+    }
+}
+
+// A view belongs to the invocation, never to the object's property table.
+// Seed the path with the receiver to detect a recursive edge in the view.
+pub(super) fn debug_view(
+    output: &mut Vec<u8>, id: ObjectId, view: Option<&PhpArray>, limit: usize,
+    heap: &Heap, layout: &trace::Layout, classes: &[Class],
+) -> Result<(), Error> {
+    let mut dump = Dump { source:None,heap, layout: Some(layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] };
+    dump.path[0] = Some(Ancestor::Object(id));
+    append_output(output, b"object(", limit)?;
+    append_output(output, trace::object_name(heap, id, Some(layout), classes)?, limit)?;
+    append_output(output, b")#", limit)?;
+    append_size(output, heap.object_display_handle(id)?, limit)?;
+    append_output(output, b" (", limit)?;
+    append_size(output, view.map_or(0, |a| a.len()), limit)?;
+    append_output(output, b") {\n", limit)?;
+    if let Some(table) = view {
+        for index in 0..table.len() {
+            let (key, value) = table.entry(index).ok_or(Error::InvalidProgram)?;
+            append_output(output, b"  [", limit)?;
+            if let Some(number) = key.as_int() {
+                append_integer(output, number, limit)?;
+            } else {
+                let raw = key.as_bytes().ok_or(Error::InvalidProgram)?;
+                let scoped = raw.strip_prefix(b"\0").and_then(|rest| {
+                    let split = rest.iter().position(|&c| c == 0)?;
+                    (split > 0).then_some((&rest[..split], &rest[split+1..]))
+                });
+                append_output(output, b"\"", limit)?;
+                append_output(output, scoped.map_or(raw, |(_, k)| k), limit)?;
+                append_output(output, b"\"", limit)?;
+                match scoped {
+                    Some((b"*", _)) => append_output(output, b":protected", limit)?,
+                    Some((owner, _)) => {
+                        append_output(output, b":\"", limit)?;
+                        append_output(output, owner, limit)?;
+                        append_output(output, b"\":private", limit)?;
+                    }
+                    None => {}
+                }
+            }
+            append_output(output, b"]=>\n", limit)?;
+            dump.value(output, value, 1)?;
+        }
+    }
+    append_output(output, b"}\n", limit)
+}
+
+impl<'a> Dump<'a> {
+    fn closure(&mut self, out:&mut Vec<u8>, id:ObjectId, function:usize, depth:usize)->Result<(),Error>{
+        let source=self.source.ok_or(Error::UnsupportedValue)?;
+        let body=source.layout.bodies.get(function).ok_or(Error::InvalidProgram)?;
+        let identity=body.closure_identity.as_ref().ok_or(Error::InvalidProgram)?;
+        let line=*identity.lines.last().ok_or(Error::InvalidProgram)?;
+        let cap=self.heap.closure_captures(id)?.ok_or(Error::InvalidProgram)?;
+        let bound=usize::from(identity.bound_this);
+        let captures=cap.get(bound..).ok_or(Error::InvalidProgram)?;
+        let params=&body.parameter_names;
+        let limit=self.limit;
+        let mut work=limit.saturating_sub(out.len());
+        let name=trace::closure_name(body,source,limit,&mut work)?.ok_or(Error::InvalidProgram)?;
+        let field=|out:&mut Vec<u8>,key:&[u8]|->Result<(),Error>{
+            indent(out,depth+1,limit)?;
+            append_output(out,b"[\"",limit)?;
+            append_output(out,key,limit)?;
+            append_output(out,b"\"]=>\n",limit)
+        };
+        append_output(out,b"object(Closure)#",limit)?;
+        append_size(out,self.heap.object_display_handle(id)?,limit)?;
+        append_output(out,b" (",limit)?;
+        append_size(out,3+bound+usize::from(!captures.is_empty())+usize::from(!params.is_empty()),limit)?;
+        append_output(out,b") {\n",limit)?;
+        for (key,value) in [(b"name".as_slice(),name.as_bytes()),(b"file",source.file)]{
+            field(out,key)?;
+            indent(out,depth+1,limit)?;
+            append_output(out,b"string(",limit)?;
+            append_size(out,value.len(),limit)?;
+            append_output(out,b") \"",limit)?;
+            append_output(out,value,limit)?;
+            append_output(out,b"\"\n",limit)?;
+        }
+        field(out,b"line")?;
+        indent(out,depth+1,limit)?;
+        append_output(out,b"int(",limit)?;
+        append_integer(out,i64::from(line),limit)?;
+        append_output(out,b")\n",limit)?;
+        if !captures.is_empty(){
+            field(out,b"static")?;
+            indent(out,depth+1,limit)?;
+            append_output(out,b"array(",limit)?;
+            append_size(out,captures.len(),limit)?;
+            append_output(out,b") {\n",limit)?;
+            for (slot,value) in captures {
+                let key=trace::variable(source.layout,Some(function),*slot).ok_or(Error::InvalidProgram)?;
+                indent(out,depth+2,limit)?;
+                append_output(out,b"[\"",limit)?;
+                append_output(out,key,limit)?;
+                append_output(out,b"\"]=>\n",limit)?;
+                self.value(out,value,depth+2)?;
+            }
+            indent(out,depth+1,limit)?;
+            append_output(out,b"}\n",limit)?;
+        }
+        if bound!=0{
+            field(out,b"this")?;
+            self.value(out,&cap[0].1,depth+1)?;
+        }
+        if !params.is_empty(){
+            field(out,b"parameter")?;
+            indent(out,depth+1,limit)?;
+            append_output(out,b"array(",limit)?;
+            append_size(out,params.len(),limit)?;
+            append_output(out,b") {\n",limit)?;
+            let required=params.len().saturating_sub(body.parameter_defaults.len()+usize::from(body.variadic));
+            for (i,param) in params.iter().enumerate(){
+                indent(out,depth+2,limit)?;
+                append_output(out,b"[\"$",limit)?;
+                append_output(out,param.as_bytes(),limit)?;
+                append_output(out,b"\"]=>\n",limit)?;
+                indent(out,depth+2,limit)?;
+                append_output(out,if i<required{b"string(10) \"<required>\"\n"}else{b"string(10) \"<optional>\"\n"},limit)?;
+            }
+            indent(out,depth+1,limit)?;
+            append_output(out,b"}\n",limit)?;
+        }
+        indent(out,depth,limit)?;
+        append_output(out,b"}\n",limit)
     }
 }

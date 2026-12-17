@@ -27,27 +27,29 @@ export RUSTFLAGS='-Dunsafe-code -Dwarnings'
 cargo test --release --offline --locked --no-fail-fast
 ```
 
-## Estado de R53C2
+Para una comprobación incremental durante el desarrollo se puede ejecutar `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` desde `engine`. El comando `python3 tools/group_tests.py` comprueba la agrupación de las pruebas de integración.
+
+## Estado de R65
 
 | Indicador | Resultado |
 |---|---:|
-| PHPT aprobados en ambos modos de arrays | 1,228 de 4,920 (24.96 %) |
-| Ganancias frente a R52C2 | 107 |
-| Pruebas previamente aprobadas que se perdieron | 0 |
-| Pruebas Rust aprobadas | 2,164 |
-| Comparaciones diferenciales aprobadas | 1,266 |
+| PHPT aprobados en ambos modos de arrays | 1.780 de 4.920 (36,18 %) |
+| Ganancias frente a R64 | 41 |
+| Aprobaciones de R64 perdidas | 0 |
+| Pruebas Rust aprobadas | 2.267 |
+| Comparaciones diferenciales aprobadas | 1.872 |
 
-De las 107 ganancias, 92 terminaron con salida normal y 15 reprodujeron diagnósticos fatales. El porcentaje se refiere al catálogo Zend seleccionado de PHP 8.4.27 e incluye 310 casos pendientes del arnés. La compatibilidad con el lenguaje sigue siendo parcial.
+El porcentaje corresponde al catálogo Zend seleccionado de PHP 8.4.27 e incluye 310 casos pendientes del arnés. De las 41 nuevas aprobaciones, 20 terminaron normalmente y 21 reprodujeron errores fatales esperados. En ambos modos se verificaron la salida estándar, la salida de error y el código de retorno frente a PHP oficial.
 
-Esta revisión amplía el soporte de traits, constantes, enums, promoción de propiedades, saltos y operaciones de arrays. Entre los límites pendientes están los generadores, los métodos mágicos y las funciones internas.
+R65 incorpora soporte parcial de `Fiber` para iniciar, suspender y reanudar funciones anónimas, entregar excepciones y recuperar el valor de retorno. Admite hasta ocho suspensiones lineales en una función sin parámetros ni capturas. Siguen pendientes la suspensión desde llamadas anidadas y la composición de varias fibras. También mejora la inspección de argumentos, los errores por argumentos faltantes y las propiedades de solo lectura de `Deprecated`.
 
 ## Contenido
 
 - [Motor](engine/src), [pruebas](engine/tests), [casos de ejemplo](engine/fixtures) y [documentación técnica](engine/docs).
-- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R52C2 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark). La columna R53 identifica R53C2.
+- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R64 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark).
 - [Reglas del proyecto](REGLAS_DE_TRABAJO_PHP_RUST.md).
 
-El manifiesto cubre los 1,418 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R53C2 en el laboratorio.
+El manifiesto cubre los 1.452 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R65 en el laboratorio.
 
 ## Autor y organización de desarrollo
 

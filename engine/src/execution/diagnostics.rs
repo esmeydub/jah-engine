@@ -60,7 +60,13 @@ impl Context<'_> {
     }
 
     pub(super) fn scalar_property(self, value: &Value, name: &[u8], output: &mut Vec<u8>, limit: usize) -> Result<(), Error> {
-        let kind: &[u8] = match value {
+        let kind=Self::receiver_name(value)?;
+        if self.visible() { self.warning(output, limit, &[b"Attempt to read property \"", name, b"\" on ", kind])?; }
+        Ok(())
+    }
+
+    pub(super) fn receiver_name(value:&Value)->Result<&'static [u8],Error>{
+        Ok(match value {
             Value::Null => b"null",
             Value::Bool(true) => b"true",
             Value::Bool(false) => b"false",
@@ -69,9 +75,7 @@ impl Context<'_> {
             Value::Bytes(_) => b"string",
             Value::Array(_) => b"array",
             _ => return Err(Error::UnsupportedOperands),
-        };
-        if self.visible() { self.warning(output, limit, &[b"Attempt to read property \"", name, b"\" on ", kind])?; }
-        Ok(())
+        })
     }
 
     pub(super) fn non_numeric(self, output: &mut Vec<u8>, limit: usize) -> Result<(), Error> {

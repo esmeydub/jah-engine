@@ -221,7 +221,9 @@ fn check_modifiers(parser: &mut Parser<'_>, child: MethodId, parent: MethodId) -
     let child_class = parser.class_plans[child.0].name;
     let parent_class = parser.class_plans[parent.0].name;
     if b.is_final {
-        return Err(parser.declaration_error(pos, false, &[b"Cannot override final method ", parent_class, b"::", b.name, b"()"]));
+        let mut problem=parser.declaration_error(pos, false, &[b"Cannot override final method ", parent_class, b"::", b.name, b"()"]);
+        if parser.linking && parser.declaration.is_some(){problem.message="final method override";}
+        return Err(problem);
     }
     if a.visibility.rank() < b.visibility.rank() {
         return Err(parser.declaration_error(pos, false, &[b"Access level to ", child_class, b"::", a.name, b"() must be ",

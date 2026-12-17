@@ -504,8 +504,23 @@ impl Heap {
             _ => Err(HeapError::WrongKind),
         }
     }
+    pub(crate) fn shallow_clone(&mut self, object:ObjectId)->Result<ObjectId,HeapError>{
+        let Node::Object{class,fields}=self.node(object.0)? else{return Err(HeapError::WrongKind)};
+        self.charge_class_work(fields.len()+1)?;
+        let mut copy=Vec::new();
+        copy.try_reserve_exact(fields.len()).map_err(|_|HeapError::Allocation)?;
+        for (key,value) in fields {
+            // Shared reference cells need link accounting on insertion.
+            if matches!(value,Value::Reference(_)){return Err(HeapError::WrongKind);}
+            copy.push((key.share(),value.share()));
+        }
+        self.insert(Node::Object{class:*class,fields:copy}).map(ObjectId)
+    }
     /// Dynamic binary property names; no class hooks or typed property rules yet.
     pub fn set_property(&mut self, object: ObjectId, name: &ByteString, value: &Value) -> Result<(), HeapError> {
+        self.set_property_permitted(object,name,value,false)
+    }
+    pub(crate) fn set_property_permitted(&mut self, object:ObjectId,name:&ByteString,value:&Value,dynamic:bool)->Result<(),HeapError>{
         self.class_lookup(object,name.as_bytes())?;
         let next = self.checked_assignment(value)?;
         let field_limit = self.field_limit;
@@ -515,7 +530,7 @@ impl Heap {
                     if let Value::Reference(id) = v { let id = *id; return self.write_cell(id, next); }
                     *v = next; return Ok(());
                 }
-                if *class!=0 {return Err(HeapError::WrongKind);}
+                if *class!=0 && !dynamic {return Err(HeapError::WrongKind);}
                 if fields.len() >= field_limit { return Err(HeapError::Limit); }
                 fields.try_reserve(1).map_err(|_| HeapError::Allocation)?;
                 fields.push((name.share(),next)); Ok(())
@@ -671,6 +686,16 @@ impl Heap {
     }
 
     // Slot order is deterministic; not a claim of PHP destructor ordering.
+    pub(crate) fn unreachable_receiver(&self,roots:&[&Value],registered:&[(usize,ObjectId,usize)],work:&mut usize)->Result<Option<usize>,HeapError>{
+        *work=work.checked_sub(self.slots.len()+registered.len()).ok_or(HeapError::WorkLimit)?;
+        let (marked,visited)=self.trace(roots)?;
+        *work=work.checked_sub(visited).ok_or(HeapError::WorkLimit)?;
+        for (i,(_,id,_)) in registered.iter().enumerate().rev(){
+            if !self.is_live(*id){return Err(HeapError::Stale)}
+            if !marked[id.0.index()]{return Ok(Some(i))}
+        }
+        Ok(None)
+    }
     fn next_finalizer(&self, marked: &[bool]) -> Option<ObjectId> {
         if self.finalizers.is_empty() { return None; }
         self.slots.iter().zip(marked).find_map(|(slot, keep)| {
@@ -734,7 +759,7 @@ mod borrowed_root_tests {
     fn trace_storage_retires_with_its_throwable() {
         let mut heap = Heap::new(2, 0, 10);
         let first = heap.new_throwable(ThrowableClass::Exception, None, 0, None).unwrap();
-        let trace = Trace { line: 6, frames: b"#0 {main}".to_vec(), argument_type_failure: false };
+        let trace = Trace { severity:1, filename:None, line: 6, frames: b"#0 {main}".to_vec(), argument_type_failure: false };
         heap.set_throwable_trace(first, trace).unwrap();
         heap.collect_with_roots(&[&Value::Object(first)]).unwrap();
         assert_eq!(heap.throwable_trace(first).unwrap().line, 6);
