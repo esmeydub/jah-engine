@@ -6,7 +6,7 @@ use super::{numeric_string, string_operation_work, ByteString, Error, Value};
 pub enum TypeOperation {
     IsNull, IsBool, IsInt, IsFloat, IsString, IsArray, IsObject, IsScalar,
     IsNumeric, IsIterable, IsCountable, IsCallable, MethodExists, ClassExists, InterfaceExists, FunctionExists, GetType, GetDebugType,
-    ArrayKeyExists, ArrayIsList, PropertyExists, StrContains, StrStartsWith, StrEndsWith, IsNan, IsFinite, IsInfinite, Chr, Ord,
+    Sin, Cos, Tan, Degrees, Sqrt, Floor, Ceil, Ln, Log10, Upper, Lower, ToString, ClassVars, Values, Keys, ClassOf, FirstKey, LastKey, FirstValue, ArrayKeyExists, ArrayIsList, PropertyExists, StrContains, StrStartsWith, StrEndsWith, IsNan, IsFinite, IsInfinite, Chr, Ord,
 }
 
 impl TypeOperation {
@@ -26,6 +26,26 @@ impl TypeOperation {
             (b"is_numeric", TypeOperation::IsNumeric),
             (b"is_iterable", TypeOperation::IsIterable),
             (b"is_countable", TypeOperation::IsCountable),
+            (b"sin",TypeOperation::Sin),
+            (b"cos",TypeOperation::Cos),
+            (b"tan",TypeOperation::Tan),
+            (b"deg2rad",TypeOperation::Degrees),
+            (b"sqrt",TypeOperation::Sqrt),
+            (b"floor",TypeOperation::Floor),
+            (b"ceil",TypeOperation::Ceil),
+            (b"log",TypeOperation::Ln),
+            (b"log10",TypeOperation::Log10),
+            (b"strtoupper",TypeOperation::Upper),
+            (b"strtolower",TypeOperation::Lower),
+            (b"strval",TypeOperation::ToString),
+            (b"get_class_vars",TypeOperation::ClassVars),
+            (b"array_values",TypeOperation::Values),
+            (b"array_keys",TypeOperation::Keys),
+            (b"array_key_first",TypeOperation::FirstKey),
+            (b"array_key_last",TypeOperation::LastKey),
+            (b"current",TypeOperation::FirstValue),
+            (b"reset",TypeOperation::FirstValue),
+            (b"key",TypeOperation::FirstKey),
             (b"array_key_exists", TypeOperation::ArrayKeyExists),
             (b"array_is_list", TypeOperation::ArrayIsList),
             (b"property_exists", TypeOperation::PropertyExists),
@@ -49,7 +69,7 @@ impl TypeOperation {
     }
 
     pub(crate) fn returns_bytes(self) -> bool {
-        matches!(self, Self::GetType | Self::GetDebugType | Self::Chr)
+        matches!(self, Self::Upper|Self::Lower|Self::ToString|Self::GetType | Self::GetDebugType | Self::Chr)
     }
 }
 
@@ -78,7 +98,18 @@ pub(super) fn evaluate(
             *numeric_remaining = numeric_remaining.checked_sub(cost).ok_or(Error::ResourceLimit)?;
             (0..array.len()).all(|i| array.entry(i).is_some_and(|(key, _)| key.as_int() == i64::try_from(i).ok()))
         },
-        IsNan | IsFinite | IsInfinite => {
+        ClassVars|Values|Keys=>return Err(Error::UnsupportedOperands),
+        Upper|Lower|ToString=>{
+            let converted=super::scalar_cast::apply(super::CastKind::String,value,limit,output_remaining)?;
+            if op==ToString{return Ok(converted)}
+            let Value::Bytes(s)=converted else{return Err(Error::InvalidProgram)};
+            let mut bytes=Vec::new();
+            crate::memory::reserve(&mut bytes,s.len(),limit)?;
+            bytes.extend_from_slice(s.as_bytes());
+            if op==Upper{bytes.make_ascii_uppercase()}else{bytes.make_ascii_lowercase()}
+            return Ok(Value::Bytes(ByteString::from_bytes(&bytes,limit)?))
+        }
+        Sin|Cos|Tan|Degrees|Sqrt|Floor|Ceil|Ln|Log10|IsNan | IsFinite | IsInfinite => {
             let number = match value {
                 Value::Float(n) => *n,
                 Value::Int(n) => *n as f64,
@@ -86,7 +117,17 @@ pub(super) fn evaluate(
                 Value::Null => 0.0,
                 _ => return Err(Error::UnsupportedOperands),
             };
-            match op { IsNan => number.is_nan(), IsFinite => number.is_finite(), IsInfinite => number.is_infinite(), _ => unreachable!() }
+            match op {
+                Sin=>return Ok(Value::Float(number.sin())),
+                Cos=>return Ok(Value::Float(number.cos())),
+                Tan=>return Ok(Value::Float(number.tan())),
+                Degrees=>return Ok(Value::Float(number.to_radians())),
+                Sqrt=>return Ok(Value::Float(number.sqrt())),
+                Floor=>return Ok(Value::Float(number.floor())),
+                Ceil=>return Ok(Value::Float(number.ceil())),
+                Ln=>return Ok(Value::Float(number.ln())),
+                Log10=>return Ok(Value::Float(number.log10())),
+                IsNan => number.is_nan(), IsFinite => number.is_finite(), IsInfinite => number.is_infinite(), _ => unreachable!() }
         },
         Chr => {
             let byte = match value {
@@ -108,7 +149,7 @@ pub(super) fn evaluate(
         // the borrowed-value evaluator is deliberately unable to synthesize a
         // result without the module's validated declaration metadata.
         ClassExists | InterfaceExists | FunctionExists | IsCallable | MethodExists
-        | ArrayKeyExists | PropertyExists | StrContains | StrStartsWith | StrEndsWith => return Err(Error::InvalidProgram),
+        | ClassOf | FirstKey | LastKey | FirstValue | ArrayKeyExists | PropertyExists | StrContains | StrStartsWith | StrEndsWith => return Err(Error::InvalidProgram),
         IsNumeric => match value {
             Value::Int(_) | Value::Float(_) => true,
             Value::Bytes(bytes) => {
@@ -198,6 +239,7 @@ pub(super) fn method_exists(
     let member = method.as_bytes();
     let (class, class_name_only) = match heap.dereference(receiver)? {
         Value::Object(id) => {
+            if heap.closure_function(*id)?.is_some(){return Ok([b"__invoke".as_slice(),b"bindTo",b"bind",b"call",b"fromCallable",b"__construct"].iter().any(|n|member.eq_ignore_ascii_case(n)))}
             if let Some(data)=heap.throwable(*id)? {
                 if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(data.class()==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());

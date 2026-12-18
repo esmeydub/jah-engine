@@ -1,6 +1,7 @@
 //! Bounded second pass for rejected modules only. The relaxed token stream
 //! cannot reach lowering or execution. Delimiters establish expression scopes.
 mod composition;
+mod declarations;
 mod fields;
 use super::{
     ident_more, tokenize, ByteString, CompileError, DeclarationDiagnostic, Token, K, SOURCE_LIMIT,
@@ -19,11 +20,18 @@ fn emit(pos: usize, parse: bool, text: &str) -> Diagnostic {
 }
 const MIX: &str = "Invalid indentation - tabs and spaces cannot be mixed";
 pub(super) fn inspect(s: &[u8], error: &CompileError) -> Diagnostic {
+    inspect_file(s,error,None)
+}
+pub(super) fn inspect_file(s:&[u8],error:&CompileError,path:Option<&std::path::Path>)->Diagnostic{
     if s.len() > 32768 {
         return None;
     }
     let mut pos = error.offset;
     match error.message {
+        "unterminated document literal"=>{
+            let body=s[pos..].splitn(2,|b|*b==b'\n').nth(1)?;
+            return emit(s.len(),true,if body.is_empty(){"syntax error, unexpected end of file"}else{r#"syntax error, unexpected end of file, expecting variable or heredoc end or "${" or "{$""#})
+        }
         "mixed document closing indentation" => return emit(pos, true, MIX),
         "unterminated comment" => {
             return emit(
@@ -123,7 +131,7 @@ pub(super) fn inspect(s: &[u8], error: &CompileError) -> Diagnostic {
     if open != 0 {
         return None;
     }
-    tree.check()
+    tree.declarations(path,error).or_else(||tree.check())
 }
 struct Tree<'a> {
     s: &'a [u8],

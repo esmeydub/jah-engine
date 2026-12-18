@@ -383,6 +383,10 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
             if scope.name.is_empty() && name.eq_ignore_ascii_case(b"count") { return Err(err(t.pos, "cannot redeclare count")); }
             let full = join(scope.name, name, t.pos, &mut bytes)?;
             if scope.imports.iter().any(|i| i.kind == ImportKind::Function && i.alias.eq_ignore_ascii_case(name) && !i.target.eq_ignore_ascii_case(&full)) {
+                if php_diagnostics && scope.imports.iter().any(|i| i.pos<t.pos && i.kind==ImportKind::Function && i.alias.eq_ignore_ascii_case(name)){
+                    let message=crate::ByteString::from_slices(&[b"Cannot redeclare function ",&full,b"() (previously declared as local import)"],8192,8192).map_err(|_|err(t.pos,"name capacity"))?;
+                    *diagnostic=Some(DeclarationDiagnostic{active_file:true,parse:false,message});
+                }
                 return Err(err(t.pos, "function declaration conflicts with import"));
             }
             push(&mut functions, full, crate::execution::MAX_FUNCTIONS, t.pos)?;
@@ -521,6 +525,10 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
         } else if declaration {
             let full = join(scope.name, p.text, pos, &mut bytes)?;
             if matches!(previous,K::Class|K::Interface) && scope.imports.iter().any(|i| i.kind == ImportKind::Class && i.alias.eq_ignore_ascii_case(p.text) && !i.target.eq_ignore_ascii_case(&full)) {
+                if php_diagnostics && scope.imports.iter().any(|i| i.pos<pos && i.kind==ImportKind::Class && i.alias.eq_ignore_ascii_case(p.text)){
+                    let message=crate::ByteString::from_slices(&[b"Cannot redeclare class ",&full,b" (previously declared as local import)"],8192,8192).map_err(|_|err(pos,"name capacity"))?;
+                    *diagnostic=Some(DeclarationDiagnostic{active_file:true,parse:false,message});
+                }
                 return Err(err(pos, "class declaration conflicts with import"));
             }
             if matches!(previous,K::Class|K::Interface) {

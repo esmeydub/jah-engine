@@ -18,13 +18,16 @@ pub(crate) struct Site {
     pub direct:bool,
 }
 
-/// Diagnostic-only lexical identity. It grants no class access rights.
+/// Compiler-owned lexical identity for closures and their diagnostics.
 #[derive(Debug)]
 pub(crate) struct ClosureIdentity {
     pub(crate) root: Option<ByteString>,
     pub(crate) lines: Vec<u32>,
     pub(crate) lexical_class: Option<usize>,
     pub(crate) bound_this: bool,
+    pub(crate) is_static: bool,
+    pub(crate) receiver:Option<usize>,
+    pub(crate) uses_this:bool,
 }
 
 #[derive(Debug)]
@@ -210,6 +213,12 @@ pub(super) fn capture(
     source: Source<'_>, active: Active<'_>, stack: &[SavedFrame<'_>], heap: &Heap,
     builtin: Option<(&[u8], &[&Value])>, remaining: &mut usize,
 ) -> Result<Trace, Error> {
+    capture_with_options(source,active,stack,heap,builtin,remaining,None)
+}
+pub(super) fn capture_with_options(
+    source: Source<'_>, active: Active<'_>, stack: &[SavedFrame<'_>], heap: &Heap,
+    builtin: Option<(&[u8], &[&Value])>, remaining: &mut usize, print:Option<(bool,usize)>,
+) -> Result<Trace, Error> {
     let mut line = site(source.layout, active.body, active.pc).map_or(0, |site| site.line);
     // Internal constructors report the invoking frame, not the generated body.
     if source.layout.internal_class && active.body.and_then(|i|source.layout.bodies.get(i)).and_then(|b|b.class)
@@ -239,7 +248,7 @@ pub(super) fn capture(
         index += 1;
     }
     let (mut current, mut slots) = (active.body, active.slots);
-    for caller in stack.iter().rev() {
+    for caller in stack.iter().rev().take(print.map_or(usize::MAX,|(_,n)|n)) {
         let body = source.layout.bodies.get(current.ok_or(Error::InvalidProgram)?).ok_or(Error::InvalidProgram)?;
         let call_pc = caller.resume.checked_sub(1).ok_or(Error::InvalidProgram)?;
         let location = site(source.layout, caller.trace_body, call_pc).ok_or(Error::InvalidProgram)?;
@@ -268,6 +277,7 @@ pub(super) fn capture(
             text.bytes(source.layout.display_name(body))?;
         }
         text.bytes(b"(")?;
+        if !print.is_some_and(|(ignore,_)|ignore){
         let first = usize::from(body.class.is_some() && !body.is_static);
         let fixed = body.params.checked_sub(first + usize::from(body.variadic)).ok_or(Error::InvalidProgram)?;
         // RequestCall reuses a fixed buffer across callbacks. Only its live
@@ -276,6 +286,8 @@ pub(super) fn capture(
             Some(super::Instruction::RequestCall { args, .. }) =>
                 Some(args.get(..caller.request_argc).ok_or(Error::InvalidProgram)?),
             Some(super::Instruction::HandlerCall { args, .. }) => Some(args.as_slice()),
+            Some(super::Instruction::DynamicCall{args,..}) if body.closure_identity.is_some()=>
+                Some(args.get(args.len().saturating_sub(location.supplied)..).ok_or(Error::InvalidProgram)?),
             _ => None,
         };
         let supplied = if fiber_callback{0}else{runtime_args.map_or(location.supplied, |args| args.len()).min(fixed)};
@@ -306,14 +318,17 @@ pub(super) fn capture(
                 }
             }
         }
+        }
         text.bytes(b")\n")?;
         index += 1;
         current = caller.trace_body;
         slots = &caller.slots;
     }
-    text.bytes(b"#")?;
-    text.number(i64::try_from(index).map_err(|_|Error::ResourceLimit)?)?;
-    text.bytes(b" {main}")?;
+    if print.is_none(){
+        text.bytes(b"#")?;
+        text.number(i64::try_from(index).map_err(|_|Error::ResourceLimit)?)?;
+        text.bytes(b" {main}")?;
+    }
     super::exceptions::charge(remaining, text.bytes.len().checked_add(32).ok_or(Error::ResourceLimit)?)?;
     Ok(Trace { severity:1, filename:None, line, frames: text.bytes, argument_type_failure: false })
 }

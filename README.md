@@ -29,27 +29,29 @@ cargo test --release --offline --locked --no-fail-fast
 
 Para una comprobación incremental durante el desarrollo se puede ejecutar `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` desde `engine`. El comando `python3 tools/group_tests.py` comprueba la agrupación de las pruebas de integración.
 
-## Estado de R66
+## Estado de R68
 
 | Indicador | Resultado |
 |---|---:|
-| PHPT aprobados en ambos modos de arrays | 1.830 de 4.920 (37,20 %) |
-| Ganancias frente a R65 | 50 |
-| Aprobaciones de R65 perdidas | 0 |
-| Pruebas Rust aprobadas | 2.286 |
-| Comparaciones diferenciales aprobadas | 1.928 |
+| PHPT aprobados en ambos modos de arrays | 1.976 de 4.920 (40,16 %) |
+| Ganancias frente a R67 | 124 |
+| Aprobaciones de R67 perdidas | 0 |
+| Pruebas Rust aprobadas | 2.311 |
+| Comparaciones diferenciales aprobadas | 2.058 |
 
-El porcentaje corresponde al catálogo Zend seleccionado de PHP 8.4.27 e incluye 310 casos pendientes del arnés. De las 50 nuevas aprobaciones, 46 terminaron normalmente y cuatro reprodujeron errores fatales esperados. En ambos modos se verificaron la salida estándar, la salida de error y el código de retorno frente a PHP oficial.
+El catálogo Zend seleccionado de PHP 8.4.27 incluye 310 casos pendientes del arnés. Se conservaron las 1.852 aprobaciones de R67. De las 124 nuevas, 57 terminaron normalmente y 67 reprodujeron errores esperados. Las 248 ejecuciones coincidieron con PHP oficial en salida estándar, salida de error y código de retorno.
 
-R66 incorpora el operador `@` y restaura el nivel de avisos al terminar la expresión o salir por excepción. También amplía el acceso a propiedades mediante `__get`, `__set`, `__isset` y `__unset`, y añade soporte parcial de `ArrayAccess`. La nueva ruta de acceso requiere una clase de receptor conocida y claves simples. Quedan pendientes la herencia general y las referencias devueltas por `offsetGet`.
+R67 añadió soporte para cambiar el receptor de los cierres, conservar sus capturas y respetar la visibilidad de las propiedades. R68 amplía las conversiones entre objetos y arrays, la evaluación de parámetros opcionales, las lecturas de propiedades por nombre calculado y las trazas de llamadas. La evaluación diferida se limita al último parámetro simple sin tipo de funciones con nombre.
+
+En las mediciones locales, las llamadas anidadas tardaron un 11,26 % más que en R67 y el paso por referencia un 10,69 % más. Ambas cargas superaron el umbral de revisión del 10 %.
 
 ## Contenido
 
 - [Motor](engine/src), [pruebas](engine/tests), [casos de ejemplo](engine/fixtures) y [documentación técnica](engine/docs).
-- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R65 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark).
+- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R67 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark).
 - [Reglas del proyecto](REGLAS_DE_TRABAJO_PHP_RUST.md).
 
-El manifiesto cubre los 1.454 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R66 en el laboratorio.
+El manifiesto cubre los 1.458 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R68 en el laboratorio.
 
 ## Autor y organización de desarrollo
 

@@ -1779,3 +1779,50 @@ pub(super) use modules::modules;
 
 
 pub(super) mod attributes;
+
+// Resolve a trailing default in the callee, after argument evaluation. The
+// placeholder in the signature is never read unless the argument was supplied.
+// Only a terminal optional parameter can be selected using the supplied count.
+pub(super) fn late_defaults<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
+    if !ts.iter().any(|t|t.k==Function) {return Ok(ts)}
+    let map=pairs(&ts)?;
+    let mut result=Vec::new();
+    let mut cursor=0;
+    for i in 0..ts.len(){
+        if i<cursor || token(&ts,i)!=Function || !matches!(token(&ts,i+1),Name(_)) || token(&ts,i+2)!=Lp {continue}
+        let end=map[i+2];
+        if token(&ts,end+1)!=Lb {continue}
+        let mut first=i+3;
+        let mut index=0;
+        let mut j=first;
+        while j<end {
+            match token(&ts,j){
+                Lp|Ls|Lb=>j=map[j],
+                Comma if j+1<end=>{first=j+1;index+=1;},
+                _=>{}
+            }
+            j+=1;
+        }
+        let stop=end-usize::from(token(&ts,end-1)==Comma);
+        let Var(var)=token(&ts,first) else{continue};
+        let start=first+2;
+        if token(&ts,first+1)!=Assign || start>=stop || super::parameters::default_end(&ts,start)==Some(stop){continue}
+        if !(start..stop).all(|n|match token(&ts,n){
+            Name(_)=>token(&ts,n+1)!=Lp,
+            ConstantName(..)|NameLiteral(_)|Num(_)|True|False|Null|Str(_,_)|Array|Ls|Rs|Lp|Rp|Scope|Arrow|Comma|Add|Sub|Dot|Mul=>true,
+            _=>false
+        }){continue}
+        let pos=ts[first].pos;
+        extend(&mut result,&ts[cursor..start])?;
+        add(&mut result,Token{k:Null,pos},MAX)?;
+        extend(&mut result,&ts[stop..end+2])?;
+        let ordinal=match index{0=>b"0",1=>b"1",2=>b"2",3=>b"3",4=>b"4",5=>b"5",6=>b"6",7=>b"7",_=>return Err(fail())};
+        for k in [If,Lp,Name(b"func_num_args"),Lp,Rp,LessEq,Num(ordinal),Rp,Lb,Var(var),Assign]{add(&mut result,Token{k,pos},MAX)?;}
+        extend(&mut result,&ts[start..stop])?;
+        for k in [Semi,Rb]{add(&mut result,Token{k,pos},MAX)?;}
+        cursor=end+2;
+    }
+    if cursor==0{return Ok(ts)}
+    extend(&mut result,&ts[cursor..])?;
+    Ok(result)
+}

@@ -10,6 +10,8 @@ enum Key { Int(i64), Bytes(Rc<[u8]>) }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArrayKey(Key);
 impl ArrayKey {
+    // Object iteration preserves numeric property names as strings.
+    pub(crate) fn property(bytes:&[u8])->Self{Self(Key::Bytes(Rc::from(bytes)))}
     pub fn int(n: i64) -> Self { Self(Key::Int(n)) }
     /// Normalize canonical signed decimal keys within the i64 range, including binary keys.
     pub fn bytes(b: &[u8]) -> Self {

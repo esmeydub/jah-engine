@@ -98,7 +98,7 @@ impl Throwable {
 enum Node {
     Root(Value),
     Object { class: u16, fields: Vec<(ByteString, Value)> },
-    Closure { function: usize, captures: Vec<(usize, Value)> },
+    Closure { scope:Option<Option<usize>>, function: usize, captures: Vec<(usize, Value)> },
     Throwable(Throwable),
     Reference(ReferenceCell),
 }
@@ -204,7 +204,16 @@ impl Heap {
             }
             self.validate(value)?;
         }
-        self.insert(Node::Closure { function, captures }).map(ObjectId)
+        self.insert(Node::Closure { scope:None,function, captures }).map(ObjectId)
+    }
+    pub(crate) fn closure_scope(&self,id:ObjectId)->Result<Option<Option<usize>>,HeapError>{
+        match self.node(id.0)?{Node::Closure{scope,..}=>Ok(*scope),_=>Err(HeapError::WrongKind)}
+    }
+    pub(crate) fn rebind_closure(&mut self,function:usize, captures:Vec<(usize,Value)>,scope:Option<usize>)->Result<ObjectId,HeapError>{
+        let id=self.create_closure(function,captures)?;
+        let Node::Closure{scope:target,..}=self.node_mut(id.0)? else{return Err(HeapError::WrongKind)};
+        *target=Some(scope);
+        Ok(id)
     }
     pub(crate) fn closure_function(&self, id: ObjectId) -> Result<Option<usize>, HeapError> {
         match self.node(id.0)? {
@@ -505,6 +514,13 @@ impl Heap {
         }
     }
     pub(crate) fn shallow_clone(&mut self, object:ObjectId)->Result<ObjectId,HeapError>{
+        if let Node::Closure{function,scope,captures}=self.node(object.0)?{
+            self.charge_class_work(captures.len()+1)?;
+            let mut copy=Vec::new();
+            copy.try_reserve_exact(captures.len()).map_err(|_|HeapError::Allocation)?;
+            for (slot,value) in captures{copy.push((*slot,value.share()));}
+            return self.insert(Node::Closure{function:*function,scope:*scope,captures:copy}).map(ObjectId);
+        }
         let Node::Object{class,fields}=self.node(object.0)? else{return Err(HeapError::WrongKind)};
         self.charge_class_work(fields.len()+1)?;
         let mut copy=Vec::new();

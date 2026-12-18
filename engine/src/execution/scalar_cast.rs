@@ -178,6 +178,7 @@ fn checked_bytes<'a>(s: &'a ByteString, limit: usize, remaining: &mut usize) -> 
 #[inline(never)]
 pub(super) fn apply(kind: CastKind, v: &Value, limit: usize, remaining: &mut usize) -> Result<Value, Error> {
     Ok(match kind {
+        CastKind::Array|CastKind::Object=>return Err(Error::InvalidProgram),
         CastKind::String => {
             let t = Text::from_value(v)?;
             if t.bytes().len() > limit { return Err(DataError::LimitExceeded.into()); }

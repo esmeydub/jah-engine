@@ -98,7 +98,7 @@ impl Context<'_> {
         Ok(())
     }
 
-    fn warning(self, output: &mut Vec<u8>, limit: usize, message: &[&[u8]]) -> Result<(), Error> {
+    pub(super) fn warning(self, output: &mut Vec<u8>, limit: usize, message: &[&[u8]]) -> Result<(), Error> {
         self.render(output, limit, b"\nWarning: ", message)
     }
 

@@ -336,11 +336,13 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
             if catches.iter().all(|clause| clause.binding.is_none() || linked && clause.binding!=Some(0)) && !cleanup.contains(&0) => Ok(()),
         I::Relation{dst,..} if linked && *dst!=0=>Ok(()),
         I::CalledClass{dst}|I::LexicalClass{dst,..} if linked && *dst!=0=>Ok(()),
+        I::ObjectVars{dst,..}|I::PrintTrace{dst,..} if linked && *dst!=0=>Ok(()),
         I::FrameArgs{dst,index,..} if linked && *dst!=0 && *index!=Some(0)=>Ok(()),
         I::Deprecation{..} if linked=>Ok(()),
         I::CloneObject{dst,..}|I::CloneCall{dst,..} if linked && *dst!=0=>Ok(()),
         I::PropertyArraySet{object:0,name,parents,key,src} if linked && *src!=0 && *key!=Some(0) && !parents.contains(&0)=>property(name,work),
         I::PropertyUpdateGuard{value,name,..} if *value!=0 && linked=>property(name,work),
+        I::ComputedRead{dst,..} if linked && *dst!=0=>Ok(()),
         I::PropertyGet{dst,object,name}|I::QuietPropertyGet{dst,object,name} if (*object==0||linked)&&*dst!=0=>property(name,work),
         I::PropertySet{object,name,src} if (*object==0||linked)&&*src!=0=>property(name,work),
         // Scoped calls borrow the immutable receiver in slot zero. No
@@ -373,7 +375,7 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
         I::VarDump {args} if linked && args.as_slice()==[0] => Ok(()),
         I::ExceptionHandler{dst,src} if linked && *dst!=0 && *src!=Some(0)=>Ok(()),
         I::ShutdownRegister{args} if linked && !args.contains(&0)=>Ok(()),
-        I::MissingMethod{..} if linked=>Ok(()),
+        I::BindClosure{..}|I::MissingMethod{..} if linked=>Ok(()),
         I::StaticMethodAccess { .. } if linked => Ok(()),
         I::ReadGlobalConstant { .. } | I::DefineGlobalConstant { .. } | I::LookupGlobalConstant { .. } if linked => {
             let mut receiver = false;

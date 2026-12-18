@@ -134,6 +134,8 @@ fn cast_token(s: &[u8], start: usize) -> Option<(K<'_>,usize)> {
     let k=if word.eq_ignore_ascii_case(b"int") || word.eq_ignore_ascii_case(b"integer") {K::Cast(CastKind::Int)}
         else if word.eq_ignore_ascii_case(b"float") || word.eq_ignore_ascii_case(b"double") {K::Cast(CastKind::Float)}
         else if word.eq_ignore_ascii_case(b"string") || word.eq_ignore_ascii_case(b"binary") {K::Cast(CastKind::String)}
+        else if word.eq_ignore_ascii_case(b"object"){K::Cast(CastKind::Object)}
+        else if word.eq_ignore_ascii_case(b"array"){K::Cast(CastKind::Array)}
         else if word.eq_ignore_ascii_case(b"bool") || word.eq_ignore_ascii_case(b"boolean") {K::BoolCast}
         else {return None;};
     while matches!(s.get(i),Some(b' '|b'\t')) {i+=1;}
@@ -507,7 +509,7 @@ struct ArrowCapture<'a> {
     // No placeholder may survive into an emitted CreateClosure instruction.
     unresolved: Vec<(&'a [u8], usize)>,
 }
-struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
+struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool,optional_receiver:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
 impl<'a> Parser<'a> {
     fn cur(&self) -> Token<'a> { self.ts[self.at] }
     fn error(&self, m: &'static str) -> CompileError { err(self.cur().pos,m) }
@@ -535,15 +537,24 @@ impl<'a> Parser<'a> {
         self.vars.iter().any(|(name, index)| *name == b"this" && *index == slot)
     }
     fn variable(&mut self,n:&'a [u8]) -> Result<usize,CompileError> {
-        if n==b"this" && !self.in_method && !self.closure_this {
+        if n==b"this" && !self.in_method && (!self.closure_this || self.optional_receiver) {
             if !self.php_diagnostics || !self.linking{return Err(self.error("special variable unsupported"));}
             if matches!(self.cur().k,K::Assign|K::Update(_)|K::Inc|K::Dec|K::CoalesceAssign){return Err(self.error("cannot modify this"))}
             let quiet=self.at>=3 && self.ts[self.at-2].k==K::Lp && matches!(self.ts[self.at-3].k,K::Isset|K::Empty);
+            let receiver=self.vars.iter().find(|(name,_)|*name==n).map(|v|v.1).filter(|_|self.optional_receiver);
             if !quiet && self.cur().k!=K::Coalesce{
+                let skip=if let Some(src)=receiver{
+                    let dst=self.slot()?;
+                    self.emit(I::Presence{src,dst,empty:true})?;
+                    Some(self.emit(I::JumpIfFalse{src:dst,target:0})?)
+                }else{None};
                 let message=ByteString::from_bytes(b"Using $this when not in object context",self.limits.string_bytes).map_err(|_|self.error("message capacity"))?;
                 self.emit_at(I::StaticConstructorFault{message:Some(message)},self.ts[self.at.saturating_sub(1)].pos,0)?;
+                if let Some(branch)=skip{self.patch(branch)?;}
+                if let Some(src)=receiver{return Ok(src)}
                 return self.slot();
             }
+            if let Some(src)=receiver{return Ok(src)}
             return self.constant(Value::Null);
         }
         if let Some((_,s))=self.vars.iter().find(|(name,_)| *name==n) { return Ok(*s); }
@@ -850,6 +861,12 @@ impl<'a> Parser<'a> {
             },
             K::Function=>return self.anonymous_function(d+1,t.pos,false),
             K::Fn=>return self.arrow_function(d+1,t.pos,false),
+            K::Static if self.linking && self.cur().k==K::Scope && self.ts.get(self.at+1).is_some_and(|t|t.k==K::Class)=>{
+                self.take();self.take();
+                let dst=self.slot()?;
+                self.emit_at(I::CalledClass{dst},t.pos,0)?;
+                return Ok(dst)
+            },
             K::Static if self.linking && self.in_method && self.eat(K::Scope)=>return self.static_call(b"static",d+1,t.pos),
             K::Static=>{
                 // At global scope a static Closure has no `$this` binding,
@@ -1231,6 +1248,12 @@ impl<'a> Parser<'a> {
         let K::Name(name) = token.k else {
             return Err(err(token.pos, "expected static class name"));
         };
+        if name.eq_ignore_ascii_case(b"Closure") && self.php_diagnostics {
+            if self.eat(K::Lp){self.expect(K::Rp)?;}
+            let message=ByteString::from_bytes(b"Instantiation of class Closure is not allowed",self.limits.string_bytes).map_err(|_|self.error("message capacity"))?;
+            self.emit_at(I::StaticConstructorFault{message:Some(message)},token.pos,0)?;
+            return self.constant(Value::Null)
+        }
         if name == b"\0FiberError" && self.linking {
             return self.new_throwable(execution::ThrowableClass::FiberError,depth,token.pos);
         }
@@ -1357,9 +1380,33 @@ impl<'a> Parser<'a> {
         }
         Ok(dst)
     }
+    fn closure_binding(&mut self, receiver:usize, invoke:bool, depth:usize, site:usize)->Result<usize,CompileError>{
+        let captured=self.slot()?;
+        self.emit(I::Copy{dst:captured,src:receiver})?;
+        self.expect(K::Lp)?;
+        let mut args=self.positional_method_args(captured,if invoke{MAX_ARGS-1}else{2},depth)?;
+        if args.len()<2{return Err(self.error("missing closure receiver"))}
+        let bound=self.slot()?;
+        let object=args[1];
+        let scope=if invoke{None}else{args.get(2).copied()};
+        self.emit_at(I::BindClosure{dst:bound,closure:captured,object,scope,invoke},site,args.len()-1)?;
+        for slot in [Some(captured),Some(object),scope].into_iter().flatten(){self.emit(I::Clear{slot})?;}
+        if !invoke{return Ok(bound)}
+        args.drain(..2);
+        let result=self.constant(Value::Null)?;
+        let guard=self.emit(I::JumpIfFalse{src:bound,target:0})?;
+        let supplied=args.len();
+        self.emit_at(I::DynamicCall{dst:result,callable:bound,args},site,supplied)?;
+        self.patch(guard)?;
+        self.emit(I::Clear{slot:bound})?;
+        Ok(result)
+    }
     fn method_call(&mut self,receiver:usize,name:&[u8],d:usize)->Result<usize,CompileError>{
         self.depth(d)?;
         let site = self.ts[self.at.saturating_sub(1)].pos;
+        if self.php_diagnostics && name.eq_ignore_ascii_case(b"__invoke") && self.ts.windows(2).any(|w|w[0].k==K::Function && w[1].k==K::Lp){
+            return self.dynamic_function_call(receiver,d+1,site);
+        }
         if name.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME) &&
             !(self.linking && self.class_plans.len()==1 && matches!(self.class_plans[0].name,b"Deprecated"|b"Fiber")) {
             return Err(self.error("direct constructor call unsupported"));
@@ -1408,6 +1455,9 @@ impl<'a> Parser<'a> {
             // A missing method is a runtime failure. The nullsafe guard
             // must be able to skip both the lookup and all operand effects.
             if self.php_diagnostics && self.linking {
+                if name.eq_ignore_ascii_case(b"bindTo")||name.eq_ignore_ascii_case(b"call"){
+                    return self.closure_binding(receiver,name.eq_ignore_ascii_case(b"call"),d,site);
+                }
                 if name.eq_ignore_ascii_case(b"__invoke") && self.ts.iter().any(|t|matches!(t.k,K::Function|K::Fn)){
                     return self.dynamic_function_call(receiver,d+1,site);
                 }
@@ -1687,7 +1737,7 @@ impl<'a> Parser<'a> {
             let dst = self.slot()?;
             // Capture the value now. A fresh call result has no later
             // consumer once this snapshot owns it. Never clear a named CV.
-            let ephemeral=(self.code[first..].iter().any(|i|matches!(i,I::ClassNew{dst,..}|I::ObjectNew{dst} if *dst==src))
+            let ephemeral=(self.code[first..].iter().any(|i|matches!(i,I::ClassNew{dst,..}|I::ObjectNew{dst}|I::Cast{dst,kind:CastKind::Object,..} if *dst==src))
                 || matches!(self.code.last(),Some(I::CloneObject{dst,..}) if *dst==src) || matches!(self.code.last(),Some(I::CloneCall{args,..}) if args.first()==Some(&src)) || self.linking && matches!(self.code.last(),Some(I::Call{dst,..}) if *dst==src)
                 || self.code.iter().rev().skip_while(|i|matches!(i,I::Clear{..})).next()
                     .is_some_and(|i|matches!(i,I::MethodCall{dst,..}|I::MethodNamedCall{dst,..} if *dst==src)))
@@ -1724,12 +1774,29 @@ impl<'a> Parser<'a> {
     fn static_call(&mut self, name: &'a [u8], depth: usize, site: usize) -> Result<usize, CompileError> {
         self.depth(depth)?;
         let token = self.take();
+        if self.php_diagnostics && self.linking && name.eq_ignore_ascii_case(b"Closure") && matches!(token.k,K::Name(n) if n.eq_ignore_ascii_case(b"bind")){
+            self.expect(K::Lp)?;
+            let src=self.expr(0,depth+1)?;
+            let closure=self.slot()?;
+            self.capture_argument(closure,src)?;
+            self.expect(K::Comma)?;
+            let args=self.positional_method_args(closure,2,depth)?;
+            if args.len()<2{return Err(self.error("missing closure receiver"))}
+            let dst=self.slot()?;
+            self.emit_at(I::BindClosure{dst,closure,object:args[1],scope:args.get(2).copied(),invoke:false},site,args.len())?;
+            for slot in args{self.emit(I::Clear{slot})?;}
+            return Ok(dst)
+        }
         let class = if self.linking && self.in_method && (name.eq_ignore_ascii_case(b"self")||name.eq_ignore_ascii_case(b"parent")||name.eq_ignore_ascii_case(b"static")){
             let scope=self.lexical_class.ok_or_else(||err(site,"class scope missing"))?;
             if name.eq_ignore_ascii_case(b"parent"){self.class_plans[scope].parent.ok_or_else(||err(site,"parent missing"))?}else{scope}
         }else{
-            self.class_plans.iter().position(|plan| plan.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| err(site, "unknown explicit static class"))?
+            if let Some(owner)=self.class_plans.iter().position(|plan|plan.name.eq_ignore_ascii_case(name)){owner}
+            else if self.linking && self.php_diagnostics && matches!(token.k,K::Name(_)) && self.cur().k!=K::Lp && !name.eq_ignore_ascii_case(b"self") && !name.eq_ignore_ascii_case(b"parent"){
+                let message=ByteString::from_slices(&[br#"Class ""#,name,br#"" not found"#],self.limits.string_bytes,self.limits.string_bytes).map_err(|_|err(site,"class name capacity"))?;
+                self.emit_at(I::StaticConstructorFault{message:Some(message)},site,0)?;
+                return self.constant(Value::Null)
+            }else{return Err(err(site,"unknown explicit static class"))}
         };
         let member = match token.k {
             K::Name(member) => member,
@@ -1990,7 +2057,28 @@ impl<'a> Parser<'a> {
             self.emit(I::ArraySet{array:dst,key:None,src})?;
             return Ok(dst)
         }
-        if name.eq_ignore_ascii_case(b"get_object_vars") && !self.in_method {
+        if name.eq_ignore_ascii_case(b"debug_print_backtrace"){
+            self.expect(K::Lp)?;
+            let args=self.bind_arguments(&[Some(b"options".as_slice()),Some(b"limit".as_slice())],0,None,d)?;
+            let dst=self.slot()?;
+            self.emit_at(I::PrintTrace{dst,options:args[0],limit:args[1]},site,args.iter().flatten().count())?;
+            return Ok(dst)
+        }
+        if name.eq_ignore_ascii_case(b"array_push"){
+            self.expect(K::Lp)?;
+            let array=self.named_slot()?;
+            let args=if self.eat(K::Comma){self.positional_method_args(array,MAX_ARGS-1,d)?}
+                else{self.expect(K::Rp)?;Vec::new()};
+            let dst=self.slot()?;
+            self.emit_at(I::ArrayCount{dst,array},site,args.len())?;
+            for &src in args.iter().skip(1){
+                self.emit_at(I::ArraySet{array,key:None,src},site,args.len())?;
+                self.emit(I::Clear{slot:src})?;
+            }
+            if args.len()>1{self.emit(I::ArrayCount{dst,array})?;}
+            return Ok(dst)
+        }
+        if name.eq_ignore_ascii_case(b"get_object_vars") {
             self.expect(K::Lp)?;
             let src=self.expr(0,d+1)?;
             self.eat(K::Comma);
@@ -2464,7 +2552,7 @@ impl<'a> Parser<'a> {
         crate::memory::reserve(&mut lines, self.closure_lines.len(), DEPTH)
             .map_err(|_| err(site, "Closure diagnostic lines capacity"))?;
         lines.extend_from_slice(&self.closure_lines);
-        Ok(ClosureIdentity { root, lines, lexical_class: self.closure_type_scope, bound_this })
+        Ok(ClosureIdentity { root, lines, lexical_class: self.closure_type_scope, bound_this, is_static:false,receiver:None,uses_this:false })
     }
 
     /// Anonymous function expressions have a distinct frame, lexical variables
@@ -2477,6 +2565,7 @@ impl<'a> Parser<'a> {
         let enclosing_method_body = self.method_body;
         let enclosing_class = self.lexical_class;
         let enclosing_this = self.closure_this;
+        let outer_optional=std::mem::take(&mut self.optional_receiver);
         let outer_type_scope = self.closure_type_scope;
         self.closure_type_scope = enclosing_class.or(outer_type_scope);
         let bind_this = !static_binding && (enclosing_method || enclosing_this);
@@ -2496,7 +2585,8 @@ impl<'a> Parser<'a> {
         let mut outer_slots = std::mem::take(&mut self.slots);
         let outer_sites = std::mem::take(&mut self.sites);
         let outer_return = self.return_type.take();
-        let identity = self.closure_identity(site, bind_this)?;
+        let mut identity = self.closure_identity(site, bind_this)?;
+        identity.is_static=static_binding;
         // A Closure cannot inherit loop or exception lexical regions from its
         // creator. Its frame is a new independent control-flow boundary.
         let outer_loops = std::mem::take(&mut self.loops);
@@ -2517,10 +2607,8 @@ impl<'a> Parser<'a> {
             self.expect(K::Lp)?;
             if !self.eat(K::Rp) {
                 loop {
-                    // A reference capture reuses the lexical cell of the
-                    // enclosing frame; the source must already have a slot.
-                    // Capturing an implicit/unbound name is deliberately not
-                    // enabled until its PHP warning and creation policy lands.
+                    // Reserve an undefined outer register. Creation reads it
+                    // by value (warning), or upgrades it to a null reference.
                     let by_reference = self.eat(K::Amp);
                     let token = self.take();
                     let K::Var(name) = token.k else { return Err(err(token.pos, "expected Closure capture")); };
@@ -2532,6 +2620,12 @@ impl<'a> Parser<'a> {
                         None if parent_arrow.is_some() => self.hoist_into_arrow_parent(
                             name, token.pos, &mut outer_vars, &mut outer_slots, &mut parent_arrow,
                         )?,
+                        None if self.php_diagnostics && outer_slots<self.limits.slots=>{
+                            crate::memory::reserve(&mut outer_vars,1,self.limits.slots).map_err(|_|err(token.pos,"Closure capture capacity"))?;
+                            outer_vars.push((name,outer_slots));
+                            outer_slots+=1;
+                            outer_slots-1
+                        }
                         None => return Err(err(token.pos, "Closure capture requires a lexical variable")),
                     };
                     if captures.len() >= MAX_ARGS { return Err(err(token.pos, "Closure capture capacity")); }
@@ -2548,14 +2642,25 @@ impl<'a> Parser<'a> {
         self.closure_return_contract()?;
         self.lexical_class = None;
         let outer_labels=std::mem::take(&mut self.labels);
+        let start=self.at;
+        // For an unbound lambda the receiver slot may be supplied later by
+        // bindTo or call. It is never an alias of the creating frame.
+        if !static_binding && !bind_this && self.linking && self.php_diagnostics &&
+           self.ts.windows(2).any(|w|matches!((w[0].k,w[1].k),(K::Member,K::Name(n)) if n.eq_ignore_ascii_case(b"bindTo")||n.eq_ignore_ascii_case(b"call"))||matches!((w[0].k,w[1].k),(K::Scope,K::Name(n)) if n.eq_ignore_ascii_case(b"bind"))){
+            self.closure_this=true;
+            self.variable(b"this")?;
+            self.optional_receiver=true;
+        }
         self.block(depth + 1)?;
+        identity.receiver=self.vars.iter().find(|(n,_)|*n==b"this").map(|v|v.1);
+        identity.uses_this=self.ts[start..self.at].iter().any(|t|t.k==K::Var(b"this"));
         self.resolve_labels()?;self.labels=outer_labels;
         let end = self.ts[self.at - 1].pos;
         self.emit_return(None, end)?;
         let extra = temporary_lifetime::lower_all(&mut self.code, self.slots,
             &self.vars, self.limits.instructions - self.emitted, site, &mut self.sites)?;
         self.emitted += extra;
-        if bind_this {
+        if identity.receiver.is_some() {
             let receiver = self.vars.iter().find(|(name, _)| *name == b"this")
                 .map(|(_, slot)| *slot).ok_or_else(|| err(site, "missing Closure receiver"))?;
             if !temporary_lifetime::immutable_receiver(&self.code, receiver) {
@@ -2571,6 +2676,7 @@ impl<'a> Parser<'a> {
         self.method_body = enclosing_method_body;
         self.lexical_class = enclosing_class;
         self.closure_this = enclosing_this;
+        self.optional_receiver=outer_optional;
         let return_type = self.return_type.take();
         self.return_type = outer_return;
         self.closure_type_scope = outer_type_scope;
@@ -2603,6 +2709,7 @@ impl<'a> Parser<'a> {
         let enclosing_method_body = self.method_body;
         let enclosing_class = self.lexical_class;
         let enclosing_this = self.closure_this;
+        let outer_optional=std::mem::take(&mut self.optional_receiver);
         let outer_type_scope = self.closure_type_scope;
         self.closure_type_scope = enclosing_class.or(outer_type_scope);
         let bind_this = !static_binding && (enclosing_method || enclosing_this);
@@ -2616,7 +2723,8 @@ impl<'a> Parser<'a> {
         let mut outer_slots = std::mem::take(&mut self.slots);
         let outer_sites = std::mem::take(&mut self.sites);
         let outer_return = self.return_type.take();
-        let identity = self.closure_identity(site, bind_this)?;
+        let mut identity = self.closure_identity(site, bind_this)?;
+        identity.is_static=static_binding;
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_protected = std::mem::replace(&mut self.protected_depth, 0);
         let outer_finally = std::mem::replace(&mut self.finally_depth, 0);
@@ -2650,9 +2758,11 @@ impl<'a> Parser<'a> {
         });
         // A method-bound arrow carries its receiver even if its immediate
         // expression only creates another closure which uses that receiver.
-        if bind_this { self.variable(b"this")?; }
+        if bind_this { identity.receiver=Some(self.variable(b"this")?); }
+        let expression_start=self.at;
         let before = self.code.len();
         let result = self.expr(0,depth+1)?;
+        identity.uses_this=self.ts[expression_start..self.at].iter().any(|t|t.k==K::Var(b"this"));
         if self.return_type.as_ref().is_some_and(|contract| return_types::is_builtin(contract, Builtin::Void)) {
             let literal_null = matches!(&self.code[before..], [I::Const { value: Value::Null, .. }]);
             let hint = if literal_null { b" (did you mean \"return;\" instead of \"return null;\"?)".as_slice() } else { b"" };
@@ -2696,6 +2806,7 @@ impl<'a> Parser<'a> {
         self.method_body = enclosing_method_body;
         self.lexical_class = enclosing_class;
         self.closure_this = enclosing_this;
+        self.optional_receiver=outer_optional;
         let return_type = self.return_type.take();
         self.return_type = outer_return;
         self.closure_type_scope = outer_type_scope;
@@ -3682,7 +3793,7 @@ fn compile_source(
     let mut notices=Vec::new();
     compile_inner(source, path, limits, false, false, php_diagnostics, &mut declaration,&mut notices).map_err(|mut error| {
         if php_diagnostics && declaration.is_none() {
-            if let Some((offset, diagnostic)) = diagnostics::inspect(source, &error) {
+            if let Some((offset, diagnostic)) = diagnostics::inspect_file(source, &error,path) {
                 error.offset=offset;
                 declaration=Some(diagnostic);
             }
@@ -3712,7 +3823,7 @@ fn compile_inner(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_pat
         "catch variable outside closed scalar method domain"|"static or abstract constructor unsupported"|"unsupported token"|"method receiver outside immutable this domain"|"unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
         "unknown static instance method"|"expected untyped public property"|"expected supported expression"|"unexpected token"|"unknown function"|
         "special variable unsupported"|"unsupported variable name"|"expected user class name"|"magic method unsupported"|"interface must be declared before use"|"parent must be a preceding user class"|
-        "static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
+        "default must be a supported scalar constant expression"|"static expression not supported"|"static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
         return result;
     }
     // A PHP diagnostic takes precedence over any extended grammar. Speculative
@@ -3814,6 +3925,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         normalized.extend(names.iter().map(|name| name.token()));
         normalized
     } else { raw };
+    let ts=if linking && php_diagnostics{link::late_defaults(ts)?}else{ts};
     let mut class_plans=classes::plans(&ts,linking,php_diagnostics,declaration,notices)?;
     for plan in &mut class_plans {plan.dynamic=attributes.dynamic.contains(&ts[plan.declaration].pos);}
     attributes.validate(&ts,&class_plans,&anonymous,declaration)?;
@@ -3827,7 +3939,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         }
     }
     let has_word_logic=ts.iter().any(|t|matches!(t.k,K::WordAnd|K::WordOr|K::WordXor));
-    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
+    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,optional_receiver:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
     if linking {p.plan_globals()?;p.plan_statics()?;p.plan_request()?;}
     if linking && p.ts.windows(2).any(|pair|pair[1].k==K::Lp && matches!(pair[0].k,K::Name(n) if
         [b"set_error_handler".as_slice(), b"restore_error_handler", b"trigger_error", b"user_error"].iter().any(|s|n.eq_ignore_ascii_case(s)))) {

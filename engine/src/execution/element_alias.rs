@@ -207,6 +207,7 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
             I::ArrayUnset{array,key}=>{array_slot(states,*array)?;scalar_slot(states,*key)?;},
             I::ArrayCount{dst,array}=>{if at(states,*array)?!=N{array_slot(states,*array)?;}store(states,*dst,S)?;},
             I::Binary{dst,left,right,..}|I::IntDiv{dst,left,right}=>{scalar_slot(states,*left)?;scalar_slot(states,*right)?;store(states,*dst,S)?;},
+            I::Cast{kind:super::CastKind::Array|super::CastKind::Object,..}=>return Err(Error::InvalidProgram),
             I::Unary{dst,src,..}|I::Cast{dst,src,..}|I::Truth{dst,src,..}|I::ErrorReporting{dst,src}|I::StringLength{dst,src}|I::Bin2Hex{dst,src}=>{scalar_slot(states,*src)?;store(states,*dst,S)?;},
             I::PrintR{dst,src,return_flag}=>{
                 // The native renderer only borrows already verified values.
@@ -221,6 +222,7 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
                 // existing store proof forbids changing a table cell to one.
                 store(states,*dst,S)?;
             },
+            I::TypeInspect{op:super::TypeOperation::ClassVars|super::TypeOperation::Keys|super::TypeOperation::Values|super::TypeOperation::FirstValue,..}=>return Err(Error::InvalidProgram),
             I::TypeInspect{dst,src,..}=>{
                 // Read any already admitted scalar or table shape, without
                 // duplicating ownership or changing a reference-cell class.

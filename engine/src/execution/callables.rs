@@ -198,6 +198,9 @@ pub(super) fn resolve(
                 return Err(Error::UnsupportedOperands);
             };
             match owner {
+                Value::Object(id) if method.as_bytes().eq_ignore_ascii_case(b"__invoke") && heap.closure_function(*id)?.is_some()=>Ok(Target{
+                    function:heap.closure_function(*id)?.ok_or(Error::InvalidProgram)?, receiver:None,method:false,closure:Some(*id)
+                }),
                 Value::Object(id) => match object_method(*id,method.as_bytes(),heap,classes,source,scope,ancestors,limits) {
                     Err(Error::UnsupportedOperands)=>{
                         let owner=trace::object_name(heap,*id,Some(source.layout),classes)?;

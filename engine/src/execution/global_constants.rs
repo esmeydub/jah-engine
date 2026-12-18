@@ -79,6 +79,15 @@ fn builtin(name: &[u8]) -> Option<Builtin> {
         else if name.eq_ignore_ascii_case(b"null") { Value::Null }
         else {
             let integer = match name {
+                b"INF"=>return Some(Builtin::Value(Value::Float(f64::INFINITY))),
+                b"NAN"=>return Some(Builtin::Value(Value::Float(f64::NAN))),
+                b"M_PI"=>return Some(Builtin::Value(Value::Float(std::f64::consts::PI))),
+                b"PHP_FLOAT_MAX"=>return Some(Builtin::Value(Value::Float(f64::MAX))),
+                b"PHP_FLOAT_MIN"=>return Some(Builtin::Value(Value::Float(f64::MIN_POSITIVE))),
+                b"PHP_FLOAT_EPSILON"=>return Some(Builtin::Value(Value::Float(f64::EPSILON))),
+                b"PHP_FLOAT_DIG"=>i64::from(f64::DIGITS),
+                b"DEBUG_BACKTRACE_IGNORE_ARGS"=>2,
+                b"DEBUG_BACKTRACE_PROVIDE_OBJECT"=>1,
                 b"PHP_INT_MIN" => i64::MIN,
                 b"PHP_INT_MAX" => i64::MAX,
                 b"PHP_INT_SIZE" => i64::BITS as i64 / 8,

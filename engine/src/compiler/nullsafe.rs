@@ -40,6 +40,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let k = self.cur().k;
+            if self.php_diagnostics && self.linking && k==K::Scope && self.ts.get(self.at+1).is_some_and(|t|t.k==K::Class){
+                let site=self.take().pos;
+                self.take();
+                let dst=self.slot()?;
+                self.emit_at(I::TypeInspect{dst,src:receiver,op:crate::execution::TypeOperation::ClassOf},site,0)?;
+                receiver=dst;
+                last=AccessKind::Method;
+                continue
+            }
             if self.linking && !isset && matches!(k,K::Scope|K::Member) &&
                 self.class_plans.iter().any(|c|c.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__call")||m.name.eq_ignore_ascii_case(b"__callStatic"))) {
                 let head=self.ts.get(self.at+1).map(|t|t.k);
@@ -91,8 +100,7 @@ impl<'a> Parser<'a> {
             }
             if !matches!(k, K::Member | K::NullsafeMember) { break; }
             let site = self.take().pos;
-            let name = self.property_name()?;
-            let method = self.cur().k == K::Lp;
+            let computed=self.php_diagnostics && !isset && matches!(self.cur().k,K::Var(_)|K::Lb);
             // Keep the pre-existing receiver invariant of instance bodies.
             // $this cannot be null; testing it would expose a reserved slot.
             let this_receiver = self.in_method && receiver == 0;
@@ -102,6 +110,31 @@ impl<'a> Parser<'a> {
                 let branch = self.emit(I::JumpIfFalse { src: test, target: 0 })?;
                 Some((pc, branch, self.vars.iter().any(|(_,slot)| *slot == receiver)))
             } else { None };
+            let method;
+            if computed{
+                let object=self.slot()?;
+                self.emit(I::Copy{dst:object,src:receiver})?;
+                let key=if self.eat(K::Lb){
+                    let src=self.expr(0,depth+1)?;
+                    self.expect(K::Rb)?;
+                    src
+                }else{self.named_slot()?};
+                method=self.cur().k==K::Lp;
+                if method{
+                    let callback=self.slot()?;
+                    self.emit(I::ArrayNew{dst:callback})?;
+                    self.emit(I::ArraySet{array:callback,key:None,src:object})?;
+                    self.emit(I::ArraySet{array:callback,key:None,src:key})?;
+                    receiver=self.dynamic_function_call(callback,depth+1,site)?;
+                    last=AccessKind::Method;
+                }else{
+                    receiver=self.slot()?;
+                    self.emit_at(I::ComputedRead{dst:receiver,object,key},site,0)?;
+                    last=AccessKind::Property;
+                }
+            }else{
+            let name=self.property_name()?;
+            method=self.cur().k==K::Lp;
             if method {
                 if isset && guard.is_none() && chain.guards.is_empty() {
                     return Err(self.error("ordinary method in isset outside nullsafe chain"));
@@ -113,6 +146,7 @@ impl<'a> Parser<'a> {
                 self.emit(I::PropertyGet { dst, object: receiver, name })?;
                 receiver = dst;
                 last = AccessKind::Property;
+            }
             }
             if let Some((pc, branch, named_receiver)) = guard {
                 crate::memory::reserve(&mut chain.guards, 1, self.limits.instructions)

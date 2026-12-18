@@ -111,6 +111,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], linking:bool, php_diagnostics:bool, dia
         match t.k {
             K::Lb=>depth+=1,
             K::Rb=>depth=depth.checked_sub(1).ok_or_else(||err(t.pos,"unbalanced class scope"))?,
+            K::Class if i>0 && token(i-1)==K::Scope=>{},
             K::Class|K::Interface=>{
                 let declaration=i;
                 let mut readonly_class=false;
