@@ -172,3 +172,78 @@ pub(super) fn render_at(output: &mut Vec<u8>, limit: usize, file: &[u8], line: u
     for part in fragments() { output.extend_from_slice(part); }
     Ok(())
 }
+
+// A suppressed operand may enter another function, whose local catch must
+// not undo suppression in the calling frame. Only restore an unchanged
+// fatal-only mask. A user call to error_reporting() may have replaced it.
+#[derive(Default)]
+pub(super) struct Suppression(Vec<(usize, Option<i32>)>);
+impl Suppression {
+    const FATAL: i32 = 1 | 4 | 16 | 64 | 256 | 4096;
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn enter<'a>(
+        &mut self,
+        depth: usize,
+        source: Option<super::trace::Source<'a>>,
+        current: &mut Option<super::trace::Source<'a>>,
+        warnings: &mut bool,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let old = current.and_then(|s| s.settings).map(|s| s.error_reporting);
+        crate::memory::reserve(&mut self.0, 1, limit)?;
+        self.0.push((depth, old));
+        let context = current.get_or_insert(source.ok_or(Error::InvalidProgram)?);
+        context
+            .settings
+            .get_or_insert(crate::ini::Settings::displayed())
+            .error_reporting &= Self::FATAL;
+        *warnings = false;
+        Ok(())
+    }
+
+    pub fn leave(
+        &mut self,
+        depth: usize,
+        current: &mut Option<super::trace::Source<'_>>,
+        warnings: &mut bool,
+    ) -> Result<(), Error> {
+        let (frame, old) = self.0.pop().ok_or(Error::InvalidProgram)?;
+        if frame != depth {
+            return Err(Error::InvalidProgram);
+        }
+        let settings = current
+            .as_mut()
+            .and_then(|s| s.settings.as_mut())
+            .ok_or(Error::InvalidProgram)?;
+        if settings.error_reporting & !Self::FATAL == 0 {
+            if let Some(mask) = old {
+                settings.error_reporting = mask
+            } else {
+                *current = None;
+                *warnings = false;
+                return Ok(());
+            }
+        }
+        *warnings = settings.displays(crate::ini::Settings::E_WARNING);
+        Ok(())
+    }
+
+    pub fn unwind(
+        &mut self,
+        depth: usize,
+        current: &mut Option<super::trace::Source<'_>>,
+        warnings: &mut bool,
+    ) -> Result<(), Error> {
+        while let Some(&(frame, _)) = self.0.last() {
+            if frame < depth {
+                break;
+            }
+            self.leave(frame, current, warnings)?;
+        }
+        Ok(())
+    }
+}

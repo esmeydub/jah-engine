@@ -111,7 +111,7 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
             for clause in catches {opt!(&clause.binding);}
             keys!(cleanup);
         },
-        I::Jump{..}|I::UnhandledMatch|I::StaticConstructorFault{..}|I::StaticCallArityFault|I::StaticMethodAccess{..}=>{},
+        I::Silence{..}|I::Jump{..}|I::UnhandledMatch|I::StaticConstructorFault{..}|I::StaticCallArityFault|I::StaticMethodAccess{..}=>{},
         I::ResolveStaticMethodName{target,name,..}=>{pin!(name);w!(target,0);},
         I::MatchFailure{subject}=>r!(subject),
         I::Terminate{src}|I::JumpIfFalse{src,..}|I::Return{src}|I::Emit{src}=>r!(src),

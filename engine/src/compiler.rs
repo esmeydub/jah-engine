@@ -90,7 +90,7 @@ impl Program {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum K<'a> { Eof, Cast(CastKind), BoolCast, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), FoldedName(&'a [u8]), AliasConflict(&'a [u8],bool,usize), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
+enum K<'a> { Eof, Cast(CastKind), BoolCast, Silence, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), FoldedName(&'a [u8]), AliasConflict(&'a [u8],bool,usize), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
     Try, Catch, Finally, Throw, NamespaceSeparator, If, Else, ElseIf, EndIf, EndWhile, EndFor, EndForeach, EndSwitch, Switch, Case, WordAnd, WordOr, WordXor, While, Do, For, Foreach, As, Unset, Break, Continue, Return, Echo, Print, Count, Lp, Rp, Lb, Rb, Ls, Rs, Arrow, Semi, Comma, Question, Coalesce, CoalesceAssign, Colon, Assign, Inc, Dec, Update(Op), Add, Sub, Mul, Pow, Div, Mod, Dot, Less, LessEq, Greater, GreaterEq, Eq, Ne, LooseEq, LooseNe, Spaceship, Not, BitNot, BitOr, BitXor, ShiftLeft, ShiftRight, And, Or }
 #[derive(Clone, Copy)]
 struct Token<'a> { k: K<'a>, pos: usize }
@@ -99,6 +99,11 @@ fn space(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\r' | b'\n') }
 fn ident(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' }
 fn special_variable(name: &[u8]) -> bool {
     [b"GLOBALS".as_slice(), b"_SERVER", b"_GET", b"_POST", b"_FILES", b"_COOKIE", b"_SESSION", b"_REQUEST", b"_ENV", b"argc", b"argv", b"http_response_header"].contains(&name)
+}
+// Only canonical nonnegative integers have the original token as their string key.
+fn decimal_variable(key:&[u8])->bool{
+    !key.is_empty() && (key.len()==1||key[0]!=b'0') && key.iter().all(u8::is_ascii_digit) &&
+        std::str::from_utf8(key).is_ok_and(|s|s.parse::<i64>().is_ok())
 }
 fn ident_more(b: u8) -> bool { ident(b) || b.is_ascii_digit() }
 // Scan one digit group. Underscores must be strictly between valid digits.
@@ -213,6 +218,18 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
         }
         let k = if (inspect||linking) && tail.starts_with(b"#["){i+=2;K::Ls} else if c == b'(' {
             if let Some((k,end))=cast_token(s,i) {i=end;k} else {i+=1;K::Lp}
+        } else if linking && tail.starts_with(b"${") {
+            let end=tail.iter().position(|&c|c==b'}').ok_or_else(||err(pos,"unterminated variable"))?;
+            let key=&tail[2..end];
+            let name=if key.eq_ignore_ascii_case(b"true"){b"1".as_slice()}
+                else if key.eq_ignore_ascii_case(b"false")||key.eq_ignore_ascii_case(b"null"){b"".as_slice()}
+                else if decimal_variable(key){key}
+                else if key.len()>=2 && matches!(key[0],39|34) && key[0]==key[key.len()-1] && key[1..key.len()-1].iter().copied().all(ident_more){
+                    &key[1..key.len()-1]
+                }else{return Err(err(pos,"unsupported variable name"))};
+            if special_variable(name){return Err(err(pos,"special variable unsupported"))}
+            i+=end+1;
+            K::Var(name)
         } else if c == b'$' {
             i += 1; let start = i;
             if !s.get(i).is_some_and(|&b| ident(b)) { return Err(err(pos,"unsupported variable name")); }
@@ -350,7 +367,7 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
         else {
             if [b"==".as_slice(), b"!=", b"<=>", b"<<", b">>", b"..."].iter().any(|p| tail.starts_with(p)) { return Err(err(pos,"unsupported operator")); }
             i += 1;
-            match c { b'('=>K::Lp,b')'=>K::Rp,b'{'=>K::Lb,b'}'=>K::Rb,b'['=>K::Ls,b']'=>K::Rs,b';'=>K::Semi,b','=>K::Comma,b'?'=>K::Question,b':'=>K::Colon,b'='=>K::Assign,b'+'=>K::Add,b'-'=>K::Sub,b'*'=>K::Mul,b'/'=>K::Div,b'%'=>K::Mod,b'.'=>K::Dot,b'<'=>K::Less,b'>'=>K::Greater,b'!'=>K::Not,b'&'=>K::Amp,b'|'=>K::BitOr,b'^'=>K::BitXor,b'~'=>K::BitNot,b'\\'=>K::NamespaceSeparator,_=>return Err(err(pos,"unsupported token")) }
+            match c { b'@' if linking=>K::Silence,b'('=>K::Lp,b')'=>K::Rp,b'{'=>K::Lb,b'}'=>K::Rb,b'['=>K::Ls,b']'=>K::Rs,b';'=>K::Semi,b','=>K::Comma,b'?'=>K::Question,b':'=>K::Colon,b'='=>K::Assign,b'+'=>K::Add,b'-'=>K::Sub,b'*'=>K::Mul,b'/'=>K::Div,b'%'=>K::Mod,b'.'=>K::Dot,b'<'=>K::Less,b'>'=>K::Greater,b'!'=>K::Not,b'&'=>K::Amp,b'|'=>K::BitOr,b'^'=>K::BitXor,b'~'=>K::BitNot,b'\\'=>K::NamespaceSeparator,_=>return Err(err(pos,"unsupported token")) }
         };
         push_token(&mut ts, k, pos)?;
         // Payload bytes need not be PHP or UTF-8. Recognise only the full
@@ -378,7 +395,7 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
     Ok((ts, docs))
 }
 struct LoopContext { protected_depth: usize, finally_depth: usize, head: usize, breaks: Vec<usize>, cleanup: Option<(usize,usize)>, is_switch: bool, switch_temp: Option<usize> }
-struct Symbol<'a> { closure_variadic: bool, closure_identity: Option<ClosureIdentity>, parameter_defaults: Vec<Value>, return_type: Option<ReturnType>, name: &'a [u8], source_name: &'a [u8], sites: Vec<Site>, class: Option<usize>, function: Option<Function>, variables: Vec<(&'a [u8],usize)> }
+struct Symbol<'a> { declaration_line:u32, closure_variadic: bool, closure_identity: Option<ClosureIdentity>, parameter_defaults: Vec<Value>, return_type: Option<ReturnType>, name: &'a [u8], source_name: &'a [u8], sites: Vec<Site>, class: Option<usize>, function: Option<Function>, variables: Vec<(&'a [u8],usize)> }
 fn string_comparison_options(name: &[u8]) -> Option<(bool, bool)> {
     const COMPARISONS: [(&[u8], bool, bool); 4] = [
         (b"strcmp", false, false),
@@ -518,7 +535,17 @@ impl<'a> Parser<'a> {
         self.vars.iter().any(|(name, index)| *name == b"this" && *index == slot)
     }
     fn variable(&mut self,n:&'a [u8]) -> Result<usize,CompileError> {
-        if n==b"this" && !self.in_method && !self.closure_this {return Err(self.error("special variable unsupported"));}
+        if n==b"this" && !self.in_method && !self.closure_this {
+            if !self.php_diagnostics || !self.linking{return Err(self.error("special variable unsupported"));}
+            if matches!(self.cur().k,K::Assign|K::Update(_)|K::Inc|K::Dec|K::CoalesceAssign){return Err(self.error("cannot modify this"))}
+            let quiet=self.at>=3 && self.ts[self.at-2].k==K::Lp && matches!(self.ts[self.at-3].k,K::Isset|K::Empty);
+            if !quiet && self.cur().k!=K::Coalesce{
+                let message=ByteString::from_bytes(b"Using $this when not in object context",self.limits.string_bytes).map_err(|_|self.error("message capacity"))?;
+                self.emit_at(I::StaticConstructorFault{message:Some(message)},self.ts[self.at.saturating_sub(1)].pos,0)?;
+                return self.slot();
+            }
+            return self.constant(Value::Null);
+        }
         if let Some((_,s))=self.vars.iter().find(|(name,_)| *name==n) { return Ok(*s); }
         // Only an arrow expression has implicit lexical capture. Ordinary
         // functions and explicit-use Closures continue to own their own CVs.
@@ -724,6 +751,15 @@ impl<'a> Parser<'a> {
         let v=match t.k {
             K::Cast(kind)=>{let src=self.expr(70,d+1)?;let dst=self.slot()?;self.emit(I::Cast{dst,kind,src})?;return Ok(dst);},
             K::BoolCast=>{let src=self.expr(70,d+1)?;let dst=self.slot()?;self.emit(I::Truth{dst,src,negate:false})?;return Ok(dst);},
+            K::Silence=>{
+                self.emit_at(I::Silence{begin:true},t.pos,0)?;
+                let src=self.expr(70,d+1)?;
+                // A plain variable otherwise stays unread until its consumer.
+                let dst=self.slot()?;
+                self.emit_at(I::Copy{dst,src},t.pos,0)?;
+                self.emit_at(I::Silence{begin:false},t.pos,0)?;
+                return Ok(dst)
+            },
             K::Not=>{let src=self.expr(60,d+1)?;let dst=self.slot()?;self.emit(I::Truth{dst,src,negate:true})?;return Ok(dst);},
             K::Var(n)=>{
                 let target=self.variable(n)?;
@@ -1187,7 +1223,7 @@ impl<'a> Parser<'a> {
     fn symbol_in(&mut self,name:&'a [u8],class:Option<usize>)->Result<usize,CompileError>{
         if let Some(i)=self.symbols.iter().position(|s|s.class==class&&s.name.eq_ignore_ascii_case(name)){return Ok(i);}
         crate::memory::reserve(&mut self.symbols,1,MAX_FUNCTIONS).map_err(|_|self.error("function capacity"))?;
-        let i=self.symbols.len(); self.symbols.push(Symbol{closure_variadic:false,closure_identity:None,parameter_defaults:Vec::new(),return_type:None,name,source_name:name,sites:Vec::new(),class,function:None,variables:Vec::new()}); Ok(i)
+        let i=self.symbols.len(); self.symbols.push(Symbol{declaration_line:0,closure_variadic:false,closure_identity:None,parameter_defaults:Vec::new(),return_type:None,name,source_name:name,sites:Vec::new(),class,function:None,variables:Vec::new()}); Ok(i)
     }
     fn new_object(&mut self, depth: usize) -> Result<usize, CompileError> {
         let global = self.eat(K::NamespaceSeparator);
@@ -1328,8 +1364,7 @@ impl<'a> Parser<'a> {
             !(self.linking && self.class_plans.len()==1 && matches!(self.class_plans[0].name,b"Deprecated"|b"Fiber")) {
             return Err(self.error("direct constructor call unsupported"));
         }
-        // Static dispatch through an object has no VM representation. A static
-        // homonym of a private instance method must not accidentally resolve to
+        // A static homonym of a private instance method must not accidentally resolve to
         // the old inherited instance descriptor. Receiver types are not inferred
         // here, so keep this object-call name outside the module's domain.
         let static_private_homonym = self.class_plans.iter().any(|plan| {
@@ -1353,6 +1388,20 @@ impl<'a> Parser<'a> {
         let throwable_method = execution::classes::ThrowableMethod::named(name).is_some();
         let first = matches.next();
         if first.is_none() && !throwable_method {
+            // A public static method can be reached through an object. Use
+            // the runtime callable resolver so the receiver selects the class.
+            if self.linking && self.php_diagnostics && self.class_plans.iter().any(|plan|
+                plan.methods.iter().any(|m|m.is_static && !m.is_abstract &&
+                    m.visibility==execution::class_authority::Visibility::Public && m.name.eq_ignore_ascii_case(name))){
+                let target=self.slot()?;
+                let member=self.constant(Value::Bytes(self.class_identifier(name,false)?))?;
+                self.emit(I::ArrayNew{dst:target})?;
+                self.emit(I::ArraySet{array:target,key:None,src:receiver})?;
+                self.emit(I::ArraySet{array:target,key:None,src:member})?;
+                let dst=self.dynamic_function_call(target,d+1,site)?;
+                self.emit(I::Clear{slot:target})?;
+                return Ok(dst)
+            }
             if self.linking && self.class_plans.iter().any(|p|p.methods.iter().any(|m|m.name.eq_ignore_ascii_case(b"__call") && !m.is_static && m.params==2)){
                 return self.missing_method(receiver,name,site,d);
             }
@@ -2533,7 +2582,7 @@ impl<'a> Parser<'a> {
             .map_err(|_| err(site, "Closure function capacity"))?;
         let function = self.symbols.len();
         self.symbols.push(Symbol {
-            name: b"{closure}", source_name: b"{closure}", class: None,
+            declaration_line:self.line(site),name: b"{closure}", source_name: b"{closure}", class: None,
             function: Some(Function { code, slots, params, ref_mask: 0 }),
             variables, sites, parameter_defaults, return_type, closure_variadic, closure_identity: Some(identity),
         });
@@ -2658,7 +2707,7 @@ impl<'a> Parser<'a> {
             .map_err(|_|err(site,"arrow function capacity"))?;
         let function = self.symbols.len();
         self.symbols.push(Symbol {
-            name:b"{closure}",source_name:b"{closure}",class:None,
+            declaration_line:self.line(site),name:b"{closure}",source_name:b"{closure}",class:None,
             function:Some(Function {code,slots,params,ref_mask:0}),
             variables,sites,parameter_defaults,return_type,closure_variadic,closure_identity:Some(identity),
         });
@@ -2673,6 +2722,7 @@ impl<'a> Parser<'a> {
         self.expect(K::Function)?; let t=self.take();
         let K::Name(name)=t.k else{return Err(err(t.pos,"expected supported function name"));};
         let id=self.symbol_in(name,class)?;
+        self.symbols[id].declaration_line=self.line(declaration_pos);
         if self.symbols[id].function.is_some(){return Err(err(t.pos,"duplicate function"));}
         let method_index = if let Some(class) = class {
             Some(self.class_plans[class].methods.iter().position(|method| method.name.eq_ignore_ascii_case(name))
@@ -3346,7 +3396,7 @@ impl<'a> Parser<'a> {
             },
             K::Name(_) | K::NameLiteral(_) | K::ConstantName(_, _) | K::Match
                 | K::Array | K::List | K::Print | K::Throw | K::New | K::Ls | K::Lp | K::Num(_) | K::Str(_, _) | K::Interpolated(_, _, _)
-                | K::True | K::False | K::Null | K::Not | K::Isset | K::Empty | K::Count
+                | K::True | K::False | K::Null | K::Not | K::Silence | K::Isset | K::Empty | K::Count
                 | K::Cast(_) | K::BoolCast | K::Add | K::Sub | K::BitNot => true,
             _ => false,
         };
@@ -3661,7 +3711,7 @@ fn compile_inner(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_pat
     if declaration.is_some() || source.len()>32768 || !matches!(error.message,
         "catch variable outside closed scalar method domain"|"static or abstract constructor unsupported"|"unsupported token"|"method receiver outside immutable this domain"|"unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
         "unknown static instance method"|"expected untyped public property"|"expected supported expression"|"unexpected token"|"unknown function"|
-        "special variable unsupported"|"expected user class name"|"magic method unsupported"|"parent must be a preceding user class"|
+        "special variable unsupported"|"unsupported variable name"|"expected user class name"|"magic method unsupported"|"interface must be declared before use"|"parent must be a preceding user class"|
         "static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
         return result;
     }
@@ -3890,7 +3940,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
                 .map_err(|_|err(pos,"callable formal-name capacity"))?);
         }
         let variables = if php_diagnostics || symbol.closure_identity.is_some() || p.handlers.is_some() { diagnostic_variables(&symbol.variables, pos)? } else { Vec::new() };
-        bodies.push(Body { closure_identity: symbol.closure_identity, parameter_names, parameter_defaults: symbol.parameter_defaults, return_type: symbol.return_type, name, class: symbol.class, is_static, sites: symbol.sites, variadic: variadic_functions[id], params: function.params, variables });
+        bodies.push(Body { declaration_line:symbol.declaration_line,closure_identity: symbol.closure_identity, parameter_names, parameter_defaults: symbol.parameter_defaults, return_type: symbol.return_type, name, class: symbol.class, is_static, sites: symbol.sites, variadic: variadic_functions[id], params: function.params, variables });
         functions.push(function);
         function_variables.push(symbol.variables);
     }

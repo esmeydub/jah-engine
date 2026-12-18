@@ -386,7 +386,7 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
         I::ArrayGet{dst,array,key} if linked && *dst!=0 && *array!=0 && *key!=0=>Ok(()),
         I::ArrayCount{dst,array} if linked && *dst!=0 && *array!=0=>Ok(()),
         I::VerifyParameter { by_ref: true, .. } => Err(Error::InvalidProgram),
-        I::Const{..}|I::Copy{..}|I::MoveTemporary{..}|I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::GetClass{..}|I::TypeInspect{..}|I::InstanceOf{..}|I::Interpolate{..}|I::Jump{..}|I::JumpIfFalse{..}|I::VerifyParameter{..}|I::VerifyGeneralParameter{..}|I::VerifyReturn{..}|I::Terminate{..}|I::Return{..}|I::Emit{..}|I::VarDump{..}|I::PrintR{..}|I::Clear{..}|I::UnhandledMatch|I::MatchFailure{..}|I::Call{..}|I::DynamicCall{..}|I::DynamicArrayCall{..}=>{
+        I::Const{..}|I::Copy{..}|I::MoveTemporary{..}|I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::Silence{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::GetClass{..}|I::TypeInspect{..}|I::InstanceOf{..}|I::Interpolate{..}|I::Jump{..}|I::JumpIfFalse{..}|I::VerifyParameter{..}|I::VerifyGeneralParameter{..}|I::VerifyReturn{..}|I::Terminate{..}|I::Return{..}|I::Emit{..}|I::VarDump{..}|I::PrintR{..}|I::Clear{..}|I::UnhandledMatch|I::MatchFailure{..}|I::Call{..}|I::DynamicCall{..}|I::DynamicArrayCall{..}=>{
             if let I::Call{function,..}=i {
                 if functions.get(*function).ok_or(Error::InvalidFunction)?.ref_mask!=0{return Err(Error::InvalidProgram);}
             }

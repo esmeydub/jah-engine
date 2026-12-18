@@ -29,6 +29,7 @@ pub(crate) struct ClosureIdentity {
 
 #[derive(Debug)]
 pub(crate) struct Body {
+    pub(crate) declaration_line:u32,
     pub(crate) closure_identity: Option<ClosureIdentity>,
     pub name: ByteString,
     pub class: Option<usize>,

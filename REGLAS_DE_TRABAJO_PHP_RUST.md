@@ -30,4 +30,4 @@
 
 ## Validación fuera del laboratorio
 
-El manifiesto de R65 cubre el motor y sus pruebas. Los comandos de compilación y pruebas se encuentran en el [README](README.md). Para repetir la comparación PHPT y las mediciones de velocidad se necesitan además el catálogo fijado, el arnés y los binarios de referencia del laboratorio.
+El manifiesto de R66 cubre el motor y sus pruebas. Los comandos de compilación y pruebas se encuentran en el [README](README.md). Para repetir la comparación PHPT y las mediciones de velocidad se necesitan además el catálogo fijado, el arnés y los binarios de referencia del laboratorio.

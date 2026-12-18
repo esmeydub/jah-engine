@@ -70,3 +70,5 @@ mod r63_execution;
 mod r64_execution;
 #[path = "../tests/r65_execution.rs"]
 mod r65_execution;
+#[path = "../tests/r66_execution.rs"]
+mod r66_execution;

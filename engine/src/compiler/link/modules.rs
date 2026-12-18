@@ -77,12 +77,14 @@ pub(in crate::compiler) fn modules<'a>(
                 bind_at = None;
             }
             if t.k == Var(b"GLOBALS") {
-                let Str(key, _) = token(&ts, i + 2) else {
-                    return Err(fail());
+                let key=match token(&ts,i+2){
+                    Str(key,_)=>key,
+                    Num(key) if super::super::decimal_variable(key)=>key,
+                    _=>return Err(fail())
                 };
                 if token(&ts, i + 1) != Ls
                     || token(&ts, i + 3) != Rs
-                    || !crate::execution::classes::identifier(key)
+                    || !(crate::execution::classes::identifier(key)||super::super::decimal_variable(key))
                     || super::super::special_variable(key)
                     || key == b"this"
                 {
@@ -169,8 +171,16 @@ pub(in crate::compiler) fn modules<'a>(
 // parameters. Skip named calls, for which the public signature matters.
 fn extra_arguments<'a>(ts:Vec<Token<'a>>)->Result<Vec<Token<'a>>>{
     let reads=|t:&Token<'a>|[b"func_get_args".as_slice(),b"func_get_arg",b"func_num_args"].iter().any(|n|word(t.k,n));
-    if !ts.iter().any(reads) || ts.windows(2).any(|w|matches!(w[0].k,Name(_)) && w[1].k==Colon){return Ok(ts)}
+    if ts.windows(2).any(|w|matches!(w[0].k,Name(_)) && w[1].k==Colon){return Ok(ts)}
     let map=pairs(&ts)?;
+    let mut extra_calls=Vec::new();
+    for (i,w) in ts.windows(3).enumerate(){
+        if let Name(id)=w[0].k{
+            if w[1].k==Lp && w[2].k!=Rp && (i==0 || !matches!(ts[i-1].k,Function|Member|Scope|New|NullsafeMember)){
+                add(&mut extra_calls,id,MAX)?;
+            }
+        }
+    }
     let mut out=Vec::new();
     let mut i=0;
     while i<ts.len(){
@@ -181,7 +191,9 @@ fn extra_arguments<'a>(ts:Vec<Token<'a>>)->Result<Vec<Token<'a>>>{
         }
         if ts[i].k==Function && matches!(token(&ts,i+1),Name(_)) && token(&ts,i+2)==Lp && token(&ts,i+3)==Rp && token(&ts,i+4)==Lb {
             let body=&ts[i+5..map[i+4]];
-            if body.iter().any(reads) && !body.iter().any(|t|word(t.k,b"yield")||matches!(t.k,Function|Fn)){
+            let id=name(ts[i+1].k)?;
+            let extra_call=extra_calls.iter().any(|n|n.eq_ignore_ascii_case(id));
+            if (body.iter().any(reads)||extra_call) && !body.iter().any(|t|word(t.k,b"yield")||matches!(t.k,Function|Fn)){
                 extend(&mut out,&ts[i..i+3])?;
                 for k in [Ellipsis,Var(b"\0extra")]{add(&mut out,Token{k,pos:ts[i+3].pos},MAX)?}
                 i+=3;
@@ -465,6 +477,10 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
         ts.windows(2)
             .any(|w| w[0].k == Function && word(w[1].k, id))
     };
+    // The original pass composes string conversion and __call with property reads.
+    if !has(b"__toString") && !has(b"__call") && (has(b"offsetGet") || has(b"__get") || has(b"__set")) {
+        if let Some(lowered)=super::access::lower(&ts)?{return Ok(lowered)}
+    }
     let get = has(b"__get");
     let set = has(b"__set");
     let call = has(b"__call");
@@ -796,7 +812,7 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
                             used = true;
                             continue;
                         }
-                        if set && next == Assign && matches!(prev, Semi | Eof | Rb) {
+                        if set && next == Assign && matches!(prev, Semi | Eof | Rb | Silence) {
                             let end = (i + 4..ts.len())
                                 .find(|&j| ts[j].k == Semi)
                                 .ok_or_else(fail)?;

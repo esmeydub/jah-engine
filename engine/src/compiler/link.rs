@@ -1772,6 +1772,7 @@ impl Parser<'_> {
 
 mod generators;
 mod fibers;
+mod access;
 mod modules;
 mod storage;
 pub(super) use modules::modules;

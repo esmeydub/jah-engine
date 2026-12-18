@@ -198,6 +198,7 @@ pub enum Instruction {
     FrameArgs {dst:usize,index:Option<usize>,count:bool},
     AliasConflict {name:ByteString,interface:bool,line:u32},
     Deprecation {message:ByteString},
+    Silence {begin:bool},
     ErrorReporting {dst:usize,src:usize},
     StringLength { dst: usize, src: usize },
     StringRepeat { dst: usize, src: usize, times: usize },
@@ -444,6 +445,7 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
     let mut has_handlers = false;
     let mut has_finally = false;
     let mut last_parameter = None;
+    let mut silence_depth=0usize;
     for (pc, i) in program.iter().enumerate() { match i {
         Instruction::ElementPathAlias { dst,array,parent,key } | Instruction::ElementPathGet { dst,array,parent,key,.. } => {
             slot(*dst)?;slot(*array)?;slot(*parent)?;slot(*key)?;
@@ -659,6 +661,11 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
         Instruction::Deprecation{message}=>{
             if !linked || frame.is_none() || message.len()>limits.string_bytes{return Err(Error::InvalidProgram);}
         },
+        Instruction::Silence{begin}=>{
+            if !linked{return Err(Error::InvalidProgram)}
+            if *begin{silence_depth+=1}
+            else{silence_depth=silence_depth.checked_sub(1).ok_or(Error::InvalidProgram)?;}
+        },
         Instruction::ErrorReporting{dst,src} | Instruction::StringLength { dst, src } | Instruction::Bin2Hex { dst, src } => { slot(*dst)?; slot(*src)?; },
         Instruction::StringRepeat { dst, src, times } => {
             slot(*dst)?;
@@ -799,6 +806,7 @@ fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[
             if let Some(k)=key { slot(*k)?; if k==snapshot || k==cursor { return Err(Error::InvalidProgram); } }
         },
     }}
+    if silence_depth!=0{return Err(Error::InvalidProgram)}
     if has_handlers { exceptions::validate(program, slots)?; }
     Ok((element_domain, has_handlers, has_finally))
 }
@@ -1140,6 +1148,7 @@ fn execute_into<'a>(
     has_handlers|=request.start.is_some();
     if has_handlers && element_domain { return Err(Error::InvalidProgram); }
     if element_domain {let mut work=element_alias::MAX_ANALYSIS_WORK;let _=element_alias::validate_module_domain(program,count,None,functions,None,false,&mut work)?;}
+    let mut suppression=diagnostics::Suppression::default();
     let mut warning_source = source.filter(|source| source.settings.is_some());
     let compact = if functions.is_empty() {
         numeric::eligible(program)
@@ -1197,6 +1206,9 @@ fn execute_into<'a>(
     let mut active_method=false;
     let mut active_closure: Option<crate::ObjectId> = None;
     let mut suspended = Vec::new();
+    let mut show_warnings = warning_source.and_then(|source| source.settings)
+        .is_some_and(|settings| settings.displays(crate::ini::Settings::E_WARNING));
+
     macro_rules! complete_return {
         ($label:lifetime, $value:expr) => {{
             let result = $value;
@@ -1284,6 +1296,9 @@ fn execute_into<'a>(
                 heap: &mut heap, frame_storage: &mut frame_storage, next_gc: &mut next_gc,
                 gc_remaining: &mut gc_remaining, work: &mut exception_remaining,
             }.route(action, pc, resume_before)?;
+            if !suppression.is_empty() {
+                suppression.unwind(stack.len(),&mut warning_source,&mut show_warnings)?;
+            }
             reclaim_objects |= stack.len()<depth_before && method_allocations;
             match exit {
                 Exit::Next(target) => { pc = target; continue $label; },
@@ -1307,9 +1322,6 @@ fn execute_into<'a>(
 
     let mut empty_offset_value: Option<ByteString> = None;
     let mut offset_reads = string_offset::ReadCache::new();
-    let mut show_warnings = warning_source.and_then(|source| source.settings)
-        .is_some_and(|settings| settings.displays(crate::ini::Settings::E_WARNING));
-
     // Context is evaluated at the actual read, after any preceding operand effects.
     macro_rules! read_value {
         ($slot:expr) => {
@@ -2276,7 +2288,7 @@ fn execute_into<'a>(
                         for &arg in args.iter().skip(receiver.checked_sub(receiver_offset).ok_or(Error::InvalidProgram)?){values.push(read_value!(arg)?);}
                         let called=ByteString::from_slices(&[owner,sep,name],limits.string_bytes,limits.string_bytes)?;
                         let mut trace=trace::capture(ctx,trace::Active{body:trace_body,pc,slots:&slots},&stack,&heap,Some((called.as_bytes(),&values)),&mut trace_remaining)?;
-                        if let Some(site)=body.sites.first(){trace.line=site.line;}
+                        trace.line=body.declaration_line;
                         let class=ThrowableClass::ArgumentCountError;
                         route_exit!('dispatch,Action::Raise(Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:Some(trace)}),pc);
                     }
@@ -3436,6 +3448,13 @@ fn execute_into<'a>(
                     let at=caller.resume.wrapping_sub(1);
                     let line=if matches!(caller.code.get(at),Some(Instruction::RequestCall{..})){0}else{trace::site(context.layout,caller.trace_body,at).map_or(0,|s|s.line)};
                     diagnostics::render_at(output,output_limit,if line==0{b"Unknown"}else{context.file},line,b"\nDeprecated: ",&[message.as_bytes()])?;
+                }
+            },
+            Instruction::Silence{begin}=>{
+                if *begin{
+                    suppression.enter(stack.len(),source,&mut warning_source,&mut show_warnings,limits.instructions)?;
+                }else{
+                    suppression.leave(stack.len(),&mut warning_source,&mut show_warnings)?;
                 }
             },
             Instruction::ErrorReporting{dst,src}=>{
