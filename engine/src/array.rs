@@ -214,11 +214,14 @@ impl Storage {
 }
 
 #[derive(Debug)]
-pub struct PhpArray { inner: Rc<Storage> }
+// PHP's internal cursor belongs to this logical value. Moving it never
+// clones the table, and a by-value copy inherits an independent position.
+// len() denotes an invalid cursor until another element is appended.
+pub struct PhpArray { position: usize, inner: Rc<Storage> }
 impl PhpArray {
-    pub fn new(limit: usize) -> Self { Self { inner: Rc::new(Storage { repr: Repr::Packed(Vec::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
+    pub fn new(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Packed(Vec::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
     /// Experimental explicit representation; ordinary arrays retain the contiguous default.
-    pub fn new_segmented(limit: usize) -> Self { Self { inner: Rc::new(Storage { repr: Repr::Segmented(Segments::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
+    pub fn new_segmented(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Segmented(Segments::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
     /// Build a fresh packed table of integers with no identity edges.
     pub(crate) fn from_packed_integers(
         integers: impl ExactSizeIterator<Item = i64>, limit: usize, segmented: bool,
@@ -240,7 +243,7 @@ impl PhpArray {
             values.extend(integers.map(Value::Int));
             Repr::Packed(values)
         };
-        Ok(Self { inner: Rc::new(Storage { repr, next, limit, depth: 1, edges: 0, links: None }) })
+        Ok(Self { position: 0, inner: Rc::new(Storage { repr, next, limit, depth: 1, edges: 0, links: None }) })
     }
     /// Explicit preparation for known localized writes to shared versions.
     /// Mixed arrays are not eligible. Logical order, next key and identity edges are preserved.
@@ -272,12 +275,12 @@ impl PhpArray {
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn has_identity_edges(&self) -> bool { self.inner.edges != 0 }
     pub fn is_packed(&self) -> bool { matches!(&self.inner.repr, Repr::Packed(_) | Repr::Segmented(_)) }
-    pub fn share(&self) -> Self { Self { inner: Rc::clone(&self.inner) } }
+    pub fn share(&self) -> Self { Self { position: self.position, inner: Rc::clone(&self.inner) } }
     pub fn shares_storage(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) }
     pub(crate) fn table_identity(&self) -> TableIdentity<'_> { TableIdentity(self.inner.as_ref()) }
     /// A distinct top-level table; segmented blocks and child values remain shared.
     pub(crate) fn duplicate_table(&self) -> Result<Self, DataError> {
-        Ok(Self { inner: Rc::new(self.inner.try_share_contents()?) })
+        Ok(Self { position: self.position, inner: Rc::new(self.inner.try_share_contents()?) })
     }
     // Explicit registered-COW API only; no new checks on ordinary array writes.
     pub(crate) fn unique_table(&self) -> bool { Rc::strong_count(&self.inner) == 1 }
@@ -290,6 +293,8 @@ impl PhpArray {
     pub(crate) fn has_append_history(&self) -> bool { self.inner.next.is_some() }
 
     pub fn get(&self, key: &ArrayKey) -> Option<&Value> { self.inner.get(key) }
+    pub(crate) fn cursor(&self) -> usize { self.position }
+    pub(crate) fn seek(&mut self, position: usize) { self.position = position.min(self.len()); }
     pub(crate) fn value_at(&self, position: usize) -> Option<&Value> {
         match &self.inner.repr { Repr::Packed(v) => v.get(position), Repr::Segmented(v) => v.get(position), Repr::Mixed(m) => m.entries.get(position).map(|(_,v)|v) }
     }
@@ -398,12 +403,34 @@ impl PhpArray {
         self.write_key::<true>(key, value)?;
         Ok(n)
     }
+    // Unlike unset, popping the latest integer key may rewind the append cursor.
+    pub(crate) fn pop_last(&mut self)->Result<Value,DataError>{
+        let Some((key,_))=self.entry(self.len().wrapping_sub(1)) else{return Ok(Value::Null)};
+        let value=self.remove(&key)?.ok_or(DataError::InvalidValue)?;
+        self.position=0;
+        if let Some(i)=key.as_int(){
+            let inner=Rc::get_mut(&mut self.inner).ok_or(DataError::InvalidValue)?;
+            if inner.next==i.checked_add(1){inner.next=Some(i);}
+        }
+        Ok(value)
+    }
     pub fn remove(&mut self, key: &ArrayKey) -> Result<Option<Value>, DataError> {
-        if self.get(key).is_none() { return Ok(None); }
-        if let Some(inner) = Rc::get_mut(&mut self.inner) { return inner.remove(key); }
-        let mut next = self.inner.try_share_contents()?;
-        let old = next.remove(key)?;
-        self.inner = Rc::new(next);
+        let index = match &self.inner.repr {
+            Repr::Mixed(m) => m.index.get(key).copied(),
+            _ => key.as_int().and_then(|i| usize::try_from(i).ok()).filter(|&i| i < self.len()),
+        };
+        let Some(index) = index else { return Ok(None) };
+        let old = if let Some(inner) = Rc::get_mut(&mut self.inner) {
+            inner.remove(key)?
+        } else {
+            let mut next = self.inner.try_share_contents()?;
+            let old = next.remove(key)?;
+            self.inner = Rc::new(next);
+            old
+        };
+        // Entries are dense in logical order, even for mixed keys.
+        // Deleting the current entry advances to its former successor.
+        if index < self.position { self.position -= 1; }
         Ok(old)
     }
 }

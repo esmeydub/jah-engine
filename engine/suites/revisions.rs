@@ -76,3 +76,27 @@ mod r66_execution;
 mod r67_execution;
 #[path = "../tests/r68_execution.rs"]
 mod r68_execution;
+#[path = "../tests/r69_execution.rs"]
+mod r69_execution;
+#[path = "../tests/r70_execution.rs"]
+mod r70_execution;
+#[path = "../tests/r71_execution.rs"]
+mod r71_execution;
+#[path = "../tests/r72_execution.rs"]
+mod r72_execution;
+#[path = "../tests/r73_execution.rs"]
+mod r73_execution;
+#[path = "../tests/r74_execution.rs"]
+mod r74_execution;
+#[path = "../tests/r75_execution.rs"]
+mod r75_execution;
+#[path = "../tests/r76_execution.rs"]
+mod r76_execution;
+#[path = "../tests/r77_execution.rs"]
+mod r77_execution;
+#[path = "../tests/r78_execution.rs"]
+mod r78_execution;
+#[path = "../tests/r79_execution.rs"]
+mod r79_execution;
+#[path = "../tests/r80_execution.rs"]
+mod r80_execution;

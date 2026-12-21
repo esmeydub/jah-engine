@@ -2,7 +2,7 @@
 //! No borrowed bucket, root reference cell or persistent iterator heap object.
 //! By-value retains a real table owner; by-reference has only a cursor.
 //! A pre-execution proof restricts the region to scalar effects, reads of
-//! the root, and local control flow. The root's ordered entries cannot move.
+//! the root, local control flow and checked cursor-aware edits.
 use super::{I, Error, filled, charge_units, prepare, existing_reference, scalar};
 use crate::{ArrayKey, ByteString, Heap, PhpArray, Value};
 
@@ -64,6 +64,11 @@ pub(super) fn validate_regions(code:&[I],count:usize,params:usize,names:Option<&
     for (pc,i) in code.iter().enumerate(){
         let owner=region[pc];
         let own_start=match i{
+            I::LiveEdit{array,cursor,..}=>{
+                let start=owner.ok_or(Error::InvalidProgram)?;
+                if !matches!(code.get(start),Some(I::ForeachRefStart{array:a,cursor:c}) if a==array&&c==cursor){return Err(Error::InvalidProgram)}
+                Some(start)
+            },
             I::ForeachRefStart{..}|I::ForeachValueStart{..}=>{if owner.is_some(){return Err(Error::InvalidProgram);}Some(pc)},
             I::ForeachRefNext{..}|I::ForeachValueNext{..}=>{
                 let start=owner.ok_or(Error::InvalidProgram)?;
@@ -92,8 +97,10 @@ pub(super) fn validate_regions(code:&[I],count:usize,params:usize,names:Option<&
         if let Some(root)=root{
             // Both families keep their active root stable. Scalar writes
             // through R (including an element of the snapshot) remain legal.
-            // No additional array owners, structural edits or active calls.
+            // Only LiveEdit can publish structural edits or a COW snapshot.
             let allowed=match i{
+                I::LiveEdit{..}=>true,
+                I::VarDump{..}=>!touches_root,
                 I::ForeachRefNext{..}|I::ForeachRefEnd{..}|I::ForeachValueNext{..}|I::ForeachValueEnd{..}=>true,
                 I::ArrayGet{dst,array:_,key}|I::QuietArrayGet{dst,array:_,key}=>*dst!=root&&*key!=root,
                 I::ArrayCount{dst,..}|I::TypeInspect{dst,..}=>*dst!=root,
@@ -284,4 +291,16 @@ mod tests{
         let mut h=heap();let mut a=PhpArray::new(8);let id=h.reference_for(&Value::Int(1)).unwrap();a.set(ArrayKey::int(0),Value::Reference(id)).unwrap();
         let mut left=START_BASE+32;assert!(matches!(snapshot(&h,&a,&mut left),Err(Error::InvalidProgram)));assert_eq!(left,0);assert!(a.unique_table());assert_eq!(a.registered_link_layout(),(0,0));
     }
+}
+
+// Storage compacts on deletion. Only removing an already visited entry
+// shifts the next unread index. Charge the search before any mutation.
+pub(in crate::execution) fn before(a:&PhpArray,pos:usize,key:&ArrayKey,remaining:&mut usize)->Result<bool,Error>{
+    if pos>a.len(){return Err(Error::InvalidProgram)}
+    for i in 0..pos{
+        let (k,_)=a.entry(i).ok_or(Error::InvalidProgram)?;
+        charge_units(remaining,1+key_work(&k)?)?;
+        if k==*key{return Ok(true)}
+    }
+    Ok(false)
 }

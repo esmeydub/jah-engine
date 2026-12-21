@@ -2,7 +2,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub(crate) error_reporting: i32,
-    display_errors: bool,
+    pub(crate) display_errors: bool,
 }
 
 impl Settings {

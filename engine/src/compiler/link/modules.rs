@@ -144,13 +144,9 @@ pub(in crate::compiler) fn modules<'a>(
         add(&mut v, *ts.last().ok_or_else(fail)?, MAX)?;
         ts = v;
     }
-    if ts.iter().any(|t| {
-        word(t.k, b"class_alias")
-            || word(t.k, b"trait_exists")
-            || word(t.k, b"get_declared_traits")
-            || word(t.k, b"class_exists")
-            || word(t.k, b"interface_exists")
-    }) {
+    ts = super::autoload::lower(ts)?;
+    let deferred_registry = ts.iter().any(|t| t.k == Namespace);
+    if !deferred_registry && has_registry_operations(&ts) {
         ts = registry(&ts)?;
     }
     if ts.windows(2).any(|w| matches!(w[0].k,New|NamespaceSeparator)&&word(w[1].k,b"Deprecated")) &&
@@ -204,7 +200,11 @@ fn extra_arguments<'a>(ts:Vec<Token<'a>>)->Result<Vec<Token<'a>>>{
     }
     Ok(out)
 }
-fn registry<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
+pub(super) fn has_registry_operations(ts: &[Token<'_>]) -> bool {
+    ts.iter().any(|t| [b"class_alias".as_slice(), b"trait_exists", b"get_declared_traits",
+        b"class_exists", b"interface_exists"].iter().any(|n| word(t.k, n)))
+}
+pub(super) fn registry<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
     if ts.iter().any(|t| t.k == Namespace) {
         return Err(fail());
     }
@@ -227,7 +227,7 @@ fn registry<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
         {
             if word(t.k, b"class_alias") {
                 if level != 0
-                    || !matches!(previous, Eof | Rb | Semi)
+                    || !matches!(previous, Eof | Rb | Semi | NamespaceBoundary)
                     || token(ts, i + 3) != Comma
                     || token(ts, i + 5) != Rp
                     || token(ts, i + 6) != Semi
@@ -235,9 +235,16 @@ fn registry<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                 {
                     return Err(fail());
                 }
-                let (Str(from, _), Str(to, _)) = (token(ts, i + 2), token(ts, i + 4)) else {
+                let (Str(from_raw, from_kind), Str(to, to_kind)) = (token(ts, i + 2), token(ts, i + 4)) else {
                     return Err(fail());
                 };
+                let from_value = super::super::string_literal::decode(from_raw, from_kind, 32768, pos)?;
+                let from = from_value.as_bytes();
+                let from = from.strip_prefix(b"\\").unwrap_or(from);
+                // Rewritten operands borrow the declared spelling. An alias
+                // whose spelling needs decoding stays outside this domain.
+                let to_value = super::super::string_literal::decode(to, to_kind, 32768, pos)?;
+                if to_value.as_bytes() != to { return Err(fail()); }
                 let real = if from.eq_ignore_ascii_case(b"stdClass") {
                     b"stdClass".as_slice()
                 } else if let Some((_, real)) =
@@ -325,8 +332,13 @@ fn registry<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
             let traits = word(t.k, b"trait_exists");
             let interfaces = word(t.k, b"interface_exists");
             if (traits || interfaces || word(t.k, b"class_exists")) && token(ts, i + 3) == Rp {
+                let decoded;
                 let mut key = match token(ts, i + 2) {
-                    Str(s, _) if !s.contains(&b'\\') => s,
+                    Str(s, kind) => {
+                        decoded = super::super::string_literal::decode(s, kind, 32768, pos)?;
+                        let bytes = decoded.as_bytes();
+                        bytes.strip_prefix(b"\\").unwrap_or(bytes)
+                    }
                     Num(_) => b"",
                     _ => return Err(fail()),
                 };
@@ -470,14 +482,19 @@ impl<'a> Parser<'a> {
     }
 }
 
+mod stringable;
+
 // Resolve magic members only in a closed class domain. The actual call still
 // checks the receiver, visibility, parameter types and the return contract.
-pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
+pub(super) fn overload<'a>(ts: Vec<Token<'a>>, php_diagnostics: bool) -> Result<Vec<Token<'a>>> {
     let has = |id: &[u8]| {
         ts.windows(2)
             .any(|w| w[0].k == Function && word(w[1].k, id))
     };
     // The original pass composes string conversion and __call with property reads.
+    if php_diagnostics && ts.iter().any(|t| t.k == Member) && (has(b"__get") || has(b"__isset")) && ![b"__set".as_slice(),b"__call",b"__toString",b"__unset",b"offsetGet"].iter().any(|name| has(name)) {
+        return Ok(ts);
+    }
     if !has(b"__toString") && !has(b"__call") && (has(b"offsetGet") || has(b"__get") || has(b"__set")) {
         if let Some(lowered)=super::access::lower(&ts)?{return Ok(lowered)}
     }
@@ -492,6 +509,15 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
     }
     let map = pairs(&ts)?;
     let defs = declarations(&ts, &map)?;
+    if string && !get && !set && !check && !remove && !call
+        && !ts.iter().any(|t|matches!(t.k,Namespace|Update(crate::execution::Op::Concat))) {
+        return stringable::lower(&ts,&map,&defs);
+    }
+    // Declaration-only units still run the class planner and all method
+    // contracts. There is no receiver to specialize in this case.
+    if defs.len()>1 && !ts.iter().any(|t|matches!(t.k,New|Member|NullsafeMember)) {
+        return Ok(ts);
+    }
     // Scope resolution needs the inherited method table. Leave dispatch
     // to the expression compiler, including named and nested arguments.
     if call && !get && !set && !string && !check && !remove && ts.windows(2).any(|w|w[0].k==Member && matches!(w[1].k,Var(_)|Lb)){
@@ -511,6 +537,11 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
                         || word(w[0].k, b"parent"))
             }))
     {
+        return Ok(ts);
+    }
+    // Runtime dispatch can select the hook on heterogeneous receivers.
+    if php_diagnostics && defs.len()>1 && ts.iter().any(|t|t.k==Member)
+        && (get || set || check || remove) && !call && !string && !has(b"offsetGet") {
         return Ok(ts);
     }
     if defs.len() != 1
@@ -726,7 +757,8 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
                     && (matches!(
                         prev,
                         Dot | Echo | Print | Cast(crate::execution::CastKind::String)
-                    ) || token(&ts, i + 1) == Dot)
+                    ) || token(&ts, i + 1) == Dot || (i>=2 && prev==Lp && token(&ts,i+1)==Rp &&
+                        matches!(token(&ts,i-2),Name(n) if [b"strtoupper".as_slice(),b"strtolower",b"strval",b"strlen"].iter().any(|name|n.eq_ignore_ascii_case(name)))))
                     && !matches!(token(&ts, i + 1), Member | NullsafeMember | Ls)
                 {
                     for k in [t.k, Member, Name(b"__toString"), Lp, Rp] {

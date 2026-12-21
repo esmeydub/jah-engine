@@ -101,11 +101,15 @@ impl IntegerValues {
 /// the active frame budget. No live values or identities may enter the cache.
 const RETAINED_FRAME_SLOTS: usize = 1024;
 #[derive(Default)]
-pub(crate) struct FrameStorage { empty: Option<PackedValues> }
+pub(crate) struct FrameStorage { empty: Option<PackedValues>, spare: Option<PackedValues> }
 impl FrameStorage {
     pub(crate) fn acquire(&mut self, count: usize) -> Result<PackedValues, DataError> {
-        if self.empty.as_ref().is_some_and(|s| s.capacity() >= count) {
-            let mut slots = self.empty.take().expect("eligible empty frame");
+        // Use the smallest suitable buffer, preserving the larger one for nested calls.
+        let candidate = if self.spare.as_ref().is_some_and(|s| s.capacity() >= count) {
+            &mut self.spare
+        } else { &mut self.empty };
+        if candidate.as_ref().is_some_and(|s| s.capacity() >= count) {
+            let mut slots = candidate.take().expect("eligible empty frame");
             debug_assert!(slots.is_empty());
             slots.limit = count;
             // Capacity was established above; initialize every logical slot.
@@ -117,12 +121,22 @@ impl FrameStorage {
     }
     pub(crate) fn recycle(&mut self, mut slots: PackedValues) {
         let cap = slots.capacity();
-        if cap == 0 || cap > RETAINED_FRAME_SLOTS ||
-            self.empty.as_ref().is_some_and(|s| s.capacity() >= cap) { return; }
+        if cap == 0 || cap > RETAINED_FRAME_SLOTS { return; }
         // Drop all payloads and table ownership before retaining the allocation.
         slots.clear();
         slots.limit = 0;
-        self.empty = Some(slots);
+        if self.empty.as_ref().is_none_or(|s| s.capacity()<cap) {
+            let Some(old)=self.empty.replace(slots) else {
+                if self.spare.as_ref().is_some_and(|s| s.capacity()+cap>RETAINED_FRAME_SLOTS){self.spare=None;}
+                return;
+            };
+            slots=old;
+        }
+        let room=RETAINED_FRAME_SLOTS-self.empty.as_ref().unwrap().capacity();
+        if self.spare.as_ref().is_some_and(|s|s.capacity()>room){self.spare=None;}
+        if slots.capacity()<=room && self.spare.as_ref().is_none_or(|s|s.capacity()<slots.capacity()){
+            self.spare=Some(slots);
+        }
     }
 }
 

@@ -4,11 +4,13 @@
 /// function_exists(). Only implemented builtins are exposed here.
 pub(super) fn builtin_callable(name: &[u8]) -> bool {
     const BUILTINS: &[&[u8]] = &[
-        b"var_dump", b"print_r", b"get_class", b"bin2hex", b"strcmp", b"strncmp", b"strcasecmp",
+        b"var_dump", b"print_r", b"get_class", b"get_parent_class", b"bin2hex", b"strcmp", b"strncmp", b"strcasecmp",
         b"strncasecmp", b"strlen", b"intdiv", b"range", b"str_repeat", b"count",
         b"define", b"defined", b"constant",
     ];
     super::TypeOperation::named(name).is_some()
+        || super::Sequence::named(name).is_some()
+        || [b"gc_enable".as_slice(), b"gc_disable", b"gc_enabled", b"ini_set", b"ini_get"].iter().any(|n|name.eq_ignore_ascii_case(n))
         || BUILTINS.iter().any(|builtin| builtin.eq_ignore_ascii_case(name))
 }
 
@@ -87,7 +89,14 @@ impl Context<'_> {
     fn static_callable(&self, class: &[u8], method: &[u8], work: &mut usize) -> Result<bool, Error> {
         let class = class.strip_prefix(b"\\").unwrap_or(class);
         let Some(index) = self.user_class(class, work)? else { return Ok(false); };
-        self.method_callable(index, method, true, work)
+        // PHP can use the active instance for a class-qualified method
+        // of the current lexical class or one of its ancestors.
+        let bound = self.source.layout.bodies.get(self.body)
+            .filter(|body| !body.is_static)
+            .and_then(|body| body.class)
+            .and_then(|class| self.ancestors.get(class))
+            .is_some_and(|mask| mask & (1u64 << index) != 0);
+        self.method_callable(index, method, !bound, work)
     }
 
     fn method_callable(&self, index: usize, method: &[u8], static_only: bool, work: &mut usize) -> Result<bool, Error> {

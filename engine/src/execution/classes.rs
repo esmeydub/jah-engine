@@ -65,8 +65,41 @@ pub(crate) fn property_cost(name: &ByteString, v: &Value, limits: Limits) -> Res
     if name.as_bytes()==b"this" {return Err(Error::InvalidProgram);}
     add(add(32,name.len())?,literal_bytes(v,limits)?)
 }
-pub(crate) fn linked_property_cost(name:&ByteString,v:&Value,limits:Limits,linked:bool)->Result<usize,Error>{
-    if linked && matches!(v,Value::Undefined) { property_cost(name,&Value::Null,limits) } else { property_cost(name,v,limits) }
+pub(crate) fn linked_property_cost(name: &ByteString, value: &Value, limits: Limits, linked: bool) -> Result<usize, Error> {
+    if !linked {
+        return property_cost(name, value, limits);
+    }
+    match value {
+        Value::Undefined => property_cost(name, &Value::Null, limits),
+        Value::Array(_) => {
+            let base = property_cost(name, &Value::Null, limits)?;
+            let mut remaining = CLASS_METADATA_LIMIT.checked_sub(base).ok_or(Error::ResourceLimit)?;
+            charge_literal_tree(value, limits, &mut remaining)?;
+            Ok(CLASS_METADATA_LIMIT - remaining)
+        }
+        _ => property_cost(name, value, limits),
+    }
+}
+
+// Recursive logical cost also bounds validation of repeated shared children.
+fn charge_literal_tree(value: &Value, limits: Limits, remaining: &mut usize) -> Result<(), Error> {
+    let Value::Array(array) = value else {
+        return charge(remaining, literal_bytes(value, limits)?);
+    };
+    if array.has_identity_edges() || array.len() > super::ARRAY_ENTRIES {
+        return Err(Error::InvalidProgram);
+    }
+    charge(remaining, 32)?;
+    for index in 0..array.len() {
+        let (key, value) = array.entry(index).ok_or(Error::InvalidProgram)?;
+        let key_bytes = key.as_bytes().map_or(0, <[u8]>::len);
+        if key_bytes > limits.string_bytes {
+            return Err(Error::ResourceLimit);
+        }
+        charge(remaining, add(32, key_bytes)?)?;
+        charge_literal_tree(value, limits, remaining)?;
+    }
+    Ok(())
 }
 pub(crate) fn class_name_cost(name: &ByteString, limits: Limits) -> Result<usize, Error> {
     if name.len() > MAX_CLASS_NAME || name.len() > limits.string_bytes { return Err(Error::ResourceLimit); }
@@ -131,7 +164,7 @@ impl ThrowableMethod {
 
 pub(super) fn validate_method_name(name: &ByteString, classes: &[Class], limits: Limits) -> Result<(), Error> {
     metadata_name(name, limits)?;
-    if (classes.is_empty() && ThrowableMethod::named(name.as_bytes()).is_none()) || !canonical(name.as_bytes()) || (name.as_bytes().starts_with(b"__") && ![b"__tostring".as_slice(), b"__invoke".as_slice(),b"__call",b"__get",b"__set",b"__isset",b"__unset",b"__clone"].contains(&name.as_bytes())) {
+    if (classes.is_empty() && ThrowableMethod::named(name.as_bytes()).is_none()) || !canonical(name.as_bytes()) || (name.as_bytes().starts_with(b"__") && ![b"__tostring".as_slice(), b"__invoke".as_slice(),b"__call",b"__get",b"__set",b"__isset",b"__unset",b"__clone",b"__serialize",b"__unserialize",b"__sleep",b"__wakeup"].contains(&name.as_bytes())) {
         return Err(Error::InvalidProgram);
     }
     Ok(())
@@ -210,6 +243,14 @@ pub(super) fn debug_hook(heap: &Heap, id: ObjectId, classes: &[Class]) -> Result
     Ok(find_method(class, b"__debuginfo", true).map(|m|m.function))
 }
 
+pub(super) fn property_hook(heap: &Heap, id: ObjectId, classes: &[Class], name: &[u8]) -> Result<Option<usize>, Error> {
+    let tag = usize::from(heap.object_class(id)?);
+    let Some(index) = tag.checked_sub(1) else { return Ok(None) };
+    let Some(class) = classes.get(index) else { return Ok(None); };
+    heap.charge_class_work(lookup_work(class.methods.len(), true)?)?;
+    Ok(find_method(class, name, true).map(|m|m.function))
+}
+
 pub(super) fn constructor_function(heap: &Heap, owner: usize, classes: &[Class]) -> Result<usize, Error> {
     let class = classes.get(owner).ok_or(Error::InvalidProgram)?;
     heap.charge_class_work(lookup_work(class.methods.len(), true)?)?;
@@ -241,13 +282,15 @@ pub(crate) fn validate_classes(
             charge(&mut metadata,linked_property_cost(name,value,limits,linked)?)?;
             for (prior,_) in &c.properties[..i] {
                 charge(&mut work,add(1,name.len().max(prior.len()))?)?;
-                if prior.as_bytes()==name.as_bytes(){return Err(Error::InvalidProgram);}
+                // Linked declarations are checked by class_authority::validate,
+                // which can distinguish private slots from duplicate declarations.
+                if !linked && prior.as_bytes()==name.as_bytes(){return Err(Error::InvalidProgram);}
             }
         }
         for (i,m) in c.methods.iter().enumerate(){
             charge(&mut metadata,name_cost(&m.name,limits)?)?;
             let name = m.name.as_bytes();
-            if !canonical(name) || (name.starts_with(b"__") && name != CONSTRUCTOR_NAME && name != b"__invoke" && !(linked && [b"__call".as_slice(),b"__get",b"__set",b"__isset",b"__unset",b"__tostring",b"__debuginfo",b"__destruct",b"__clone"].contains(&name))) {
+            if !canonical(name) || (name.starts_with(b"__") && name != CONSTRUCTOR_NAME && name != b"__invoke" && !(linked && [b"__call".as_slice(),b"__get",b"__set",b"__isset",b"__unset",b"__tostring",b"__debuginfo",b"__destruct",b"__clone",b"__serialize",b"__unserialize",b"__sleep",b"__wakeup"].contains(&name))) {
                 return Err(Error::InvalidProgram);
             }
             let f=functions.get(m.function).ok_or(Error::InvalidFunction)?;
@@ -300,6 +343,7 @@ pub(crate) fn validate_classes(
                 match i {
                     I::ArrayNew{dst} if linked && *dst!=0 => {},
                     I::ArraySet{array,key,..} if linked && *array!=0 && *key!=Some(0) => {},
+                    I::DimensionAssign{root:0,property:Some(name),parents,key,src,result} if linked && !parents.contains(&0) && *key!=0 && *src!=0 && *result!=Some(0) && classes[c].properties.iter().any(|(n,_)|n.as_bytes()==name.as_bytes()) => {},
                     I::DimensionAssign{root,property:None,parents,key,src,result} if linked && *root!=0 && parents.is_empty() && *key!=0 && *src!=0 && *result!=Some(0) => {},
                     I::ObjectNew{dst}|I::ClassNew{dst,..} if linked && *dst!=0 => {},
                     I::Copy{dst,src:0} if linked && *dst!=0 => {},
@@ -337,22 +381,41 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
         I::Relation{dst,..} if linked && *dst!=0=>Ok(()),
         I::CalledClass{dst}|I::LexicalClass{dst,..} if linked && *dst!=0=>Ok(()),
         I::ObjectVars{dst,..}|I::PrintTrace{dst,..} if linked && *dst!=0=>Ok(()),
+        I::ParentClass{dst,src,..} if linked && *dst!=0 && *src!=Some(0)=>Ok(()),
+        I::DiagnosticPrepare{base,src,level:None,event:super::DiagnosticEvent::BuiltinDeprecation}
+            if linked && *base!=0 && *src!=0=>Ok(()),
+        I::DiagnosticFinish{base} if linked && *base!=0=>Ok(()),
+        I::HandlerCall{dst,callable,args} if linked && *callable>1
+            && callable.checked_add(6)==Some(*dst)
+            && args.iter().copied().eq(callable+2..*dst)=>Ok(()),
         I::FrameArgs{dst,index,..} if linked && *dst!=0 && *index!=Some(0)=>Ok(()),
         I::Deprecation{..} if linked=>Ok(()),
         I::CloneObject{dst,..}|I::CloneCall{dst,..} if linked && *dst!=0=>Ok(()),
-        I::PropertyArraySet{object:0,name,parents,key,src} if linked && *src!=0 && *key!=Some(0) && !parents.contains(&0)=>property(name,work),
+        // Read identity without moving the receiver. Enum match arms use
+        // the same strict comparison and fallthrough as ordinary objects.
+        I::Binary{dst,op:super::Op::StrictEq | super::Op::StrictNe,..} if linked && *dst != 0 => Ok(()),
+        I::MatchFailure{subject:0} if linked => Ok(()),
+        I::QuietPropertyGet{dst,..} if linked && *dst!=0 => Ok(()),
+        I::ArrayUnset{array,key} if linked && *array!=0 && *key!=0 => Ok(()),
+        I::ArrayPathUnset{array,keys} if linked && *array!=0 && !keys.contains(&0) => Ok(()),
+        I::PropertyArrayUnset{object:0,name,keys} if linked && !keys.contains(&0) => property(name,work),
+        I::PropertyArraySet{object,name,parents,key,..} if linked && *key!=Some(0) && !parents.contains(&0) => {
+            if *object==0 { property(name,work) } else { Ok(()) }
+        },
         I::PropertyUpdateGuard{value,name,..} if *value!=0 && linked=>property(name,work),
         I::ComputedRead{dst,..} if linked && *dst!=0=>Ok(()),
-        I::PropertyGet{dst,object,name}|I::QuietPropertyGet{dst,object,name} if (*object==0||linked)&&*dst!=0=>property(name,work),
+        I::PropertyGet{dst,object,name}|I::QuietPropertyGet{dst,object,name,..} if (*object==0||linked)&&*dst!=0=>property(name,work),
         I::PropertySet{object,name,src} if (*object==0||linked)&&*src!=0=>property(name,work),
         // Scoped calls borrow the immutable receiver in slot zero. No
         // object-bearing temporary is introduced in a scalar method frame.
         I::MethodNamedReceiver {dst:0,src:0,..} if linked => Ok(()),
         I::MethodNamedReceiver {dst,..} if linked && *dst!=0 => Ok(()),
-        I::MethodCall {dst,args,..} if linked && *dst!=0 && !args.contains(&0) => Ok(()),
+        I::MethodCall {dst,args,..} if linked && *dst!=0 && !args.is_empty() && !args[1..].contains(&0) => Ok(()),
+        I::StaticConstructorFault {..} if linked => Ok(()),
+        I::TrackDestructor {src} if linked && *src != 0 => Ok(()),
         I::ForeachNext{snapshot,cursor,key,value,..} if linked && *snapshot!=0 && *cursor!=0 && *key!=Some(0) && *value!=0=>Ok(()),
         I::MethodNamedCall {dst,args,..} if linked && *dst!=0 && !args.is_empty() && !args[1..].contains(&0) => Ok(()),
-        I::PropertyUnset {object:0,name} if linked => property(name,work),
+        I::PropertyUnset {object:0,..} if linked => Ok(()),
         I::CreateClosure { dst, function, captures } if linked && *dst != 0 => {
             let body = functions.get(*function).ok_or(Error::InvalidFunction)?;
             if body.ref_mask != 0 || captures.len() > MAX_ARGS { return Err(Error::InvalidProgram); }
@@ -385,8 +448,12 @@ fn validate_method_instruction(i:&I,class:&Class,functions:&[Function],work:&mut
         I::ErrorExceptionNew{dst,args} if linked && *dst!=0 && args.iter().flatten().all(|&s|s!=0)=>Ok(()),
         I::ThrowableNew{dst,args,..} if linked && *dst!=0 && args.iter().flatten().all(|&s|s!=0)=>Ok(()),
         I::Throw{src} if linked&&*src!=0=>Ok(()),
-        I::ArrayGet{dst,array,key} if linked && *dst!=0 && *array!=0 && *key!=0=>Ok(()),
+        I::ArrayGet{dst,array,key}|I::QuietArrayGet{dst,array,key} if linked && *dst!=0 && *array!=0 && *key!=0=>Ok(()),
         I::ArrayCount{dst,array} if linked && *dst!=0 && *array!=0=>Ok(()),
+        // Read-only and cursor builtins operate on verified non-receiver slots. The
+        // general verifier already checks arity and the runtime charges work.
+        I::Sequence{dst,op,args} if linked && (!op.mutates() || op.moves_cursor()) && *dst!=0 && !args.contains(&0)=>Ok(()),
+        I::IntegerRange{dst,start,end,step} if linked && *dst!=0 && *start!=0 && *end!=0 && *step!=Some(0)=>Ok(()),
         I::VerifyParameter { by_ref: true, .. } => Err(Error::InvalidProgram),
         I::Const{..}|I::Copy{..}|I::MoveTemporary{..}|I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::Silence{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::GetClass{..}|I::TypeInspect{..}|I::InstanceOf{..}|I::Interpolate{..}|I::Jump{..}|I::JumpIfFalse{..}|I::VerifyParameter{..}|I::VerifyGeneralParameter{..}|I::VerifyReturn{..}|I::Terminate{..}|I::Return{..}|I::Emit{..}|I::VarDump{..}|I::PrintR{..}|I::Clear{..}|I::UnhandledMatch|I::MatchFailure{..}|I::Call{..}|I::DynamicCall{..}|I::DynamicArrayCall{..}=>{
             if let I::Call{function,..}=i {

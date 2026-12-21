@@ -1,4 +1,4 @@
-//! Compile linear, noncapturing fiber callbacks into resumable methods.
+//! Compile linear fiber callbacks with by-value captures into resumable methods.
 //! Each suspension splits the callback. Locals live on the individual heap
 //! object across calls, with no replay of preceding expressions.
 use super::*;
@@ -65,9 +65,15 @@ impl<'a> Code<'a> {
         }
         Ok(())
     }
-    fn callback(&mut self, s: &[Token<'a>], result: Option<&'a [u8]>) -> Result<()> {
+    fn callback(
+        &mut self,
+        s: &[Token<'a>],
+        result: Option<&'a [u8]>,
+        captures: &[Token<'a>],
+        bridge: bool,
+    ) -> Result<()> {
         let mut fields = Vec::new();
-        for t in s {
+        for t in s.iter().chain(captures) {
             if let Var(v) = t.k {
                 if [
                     b"this".as_slice(),
@@ -87,12 +93,28 @@ impl<'a> Code<'a> {
                 }
             }
         }
-        self.template(br#"<?php final class Fiber {
+        self.template(
+            br#"<?php final class Fiber {
     public static function getCurrent(){return null;}
     private $initialized=false;
-    public function __construct($callback=null){
+    public function __construct("#,
+        )?;
+        if captures.is_empty() {
+            self.template(b"<?php $callback=null")?;
+        } else {
+            extend(&mut self.out, captures)?;
+        }
+        self.template(
+            br#"<?php ){
       if($this->initialized){throw new FiberError('Cannot call constructor twice');}
-      $this->initialized=true;
+      $this->initialized=true;"#,
+        )?;
+        for t in captures {
+            if let Var(v) = t.k {
+                self.emit(&[Var(b"this"), Member, Name(v), Assign, Var(v), Semi])?;
+            }
+        }
+        self.template(br#"<?php
     }
     private $phase=0;private $pc=0;private $result=null;
     public function isStarted(){return $this->phase!==0;}
@@ -177,6 +199,57 @@ impl<'a> Code<'a> {
                 at = end + 1;
                 expr
             };
+            // A generator may suspend this fiber while driving a delegate.
+            // Save the callback location *before* next() so resume can finish
+            // that same operation, without repeating earlier user effects.
+            if bridge
+                && handler.is_none()
+                && statement.len() == 5
+                && matches!(statement[0].k, Var(_))
+                && statement[1].k == Member
+                && word(statement[2].k, b"next")
+                && statement[3].k == Lp
+                && statement[4].k == Rp
+            {
+                state += 1;
+                let point = Num(*[
+                    b"0".as_slice(),
+                    b"1",
+                    b"2",
+                    b"3",
+                    b"4",
+                    b"5",
+                    b"6",
+                    b"7",
+                    b"8",
+                ]
+                .get(state)
+                .ok_or_else(fail)?);
+                self.template(b"<?php $this->pc=")?;
+                self.emit(&[
+                    point,
+                    Semi,
+                    Rb,
+                    If,
+                    Lp,
+                    Var(b"this"),
+                    Member,
+                    Name(b"pc"),
+                    Eq,
+                    point,
+                    Rp,
+                    Lb,
+                ])?;
+                self.template(b"<?php $target=")?;
+                self.expression(&statement[..1])?;
+                self.template(
+                    b"<?php ;if($target instanceof Generator){
+                    $pause=$target->jahFiberNext($raised);
+                    if($pause!==null){$this->phase=2;return $pause[0];}
+                }else{$target->next();}",
+                )?;
+                continue;
+            }
             let returning = statement[0].k == Return;
             let expr = if returning {
                 &statement[1..]
@@ -310,17 +383,45 @@ pub(super) fn lower<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
         }
         return Ok(ts);
     };
-    if ts.iter().any(|t| matches!(t.k, Namespace | Class))
+    let args = i + 4 + usize::from(token(&ts, i + 3) == Function && token(&ts, i + 4) == Amp);
+    if ts.iter().any(|t| t.k == Namespace)
+        || ts
+            .windows(2)
+            .any(|w| w[0].k == Class && word(w[1].k, b"Fiber"))
         || token(&ts, i + 2) != Lp
         || !matches!(token(&ts, i + 3), Fn | Function)
-        || token(&ts, i + 4) != Lp
-        || token(&ts, i + 5) != Rp
+        || token(&ts, args) != Lp
+        || token(&ts, args + 1) != Rp
     {
         return Err(fail());
     }
     let map = pairs(&ts)?;
     let end = map[i + 2];
-    let mut j = i + 6;
+    let mut j = args + 2;
+    let mut captures = Vec::new();
+    if ts[i + 3].k == Function && token(&ts, j) == Use && token(&ts, j + 1) == Lp {
+        let close = map[j + 1];
+        for group in ts[j + 2..close].split(|t| t.k == Comma) {
+            let [v] = group else {
+                return Err(fail());
+            };
+            if !matches!(v.k, Var(_)) || captures.iter().any(|t: &Token<'_>| t.k == v.k) {
+                return Err(fail());
+            }
+            if !captures.is_empty() {
+                add(
+                    &mut captures,
+                    Token {
+                        k: Comma,
+                        pos: v.pos,
+                    },
+                    MAX,
+                )?;
+            }
+            add(&mut captures, *v, MAX)?;
+        }
+        j = close + 1;
+    }
     let result = if token(&ts, j) == Colon {
         let ty = name(token(&ts, j + 1))?;
         j += 2;
@@ -362,8 +463,19 @@ pub(super) fn lower<'a>(ts: Vec<Token<'a>>) -> Result<Vec<Token<'a>>> {
         out: Vec::new(),
         pos: ts[i + 3].pos,
     };
-    code.callback(&body, result)?;
+    let bridge = ts.iter().any(|t| word(t.k, b"yield"))
+        && ts.windows(3).enumerate().any(|(n, w)| {
+            (n < i || n > end)
+                && word(w[0].k, b"Fiber")
+                && w[1].k == Scope
+                && word(w[2].k, b"suspend")
+        });
+    if bridge && ts.iter().any(|t| word(t.k, b"jahFiberNext")) {
+        return Err(fail());
+    }
+    code.callback(&body, result, &captures, bridge)?;
     extend(&mut code.out, &ts[..i + 3])?;
+    extend(&mut code.out, &captures)?;
     extend(&mut code.out, &ts[end..])?;
     Ok(code.out)
 }

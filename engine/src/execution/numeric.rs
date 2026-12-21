@@ -44,7 +44,7 @@ enum Code {
     Add(usize, Op, usize, usize), Less(usize, usize, usize),
     LessBranch { slots: [u16; 3], on_false: usize, on_true: usize, extra_jump: bool },
     Binary(usize, Op, usize, usize), Unary(usize, UnaryOp, usize), Truth(usize, usize, bool), Presence(usize, usize, bool), NullsafeCheck(usize, usize),
-    Jump(usize), JumpIfFalse(usize, usize), Return(usize), Emit(usize), Clear(usize), UnhandledMatch, MatchFailure(usize), Call,
+    Jump(usize), JumpIfFalse(usize, usize), Return(usize), Emit(usize), Clear(usize), UnhandledMatch, MatchFailure(usize), Call, Borrow(usize,usize),
 }
 fn lower(i: &Instruction) -> Option<Code> {
     Some(match i {
@@ -178,6 +178,7 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
     code.try_reserve_exact(program.len()).map_err(|_| DataError::AllocationFailed)?;
     for i in program {
         code.push(if CALLS && matches!(i, Instruction::Call { .. }) { Code::Call }
+                  else if let (true,Instruction::BindAlias{dst,src})=(CALLS,i) { Code::Borrow(*dst,*src) }
                   else { lower(i).ok_or(Error::InvalidProgram)? });
     }
     fold_branches(&mut code);
@@ -204,6 +205,7 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
     let mut locals = scratch.as_mut_slice();
     let mut slots = slots.as_mut_slice();
     let mut resume = None;
+    let mut borrowed = None;
     let mut pc = 0usize;
     macro_rules! read_slot {
         ($slot:expr) => {
@@ -310,6 +312,11 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
                 *fault = Some((pc, Some(read_value!(subject)?.value())));
                 return Err(Error::UnhandledMatch);
             },
+            Code::Borrow(temp,home) => {
+                let value=match slots[home] { Slot::Undefined=>Slot::Null, v=>v };
+                write(slots,temp,value)?;
+                borrowed=Some(home);
+            },
             Code::Call if !CALLS => return Err(Error::InvalidProgram),
             Code::Call => {
                 let Instruction::Call { dst, function, args } = &program[pc] else { return Err(Error::InvalidProgram); };
@@ -329,6 +336,7 @@ fn dispatch<P: OperandPolicy, const CALLS: bool>(
                 let value = read_value!(s)?;
                 let Some((next, dst)) = resume.take() else { return Ok(value.value()); };
                 std::mem::swap(&mut slots, &mut locals);
+                if let Some(home)=borrowed.take() { write(slots,home,locals[0])?; }
                 write(slots, dst, value)?;
                 code = main;
                 pc = next;

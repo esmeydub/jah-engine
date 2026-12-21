@@ -118,41 +118,57 @@ impl Attributes {
             }
             let pos = ts.get(decl).ok_or_else(fail)?.pos;
             let mut at = i + 1;
-            if token(&ts, at) == NamespaceSeparator {
+            loop {
+                if token(&ts, at) == NamespaceSeparator {
+                    at += 1;
+                } else if !unqualified {
+                    return Err(fail());
+                }
+                let id = name(token(&ts, at))?;
                 at += 1;
-            } else if !unqualified {
-                return Err(fail());
-            }
-            let id = name(token(&ts, at))?;
-            at += 1;
-            let args = if at == end {
-                &ts[at..at]
-            } else if token(&ts, at) == Lp && map[at] + 1 == end {
-                &ts[at + 1..end - 1]
-            } else {
-                return Err(fail());
-            };
-            if id.eq_ignore_ascii_case(b"AllowDynamicProperties")
-                && args.is_empty()
-                && ts[decl].k == Class
-                && !self.dynamic.contains(&pos)
-            {
-                add(&mut self.dynamic, pos, 64)?;
-            } else if ts[decl].k == Function && matches!(token(&ts, decl + 1), Name(_)) {
-                if id.eq_ignore_ascii_case(b"Override")
+                let args = if token(&ts, at) == Lp {
+                    let close = map[at];
+                    if close >= end {
+                        return Err(fail());
+                    }
+                    let args = &ts[at + 1..close];
+                    at = close + 1;
+                    args
+                } else {
+                    &ts[at..at]
+                };
+                if id.eq_ignore_ascii_case(b"AllowDynamicProperties")
                     && args.is_empty()
-                    && !self.overrides.contains(&pos)
+                    && ts[decl].k == Class
+                    && !self.dynamic.contains(&pos)
                 {
-                    add(&mut self.overrides, pos, CAP)?;
-                } else if id.eq_ignore_ascii_case(b"Deprecated")
-                    && !self.deprecated.iter().any(|(p, _)| *p == pos)
-                {
-                    add(&mut self.deprecated, (pos, suffix(args, strict)?), CAP)?;
+                    add(&mut self.dynamic, pos, 64)?;
+                } else if ts[decl].k == Function && matches!(token(&ts, decl + 1), Name(_)) {
+                    if id.eq_ignore_ascii_case(b"Override")
+                        && args.is_empty()
+                        && !self.overrides.contains(&pos)
+                    {
+                        add(&mut self.overrides, pos, CAP)?;
+                    } else if id.eq_ignore_ascii_case(b"Deprecated")
+                        && !self.deprecated.iter().any(|(p, _)| *p == pos)
+                    {
+                        add(&mut self.deprecated, (pos, suffix(args, strict)?), CAP)?;
+                    } else {
+                        return Err(fail());
+                    }
                 } else {
                     return Err(fail());
                 }
-            } else {
-                return Err(fail());
+                if at == end {
+                    break;
+                }
+                if token(&ts, at) != Comma {
+                    return Err(fail());
+                }
+                at += 1;
+                if at == end {
+                    break;
+                }
             }
             i = end + 1;
         }

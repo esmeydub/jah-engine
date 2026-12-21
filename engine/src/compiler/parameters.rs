@@ -102,6 +102,7 @@ pub(super) fn default_kind(value: &Value) -> &[u8] {
         Value::Float(_) => b"float",
         Value::Bool(_) => b"bool",
         Value::Bytes(_) => b"string",
+        Value::Array(_) => b"array",
         _ => b"value",
     }
 }
@@ -171,6 +172,9 @@ pub(super) fn property_prefix(tokens:&[Token<'_>],start:usize)->Option<(Paramete
     let kind=match tokens.get(position)?.k{
         K::Array=>ParameterKind::Array,
         K::Name(n) if n.eq_ignore_ascii_case(b"object")=>ParameterKind::Object,
+        K::Name(n) if n.eq_ignore_ascii_case(b"mixed")&&!nullable=>ParameterKind::Mixed,
+        K::True=>ParameterKind::True,
+        K::False=>ParameterKind::False,
         _=>return prefix(tokens,start),
     };
     Some((ParameterType{kind,nullable},position+1))

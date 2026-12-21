@@ -2,20 +2,28 @@
 //! the same grammar without evaluating it. The declaration and call passes
 //! fold only scalar expressions using the existing execution primitives.
 use super::{err, execution, integer_constant, prec, CompileError, K, Parser, SourceConstant, Token, DEPTH};
-use crate::{Value, execution::UnaryOp};
+use crate::{ArrayKey, PhpArray, Value, execution::UnaryOp};
 
 // Total logical work per compilation, including repeated default materialization.
 // This is independent of execution fuel and not a physical allocator limit.
 pub(super) const WORK_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(super) fn scan(tokens: &[Token<'_>], start: usize) -> Option<usize> {
-    let mut c = Cursor { tokens, parser: None, at: start, work: WORK_LIMIT };
+    let mut c = Cursor { tokens, parser: None, at: start, work: WORK_LIMIT, property_arrays: false };
     c.expr(0, 0, false).ok()?;
     Some(c.at)
 }
 
 pub(super) fn evaluate(parser: &Parser<'_>) -> Result<(Value, usize, usize), CompileError> {
-    let mut c = Cursor { tokens: &parser.ts, parser: Some(parser), at: parser.at, work: parser.default_work };
+    evaluate_mode(parser, false)
+}
+
+pub(super) fn evaluate_property(parser: &Parser<'_>) -> Result<(Value, usize, usize), CompileError> {
+    evaluate_mode(parser, true)
+}
+
+fn evaluate_mode(parser: &Parser<'_>, property_arrays: bool) -> Result<(Value, usize, usize), CompileError> {
+    let mut c = Cursor { tokens: &parser.ts, parser: Some(parser), at: parser.at, work: parser.default_work, property_arrays };
     let value = required(c.expr(0, 0, true)?, c.position())?;
     Ok((value, c.at, c.work))
 }
@@ -41,6 +49,7 @@ struct Cursor<'t, 'a> {
     parser: Option<&'t Parser<'a>>,
     at: usize,
     work: usize,
+    property_arrays: bool,
 }
 
 impl<'a> Cursor<'_, 'a> {
@@ -83,10 +92,52 @@ impl<'a> Cursor<'_, 'a> {
         self.charge(size(value), pos)?;
         execution::truth(value).map_err(|_| err(pos, "unsupported constant truth conversion"))
     }
+    fn literal_array(&mut self, delimiter: K<'a>, depth: usize, active: bool) -> Result<Option<Value>, CompileError> {
+        let mut array = active.then(|| PhpArray::new(execution::ARRAY_ENTRIES));
+        while self.token().k != delimiter {
+            let pos = self.position();
+            let first = self.expr(0, depth + 1, active)?;
+            let pair = if self.token().k == K::Arrow {
+                self.take()?;
+                Some(self.expr(0, depth + 1, active)?)
+            } else {
+                None
+            };
+            if let Some(array) = array.as_mut() {
+                self.charge(std::mem::size_of::<Value>() + std::mem::size_of::<ArrayKey>(), pos)?;
+                let first = required(first, pos)?;
+                if let Some(value) = pair {
+                    let key = match first {
+                        Value::Int(n) => ArrayKey::int(n),
+                        Value::Bytes(text) => ArrayKey::bytes(text.as_bytes()),
+                        Value::Bool(flag) => ArrayKey::int(i64::from(flag)),
+                        Value::Null => ArrayKey::bytes(b""),
+                        _ => return Err(err(pos, "unsupported property default array key")),
+                    };
+                    array.set(key, required(value, pos)?)
+                        .map_err(|_| err(pos, "property default array capacity"))?;
+                } else {
+                    array.append(first).map_err(|_| err(pos, "property default array capacity"))?;
+                }
+            }
+            if self.token().k == delimiter {
+                break;
+            }
+            self.expect(K::Comma)?;
+        }
+        self.expect(delimiter)?;
+        Ok(array.map(Value::Array))
+    }
+
     fn prefix(&mut self, depth: usize, active: bool) -> Result<Option<Value>, CompileError> {
         self.depth(depth)?;
         let t = self.take()?;
         match t.k {
+            K::Ls if self.property_arrays => self.literal_array(K::Rs, depth, active),
+            K::Array if self.property_arrays => {
+                self.expect(K::Lp)?;
+                self.literal_array(K::Rp, depth, active)
+            }
             K::Lp => {
                 let value = self.expr(0, depth + 1, active)?;
                 self.expect(K::Rp)?;

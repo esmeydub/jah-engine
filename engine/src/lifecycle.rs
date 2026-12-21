@@ -97,7 +97,7 @@ impl Throwable {
 #[derive(Debug)]
 enum Node {
     Root(Value),
-    Object { class: u16, fields: Vec<(ByteString, Value)> },
+    Object { class: u16, fields: Vec<(ByteString, Value)>, unset_declared: u64 },
     Closure { scope:Option<Option<usize>>, function: usize, captures: Vec<(usize, Value)> },
     Throwable(Throwable),
     Reference(ReferenceCell),
@@ -190,7 +190,7 @@ impl Heap {
         self.free.push(i);
     }
     pub fn object(&mut self) -> Result<ObjectId, HeapError> {
-        self.insert(Node::Object { class: 0, fields: Vec::new() }).map(ObjectId)
+        self.insert(Node::Object { class: 0, fields: Vec::new(), unset_declared: 0 }).map(ObjectId)
     }
     /// Closure environments live in the identity graph. Borrowed captures
     /// cannot outlive a frame; each stored value is an owned/shared snapshot.
@@ -233,17 +233,39 @@ impl Heap {
     // by a returning frame. Reference captures write through their heap cells.
     /// Only VM-validated module descriptors create a nonzero class tag.
     pub(crate) fn class_object(&mut self, class: u16, defaults: &[(ByteString,Value)]) -> Result<ObjectId, HeapError> {
-        self.class_object_with_uninitialized(class,defaults,false)
+        self.class_object_with_metadata(class, defaults, false, false)
     }
-    pub(crate) fn class_object_with_uninitialized(&mut self, class: u16, defaults: &[(ByteString,Value)], allow_uninitialized:bool) -> Result<ObjectId, HeapError> {
+    pub(crate) fn class_object_with_metadata(
+        &mut self, class: u16, defaults: &[(ByteString, Value)], linked_fields: bool, segmented: bool,
+    ) -> Result<ObjectId, HeapError> {
         if class==0 || usize::from(class)>crate::execution::MAX_CLASSES || defaults.len()>self.field_limit {return Err(HeapError::Limit);}
         let mut fields=Vec::new();
         fields.try_reserve_exact(defaults.len()).map_err(|_|HeapError::Allocation)?;
         for (k,v) in defaults {
-            if !matches!(v,Value::Null|Value::Bool(_)|Value::Int(_)|Value::Float(_)|Value::Bytes(_)) && !(allow_uninitialized && matches!(v,Value::Undefined)){return Err(HeapError::WrongKind);}
-            fields.push((k.share(),v.share()));
+            let value = match v {
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => v.share(),
+                Value::Undefined if linked_fields => Value::Undefined,
+                Value::Array(array) if linked_fields && !array.has_identity_edges() => {
+                    if segmented { Self::segmented_default(v)? } else { v.share() }
+                }
+                _ => return Err(HeapError::WrongKind),
+            };
+            fields.push((k.share(), value));
         }
-        self.insert(Node::Object {class,fields}).map(ObjectId)
+        self.insert(Node::Object {class,fields,unset_declared:0}).map(ObjectId)
+    }
+    // Class metadata has already charged the entire tree. Rebuild the
+    // literal using the request's array representation before publishing it.
+    fn segmented_default(value: &Value) -> Result<Value, HeapError> {
+        let Value::Array(template) = value else {
+            return Ok(value.share());
+        };
+        let mut array = PhpArray::new_segmented(crate::execution::ARRAY_ENTRIES);
+        for index in 0..template.len() {
+            let (key, item) = template.entry(index).ok_or(HeapError::WrongKind)?;
+            array.set(key, Self::segmented_default(item)?).map_err(|_| HeapError::Allocation)?;
+        }
+        Ok(Value::Array(array))
     }
     pub(crate) fn new_throwable(
         &mut self, class: ThrowableClass, message: Option<ByteString>, code: i64, previous: Option<ObjectId>,
@@ -487,10 +509,23 @@ impl Heap {
         }
     }
     pub fn property(&self, object: ObjectId, name: &[u8]) -> Result<Option<&Value>, HeapError> {
+        self.property_at(object, name, None)
+    }
+    // Only the VM can supply a checked slot. Dynamic objects and public API
+    // callers retain name lookup. Never fall back to a different owner's slot.
+    fn field_position(fields: &[(ByteString, Value)], name: &[u8], slot: Option<u8>) -> Result<Option<usize>, HeapError> {
+        if let Some(slot) = slot {
+            let index = usize::from(slot);
+            return fields.get(index).filter(|(key,_)| key.as_bytes() == name)
+                .map(|_| Some(index)).ok_or(HeapError::WrongKind);
+        }
+        Ok(fields.iter().position(|(key, _)| key.as_bytes() == name))
+    }
+    pub(crate) fn property_at(&self, object: ObjectId, name: &[u8], slot: Option<u8>) -> Result<Option<&Value>, HeapError> {
         match self.node(object.0)? {
             Node::Object {class,fields,..} => {
                 self.class_lookup_fields(*class,fields.len(),name)?;
-                fields.iter().find(|(k,_)| k.as_bytes() == name).map(|(_,v)| self.dereference(v)).transpose()
+                Self::field_position(fields, name, slot)?.map(|i| self.dereference(&fields[i].1)).transpose()
             },
             Node::Throwable(_) => Ok(None),
             _ => Err(HeapError::WrongKind),
@@ -498,11 +533,11 @@ impl Heap {
     }
     /// VM-only access, including write-through to the existing reference cell.
     /// The caller may publish only validated execution-local values, as for reference_value_mut.
-    pub(crate) fn property_value_mut(&mut self, object: ObjectId, name: &[u8]) -> Result<Option<&mut Value>, HeapError> {
+    pub(crate) fn property_value_mut(&mut self, object: ObjectId, name: &[u8], slot: Option<u8>) -> Result<Option<&mut Value>, HeapError> {
         self.class_lookup(object,name)?;
         let (pos, reference)=match self.node(object.0)? {
-            Node::Object { fields, .. } => match fields.iter().enumerate().find(|(_, (k,_))| k.as_bytes()==name) {
-                Some((pos,(_,v))) => (pos, if let Value::Reference(id)=v {Some(*id)} else {None}),
+            Node::Object { fields, .. } => match Self::field_position(fields, name, slot)? {
+                Some(pos) => (pos, binding(&fields[pos].1)),
                 None => return Ok(None),
             },
             _ => return Err(HeapError::WrongKind),
@@ -521,7 +556,7 @@ impl Heap {
             for (slot,value) in captures{copy.push((*slot,value.share()));}
             return self.insert(Node::Closure{function:*function,scope:*scope,captures:copy}).map(ObjectId);
         }
-        let Node::Object{class,fields}=self.node(object.0)? else{return Err(HeapError::WrongKind)};
+        let Node::Object{class,fields,unset_declared}=self.node(object.0)? else{return Err(HeapError::WrongKind)};
         self.charge_class_work(fields.len()+1)?;
         let mut copy=Vec::new();
         copy.try_reserve_exact(fields.len()).map_err(|_|HeapError::Allocation)?;
@@ -530,19 +565,21 @@ impl Heap {
             if matches!(value,Value::Reference(_)){return Err(HeapError::WrongKind);}
             copy.push((key.share(),value.share()));
         }
-        self.insert(Node::Object{class:*class,fields:copy}).map(ObjectId)
+        self.insert(Node::Object{class:*class,fields:copy,unset_declared:*unset_declared}).map(ObjectId)
     }
     /// Dynamic binary property names; no class hooks or typed property rules yet.
     pub fn set_property(&mut self, object: ObjectId, name: &ByteString, value: &Value) -> Result<(), HeapError> {
-        self.set_property_permitted(object,name,value,false)
+        self.set_property_permitted(object,name,value,false,None)
     }
-    pub(crate) fn set_property_permitted(&mut self, object:ObjectId,name:&ByteString,value:&Value,dynamic:bool)->Result<(),HeapError>{
+    pub(crate) fn set_property_permitted(&mut self, object:ObjectId,name:&ByteString,value:&Value,dynamic:bool,slot:Option<u8>)->Result<(),HeapError>{
         self.class_lookup(object,name.as_bytes())?;
         let next = self.checked_assignment(value)?;
         let field_limit = self.field_limit;
         match self.node_mut(object.0)? {
-            Node::Object { class, fields, .. } => {
-                if let Some((_,v)) = fields.iter_mut().find(|(k,_)| k.as_bytes() == name.as_bytes()) {
+            Node::Object { class, fields, unset_declared } => {
+                if let Some(i) = Self::field_position(fields, name.as_bytes(), slot)? {
+                    let v = &mut fields[i].1;
+                    if let Some(bit)=1u64.checked_shl(i as u32) { *unset_declared &= !bit; }
                     if let Value::Reference(id) = v { let id = *id; return self.write_cell(id, next); }
                     *v = next; return Ok(());
                 }
@@ -556,13 +593,16 @@ impl Heap {
     }
     /// Bind a property to a checked reference cell, replacing (not writing through) its old binding.
     pub(crate) fn bind_property(&mut self, object: ObjectId, name: &ByteString, id: ReferenceId) -> Result<(), HeapError> {
+        self.bind_property_at(object, name, id, None)
+    }
+    pub(crate) fn bind_property_at(&mut self, object: ObjectId, name: &ByteString, id: ReferenceId, slot: Option<u8>) -> Result<(), HeapError> {
         self.class_lookup(object,name.as_bytes())?;
         self.direct_reference_links(id)?;
         let limit = self.field_limit;
         let (position, old) = match self.node_mut(object.0)? {
             Node::Object { class, fields, .. } => {
-                if let Some((i, (_, value))) = fields.iter().enumerate().find(|(_, (k, _))| k.as_bytes() == name.as_bytes()) {
-                    (Some(i), binding(value))
+                if let Some(i) = Self::field_position(fields, name.as_bytes(), slot)? {
+                    (Some(i), binding(&fields[i].1))
                 } else {
                     if *class!=0 {return Err(HeapError::WrongKind);}
                     if fields.len() >= limit { return Err(HeapError::Limit); }
@@ -583,12 +623,16 @@ impl Heap {
         }
     }
     /// Create or reuse a reference to a simple property. Missing stdClass properties start at null.
+    #[cfg(test)]
     pub(crate) fn reference_property(&mut self, object: ObjectId, name: &ByteString) -> Result<ReferenceId, HeapError> {
+        self.reference_property_at(object, name, None)
+    }
+    pub(crate) fn reference_property_at(&mut self, object: ObjectId, name: &ByteString, slot: Option<u8>) -> Result<ReferenceId, HeapError> {
         self.class_lookup(object,name.as_bytes())?;
         let limit = self.field_limit;
         let raw = match self.node_mut(object.0)? {
-            Node::Object { class, fields, .. } => match fields.iter().find(|(k,_)| k.as_bytes() == name.as_bytes()) {
-                Some((_,v)) => v.share(),
+            Node::Object { class, fields, .. } => match Self::field_position(fields, name.as_bytes(), slot)? {
+                Some(i) => fields[i].1.share(),
                 None => {
                     if *class!=0 {return Err(HeapError::WrongKind);}
                     if fields.len() >= limit { return Err(HeapError::Limit); }
@@ -599,8 +643,39 @@ impl Heap {
             _ => return Err(HeapError::WrongKind),
         };
         let id = self.reference_for(&raw)?;
-        self.bind_property(object, name, id)?;
+        self.bind_property_at(object, name, id, slot)?;
         Ok(id)
+    }
+    // Keep the declared layout and distinguish unset typed fields from fields
+    // that have never been initialized. Only the former can invoke __get.
+    pub(crate) fn explicitly_unset(&self, object: ObjectId, name: &[u8],slot:Option<u8>) -> Result<bool, HeapError> {
+        match self.node(object.0)? {
+            Node::Object { class, fields, unset_declared } => {
+                if *unset_declared == 0 { return Ok(false); }
+                self.class_lookup_fields(*class,fields.len(),name)?;
+                Ok(Self::field_position(fields, name, slot)?.is_some_and(|i|
+                    1u64.checked_shl(i as u32).is_some_and(|bit| unset_declared & bit != 0)))
+            }
+            _ => Ok(false),
+        }
+    }
+    pub(crate) fn unset_declared(&mut self, object: ObjectId, name: &[u8], slot: Option<u8>) -> Result<(), HeapError> {
+        self.class_lookup(object,name)?;
+        let (index, old) = match self.node(object.0)? {
+            Node::Object { fields, .. } => Self::field_position(fields, name, slot)?
+                .map(|i| (i,binding(&fields[i].1))).ok_or(HeapError::WrongKind)?,
+            _ => return Err(HeapError::WrongKind),
+        };
+        let bit=1u64.checked_shl(index as u32).ok_or(HeapError::Limit)?;
+        self.transition_direct_link(BindingKind::Property, old, None)?;
+        match self.node_mut(object.0)? {
+            Node::Object { fields,unset_declared,.. } => {
+                fields[index].1=Value::Undefined;
+                *unset_declared |= bit;
+                Ok(())
+            }
+            _ => Err(HeapError::WrongKind),
+        }
     }
     pub(crate) fn unset_property(&mut self, object: ObjectId, name: &[u8]) -> Result<(), HeapError> {
         if self.object_class(object)?!=0{return Err(HeapError::WrongKind);}
@@ -740,6 +815,38 @@ impl Heap {
             self.retire(i);
         }
         Ok(result)
+    }
+    /// Trace request-local object tables. A weak entry retains its payload only
+    /// when both the table and the key are independently reachable. Revisit
+    /// deferred edges until no newly retained payload can unlock another key.
+    pub(crate) fn collect_units<'a>(&mut self,mut roots:Vec<&'a Value>,
+        mut entries:Vec<(ObjectId,ObjectId,&'a Value)>,destructors:&[ObjectId],budget:usize)
+        ->Result<(Option<ObjectId>,usize),HeapError>{
+        if self.pending.is_some(){return Err(HeapError::FinalizerPending)}
+        let mut work=0usize;
+        loop{
+            let (marked,visited)=self.trace(&roots)?;
+            work=work.saturating_add(visited).saturating_add(entries.len());
+            if work>budget{return Err(HeapError::Limit)}
+            let before=roots.len();
+            entries.retain(|&(map,key,v)|{
+                if self.is_live(map)&&self.is_live(key)&&marked[map.0.index()]&&marked[key.0.index()]{
+                    roots.push(v);
+                    false
+                }else{true}
+            });
+            if before!=roots.len(){continue}
+            if let Some(&id)=destructors.iter().find(|id|self.is_live(**id)&&!marked[id.0.index()]){
+                return Ok((Some(id),work))
+            }
+            if self.next_finalizer(&marked).is_some(){return Err(HeapError::FinalizationRequired)}
+            let start=self.free_display_handles.len();
+            let swept=self.sweep(marked,work)?;
+            // A batch of unreachable objects releases descendants before
+            // reusing the oldest handle in the batch. Keep the VM unchanged.
+            self.free_display_handles[start..].reverse();
+            return Ok((None,swept.visited_values))
+        }
     }
     /// Legacy explicit GC; refuses to discard an object with a scheduled finalizer.
     pub fn collect(&mut self) -> Result<Collection, HeapError> {

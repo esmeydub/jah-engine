@@ -131,8 +131,19 @@ impl<'a> Cursor<'_, 'a, '_> {
                 let close = if token.k == K::Array { self.expect(K::Lp)?; K::Rp } else { K::Rs };
                 if self.token().k != close {
                     loop {
-                        self.expr(0, depth + 1)?;
-                        if self.token().k == K::Arrow { self.take()?; self.expr(0, depth + 1)?; }
+                        if self.token().k == K::Ellipsis {
+                            self.take()?;
+                            // A literal array is admissible with ordinary
+                            // spread semantics. Other values need the
+                            // separate constant-expression failure path.
+                            if !matches!(self.token().k, K::Ls | K::Array) {
+                                return Err(err(self.token().pos, "expected literal array in constant unpack"));
+                            }
+                            self.prefix(depth + 1)?;
+                        } else {
+                            self.expr(0, depth + 1)?;
+                            if self.token().k == K::Arrow { self.take()?; self.expr(0, depth + 1)?; }
+                        }
                         if self.token().k == close { break; }
                         self.expect(K::Comma)?;
                         if self.token().k == close { break; }
@@ -142,12 +153,24 @@ impl<'a> Cursor<'_, 'a, '_> {
             },
             _ => return Err(err(token.pos, "unsupported operation in global constant expression")),
         }
-        // Namespace lowering turns a literal C::class into NameLiteral. The
-        // preliminary scan sees the original tokens, and admits only that
-        // already-supported form, never a class constant or static call.
-        if self.token().k == K::Scope && self.tokens.get(self.at + 1).is_some_and(|next| next.k == K::Class) {
+        // Class-constant syntax has no argument list. Resolution happens
+        // in the linker before the regular expression compiler runs.
+        if self.token().k == K::Scope && matches!(token.k, K::Name(_) | K::Count | K::Namespace | K::NamespaceSeparator) {
             self.take()?;
+            let member = self.take()?;
+            if !matches!(member.k, K::Class | K::Name(_)) || self.token().k == K::Lp {
+                return Err(err(member.pos, "expected class constant name"));
+            }
+        }
+        let literal_receiver = matches!(token.k,
+            K::Num(_) | K::Str(..) | K::NameLiteral(_) | K::Null | K::True | K::False)
+            || matches!(token.k, K::Name(name) if super::SourceConstant::named(name).is_some());
+        if literal_receiver && matches!(self.token().k, K::Member | K::NullsafeMember) {
             self.take()?;
+            let field = self.take()?;
+            if !matches!(field.k, K::Name(_)) {
+                return Err(err(field.pos, "expected literal property name"));
+            }
         }
         while self.token().k == K::Ls {
             self.take()?;

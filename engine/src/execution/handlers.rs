@@ -12,6 +12,7 @@ pub enum DiagnosticEvent {
     Decrement,
     Length,
     DeprecatedCall,
+    BuiltinDeprecation,
     FatalDeprecation,
     User,
 }
@@ -155,14 +156,14 @@ impl Handlers {
                 }
                 Value::Null
             }
-            User | DeprecatedCall => {
+            User | DeprecatedCall | BuiltinDeprecation => {
                 let Value::Bytes(message) = input else {
                     return Err(Error::UnsupportedOperands);
                 };
-                severity = if matches!(event, DeprecatedCall) {
-                    16384
-                } else {
-                    level
+                severity = match event {
+                    DeprecatedCall => 16384,
+                    BuiltinDeprecation => 8192,
+                    _ => level,
                 };
                 text = message.as_bytes();
                 Value::Bool(true)

@@ -26,6 +26,14 @@ pub(super) fn inspect_file(s:&[u8],error:&CompileError,path:Option<&std::path::P
     if s.len() > 32768 {
         return None;
     }
+    let quoted = |problem:&CompileError| match problem.message {
+        "quoted interpolation offset" => emit(problem.offset,true,
+            r#"syntax error, unexpected string content "", expecting "-" or identifier or variable or number"#),
+        "double quoted interpolation offset" => emit(problem.offset,true,
+            r#"syntax error, unexpected double-quote mark, expecting "-" or identifier or variable or number"#),
+        _ => None,
+    };
+    if let Some(diagnostic) = quoted(error) { return Some(diagnostic); }
     let mut pos = error.offset;
     match error.message {
         "unterminated document literal"=>{
@@ -72,6 +80,11 @@ pub(super) fn inspect_file(s:&[u8],error:&CompileError,path:Option<&std::path::P
         _ => {}
     }
     let (mut tokens, docs) = tokenize(s, true).ok()?;
+    if error.message == "unsupported keyword" && !docs.is_empty() {
+        if let Err(problem) = super::document::prepare_all(&docs) {
+            if let Some(diagnostic) = quoted(&problem) { return Some(diagnostic); }
+        }
+    }
     if error.message == "invalid document body indentation" {
         let doc = docs.iter().rev().find(|d| d.origin <= pos)?;
         if s[doc.origin..].windows(2).any(|w| w == b"${") {

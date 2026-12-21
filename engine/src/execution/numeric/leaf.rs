@@ -1,5 +1,5 @@
 //! Proof for the compact call ABI, after full IR and source validation.
-//! No nested activation, identity-bearing slot, callee diagnostic or unwind
+//! No escaping identity, callee diagnostic or unwind
 //! can be observed. A failed proof selects the ordinary VM before execution.
 use super::{lower, Code, DataError, Error, Instruction, Op, Slot};
 use crate::execution::{Function, MAX_ACTIVE_SLOTS};
@@ -59,21 +59,152 @@ fn eligible(f: &Function, main_slots: usize) -> bool {
     false
 }
 
+// Flatten bounded direct calls into disjoint scratch ranges. A parameter
+// transfer replaces Call and a result transfer replaces Return, preserving
+// one dispatch per original instruction. The same walk proves and emits.
+fn expand(
+    fs: &[Function],
+    index: usize,
+    base: usize,
+    result: Option<usize>,
+    depth: usize,
+    fuel: &mut usize,
+    emit: &mut impl FnMut(Code, usize) -> bool,
+) -> Option<()> {
+    let f = fs.get(index)?;
+    let end = base.checked_add(f.slots)?;
+    if depth > 8
+        || end > MAX_ACTIVE_SLOTS
+        || f.slots > MAX_LOCALS
+        || f.params > f.slots
+        || (f.ref_mask != 0 && (depth != 1 || f.ref_mask != 1 || f.params != 1))
+    {
+        return None;
+    }
+    let mut defined = [false; MAX_LOCALS];
+    defined[..f.params].fill(true);
+    for i in &f.code {
+        *fuel = fuel.checked_sub(1)?;
+        let (dst, code) = match i {
+            Instruction::Const { dst, value } => {
+                (*dst, Code::Const(base + dst, Slot::from_value(value)?))
+            }
+            Instruction::Copy { dst, src } if defined[*src] => {
+                (*dst, Code::Copy(base + dst, base + src))
+            }
+            Instruction::Clear { slot } if *slot != 0 || f.ref_mask == 0 => {
+                defined[*slot] = false;
+                if !emit(Code::Clear(base + slot), end) {
+                    return None;
+                }
+                continue;
+            }
+            Instruction::Binary {
+                dst,
+                op,
+                left,
+                right,
+            } if (pure(*op) || matches!(op, Op::IncrementNumeric))
+                && defined[*left]
+                && defined[*right] =>
+            {
+                (
+                    *dst,
+                    lower(&Instruction::Binary {
+                        dst: base + dst,
+                        op: *op,
+                        left: base + left,
+                        right: base + right,
+                    })?,
+                )
+            }
+            Instruction::Call {
+                dst,
+                function,
+                args,
+            } if args.len() == 1 && defined[args[0]] && fs.get(*function)?.params == 1 => {
+                if !emit(Code::Copy(end, base + args[0]), end) {
+                    return None;
+                }
+                expand(fs, *function, end, Some(base + dst), depth + 1, fuel, emit)?;
+                defined[*dst] = true;
+                continue;
+            }
+            Instruction::Return { src } if defined[*src] => {
+                return emit(
+                    match result {
+                        Some(dst) => Code::Copy(dst, base + src),
+                        None => Code::Return(base + src),
+                    },
+                    end,
+                )
+                .then_some(())
+            }
+            _ => return None,
+        };
+        if !emit(code, end) {
+            return None;
+        }
+        defined[dst] = true;
+    }
+    None
+}
+
+fn borrowed(program: &[Instruction], pc: usize, fs: &[Function]) -> bool {
+    let Some(
+        [Instruction::BindAlias { dst: temp, src }, Instruction::Call {
+            dst,
+            function,
+            args,
+        }, Instruction::Clear { slot }],
+    ) = program.get(pc..pc + 3)
+    else {
+        return false;
+    };
+    src != temp
+        && dst != temp
+        && dst != src
+        && temp == slot
+        && args.as_slice() == [*temp]
+        && fs[*function].ref_mask == 1
+}
+
 pub(in crate::execution) fn accepts(
     program: &[Instruction],
     main_slots: usize,
     functions: &[Function],
 ) -> bool {
     let mut calls = false;
-    for instr in program {
+    let mut home = None;
+    for (pc, instr) in program.iter().enumerate() {
         match instr {
-            Instruction::Call { .. } => calls = true,
+            Instruction::Call { function, .. } => {
+                if functions[*function].ref_mask != 0
+                    && (pc == 0 || !borrowed(program, pc - 1, functions))
+                {
+                    return false;
+                }
+                calls = true;
+            }
+            Instruction::BindAlias { src, .. } if borrowed(program, pc, functions) => {
+                if home.replace(*src).is_some_and(|h| h != *src) {
+                    return false;
+                }
+            }
+            Instruction::Jump { target } | Instruction::JumpIfFalse { target, .. } => {
+                // No branch can enter an active borrow.
+                if (1..=2).any(|n| {
+                    target.checked_sub(n).is_some_and(|p| {
+                        matches!(program.get(p), Some(Instruction::BindAlias { .. }))
+                    })
+                }) {
+                    return false;
+                }
+            }
             Instruction::Binary { op, .. }
                 if pure(*op) || matches!(op, Op::IncrementNumeric | Op::DecrementNumeric) => {}
             Instruction::Const { .. }
             | Instruction::Copy { .. }
-            | Instruction::Jump { .. }
-            | Instruction::JumpIfFalse { .. }
             | Instruction::Clear { .. }
             | Instruction::Emit { .. }
             | Instruction::Return { .. }
@@ -83,7 +214,23 @@ pub(in crate::execution) fn accepts(
             _ => return false,
         }
     }
-    calls && functions.iter().all(|f| eligible(f, main_slots))
+    if let Some(h) = home {
+        if program
+            .iter()
+            .any(|i| matches!(i,Instruction::Clear{slot} if *slot==h))
+        {
+            return false;
+        }
+    }
+    let mut fuel = 8192;
+    calls
+        && functions.iter().enumerate().all(|(i, f)| {
+            eligible(f, main_slots)
+                || expand(functions, i, main_slots, None, 1, &mut fuel, &mut |_, _| {
+                    true
+                })
+                .is_some()
+        })
 }
 
 // Each body is lowered once, even with multiple call sites. Its unreachable
@@ -94,17 +241,19 @@ pub(super) fn prepare(functions: &[Function]) -> Result<(Vec<Vec<Code>>, Vec<Slo
         .try_reserve_exact(functions.len())
         .map_err(|_| DataError::AllocationFailed)?;
     let mut size = 0;
-    for f in functions {
+    for (index, f) in functions.iter().enumerate() {
         size = size.max(f.slots);
         let mut code = Vec::new();
-        code.try_reserve_exact(f.code.len())
-            .map_err(|_| DataError::AllocationFailed)?;
-        for instr in &f.code {
-            code.push(lower(instr).ok_or(Error::InvalidProgram)?);
-            if matches!(instr, Instruction::Return { .. }) {
-                break;
+        let mut fuel = usize::MAX;
+        expand(functions, index, 0, None, 1, &mut fuel, &mut |op, end| {
+            size = size.max(end);
+            if code.try_reserve(1).is_err() {
+                return false;
             }
-        }
+            code.push(op);
+            true
+        })
+        .ok_or(DataError::AllocationFailed)?;
         bodies.push(code);
     }
     let mut scratch = Vec::new();

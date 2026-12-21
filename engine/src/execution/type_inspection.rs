@@ -6,7 +6,7 @@ use super::{numeric_string, string_operation_work, ByteString, Error, Value};
 pub enum TypeOperation {
     IsNull, IsBool, IsInt, IsFloat, IsString, IsArray, IsObject, IsScalar,
     IsNumeric, IsIterable, IsCountable, IsCallable, MethodExists, ClassExists, InterfaceExists, FunctionExists, GetType, GetDebugType,
-    Sin, Cos, Tan, Degrees, Sqrt, Floor, Ceil, Ln, Log10, Upper, Lower, ToString, ClassVars, Values, Keys, ClassOf, FirstKey, LastKey, FirstValue, ArrayKeyExists, ArrayIsList, PropertyExists, StrContains, StrStartsWith, StrEndsWith, IsNan, IsFinite, IsInfinite, Chr, Ord,
+    Sin, Cos, Tan, Degrees, Sqrt, Floor, Ceil, Ln, Log10, Upper, Lower, ToString, ClassMethods, ClassVars, Values, Keys, ClassOf, CurrentKey, FirstKey, LastKey, FirstValue, ArrayKeyExists, ArrayIsList, PropertyExists, StrContains, StrStartsWith, StrEndsWith, IsNan, IsFinite, IsInfinite, Chr, Ord,
 }
 
 impl TypeOperation {
@@ -38,6 +38,7 @@ impl TypeOperation {
             (b"strtoupper",TypeOperation::Upper),
             (b"strtolower",TypeOperation::Lower),
             (b"strval",TypeOperation::ToString),
+            (b"get_class_methods",TypeOperation::ClassMethods),
             (b"get_class_vars",TypeOperation::ClassVars),
             (b"array_values",TypeOperation::Values),
             (b"array_keys",TypeOperation::Keys),
@@ -45,7 +46,7 @@ impl TypeOperation {
             (b"array_key_last",TypeOperation::LastKey),
             (b"current",TypeOperation::FirstValue),
             (b"reset",TypeOperation::FirstValue),
-            (b"key",TypeOperation::FirstKey),
+            (b"key",TypeOperation::CurrentKey),
             (b"array_key_exists", TypeOperation::ArrayKeyExists),
             (b"array_is_list", TypeOperation::ArrayIsList),
             (b"property_exists", TypeOperation::PropertyExists),
@@ -98,7 +99,7 @@ pub(super) fn evaluate(
             *numeric_remaining = numeric_remaining.checked_sub(cost).ok_or(Error::ResourceLimit)?;
             (0..array.len()).all(|i| array.entry(i).is_some_and(|(key, _)| key.as_int() == i64::try_from(i).ok()))
         },
-        ClassVars|Values|Keys=>return Err(Error::UnsupportedOperands),
+        ClassMethods|ClassVars|Values|Keys=>return Err(Error::UnsupportedOperands),
         Upper|Lower|ToString=>{
             let converted=super::scalar_cast::apply(super::CastKind::String,value,limit,output_remaining)?;
             if op==ToString{return Ok(converted)}
@@ -149,7 +150,7 @@ pub(super) fn evaluate(
         // the borrowed-value evaluator is deliberately unable to synthesize a
         // result without the module's validated declaration metadata.
         ClassExists | InterfaceExists | FunctionExists | IsCallable | MethodExists
-        | ClassOf | FirstKey | LastKey | FirstValue | ArrayKeyExists | PropertyExists | StrContains | StrStartsWith | StrEndsWith => return Err(Error::InvalidProgram),
+        | ClassOf | CurrentKey | FirstKey | LastKey | FirstValue | ArrayKeyExists | PropertyExists | StrContains | StrStartsWith | StrEndsWith => return Err(Error::InvalidProgram),
         IsNumeric => match value {
             Value::Int(_) | Value::Float(_) => true,
             Value::Bytes(bytes) => {
@@ -237,9 +238,10 @@ pub(super) fn method_exists(
     let method = values.get(&super::ArrayKey::int(1)).ok_or(Error::InvalidProgram)?;
     let Value::Bytes(method) = heap.dereference(method)? else { return Err(Error::UnsupportedOperands); };
     let member = method.as_bytes();
+    let closure_method = || [b"__invoke".as_slice(),b"bindTo",b"bind",b"call",b"fromCallable",b"__construct"].iter().any(|n|member.eq_ignore_ascii_case(n));
     let (class, class_name_only) = match heap.dereference(receiver)? {
         Value::Object(id) => {
-            if heap.closure_function(*id)?.is_some(){return Ok([b"__invoke".as_slice(),b"bindTo",b"bind",b"call",b"fromCallable",b"__construct"].iter().any(|n|member.eq_ignore_ascii_case(n)))}
+            if heap.closure_function(*id)?.is_some(){return Ok(closure_method())}
             if let Some(data)=heap.throwable(*id)? {
                 if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(data.class()==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());
@@ -250,6 +252,7 @@ pub(super) fn method_exists(
         },
         Value::Bytes(class) => {
             let bytes = class.as_bytes().strip_prefix(b"\\").unwrap_or(class.as_bytes());
+            if bytes.eq_ignore_ascii_case(b"Closure"){return Ok(closure_method());}
             if let Some(class)=super::ThrowableClass::named(bytes) {
                 if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(class==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());

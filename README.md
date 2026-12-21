@@ -29,29 +29,43 @@ cargo test --release --offline --locked --no-fail-fast
 
 Para una comprobación incremental durante el desarrollo se puede ejecutar `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` desde `engine`. El comando `python3 tools/group_tests.py` comprueba la agrupación de las pruebas de integración.
 
-## Estado de R68
+## Estado de R80
 
 | Indicador | Resultado |
 |---|---:|
-| PHPT aprobados en ambos modos de arrays | 1.976 de 4.920 (40,16 %) |
-| Ganancias frente a R67 | 124 |
-| Aprobaciones de R67 perdidas | 0 |
-| Pruebas Rust aprobadas | 2.311 |
-| Comparaciones diferenciales aprobadas | 2.058 |
+| PHPT aprobados en ambos modos de arrays | 2.488 de 4.920 (50,57 %) |
+| Ejecuciones normales | 1.562 |
+| Errores fatales esperados | 926 |
+| Ganancias frente a R79 | 223 |
+| Aprobaciones de R79 perdidas | 0 |
+| Pruebas Rust aprobadas | 2.613 |
+| Comparaciones diferenciales aprobadas | 2.768 |
 
-El catálogo Zend seleccionado de PHP 8.4.27 incluye 310 casos pendientes del arnés. Se conservaron las 1.852 aprobaciones de R67. De las 124 nuevas, 57 terminaron normalmente y 67 reprodujeron errores esperados. Las 248 ejecuciones coincidieron con PHP oficial en salida estándar, salida de error y código de retorno.
+La actualización desde R68 reúne las revisiones R69 a R80. Se conservaron los 2.265 PHPT aprobados en R79. Los 223 casos nuevos terminaron normalmente y coincidieron con PHP 8.4.27 en salida estándar, salida de error y código de retorno en ambos modos. El denominador incluye 310 casos pendientes del arnés.
 
-R67 añadió soporte para cambiar el receptor de los cierres, conservar sus capturas y respetar la visibilidad de las propiedades. R68 amplía las conversiones entre objetos y arrays, la evaluación de parámetros opcionales, las lecturas de propiedades por nombre calculado y las trazas de llamadas. La evaluación diferida se limita al último parámetro simple sin tipo de funciones con nombre.
+R80 incorpora la suspensión y reanudación de generadores en el intérprete de unidades, incluida la delegación con `yield from`. También amplía el soporte de iteradores, referencias, enumeraciones, traits, reflexión y recolección de ciclos. Siguen pendientes algunas expresiones anidadas con `yield`, generadores por referencia y casos de cierre excepcional.
 
-En las mediciones locales, las llamadas anidadas tardaron un 11,26 % más que en R67 y el paso por referencia un 10,69 % más. Ambas cargas superaron el umbral de revisión del 10 %.
+### Aplicaciones probadas
+
+| Aplicación | Composer | Arranque | GET /ping con 200 pong |
+|---|---|---|---|
+| flight v3.19.5 | Sí | Sí | Sí |
+| slim 4.16.2 | Sí | Sí | Sí |
+| codeigniter v4.7.7 | Sí | Sí | Sí |
+| laravel v12.77.0 | Sí | Sí | Sí |
+| symfony v7.4.27 | Sí | Sí | Sí |
+
+Las cinco aplicaciones cargaron Composer, arrancaron y procesaron una petición dentro de la CLI en los dos modos. Laravel y Symfony completaron por primera vez las tres etapas en R80. Symfony usó la caché de producción ya generada. Las pruebas cubren estos recorridos concretos y no acreditan compatibilidad completa con los frameworks.
+
+Las ocho cargas pequeñas tuvieron una mediana menor que PHP en el equipo de prueba. En las peticiones de aplicación, PHP fue más rápido en cuatro de las cinco. Frente a R79, el tiempo mediano subió un 6,5 % en Flight, un 6,6 % en Slim y un 15,2 % en CodeIgniter.
 
 ## Contenido
 
 - [Motor](engine/src), [pruebas](engine/tests), [casos de ejemplo](engine/fixtures) y [documentación técnica](engine/docs).
-- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R67 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark).
+- [Comparación de velocidad y memoria](benchmark/INFORME.md) frente a R79 y PHP oficial, con [protocolo](benchmark/PROTOCOLO.md) y [cargas PHP](benchmark).
 - [Reglas del proyecto](REGLAS_DE_TRABAJO_PHP_RUST.md).
 
-El manifiesto cubre los 1.458 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R68 en el laboratorio.
+El manifiesto cubre los 1.492 archivos del motor. Las herramientas de laboratorio requieren recursos externos, entre ellos el catálogo PHPT, el arnés y los binarios de referencia. Los resultados anteriores corresponden a la validación de R80 en el laboratorio.
 
 ## Autor y organización de desarrollo
 

@@ -37,14 +37,26 @@ fn order(a: &Value, b: &Value, depth: usize, remaining: &mut usize, string_limit
             // The bound also terminates comparisons of distinct recursive graphs.
             if depth >= MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
             if lhs.len() != rhs.len() { return Ok(sign(lhs.len().cmp(&rhs.len()))); }
-            for (key, value) in lhs {
+            for (index, (key, value)) in lhs.iter().enumerate() {
                 charge(remaining, 1)?;
+                // Declared fields retain their position on clone and unset.
+                // The same spelling can denote multiple private slots. Extra
+                // dynamic properties may instead have a different order.
                 let mut found = None;
-                for (other_key, other_value) in rhs {
-                    // Account for every linear lookup, including unsuccessful probes.
-                    charge(remaining, 1 + key.len().max(other_key.len()))?;
-                    if key.as_bytes() == other_key.as_bytes() {
-                        found = Some(other_value); break;
+                if left_class != 0 {
+                    let (right_key, right_value) = &rhs[index];
+                    charge(remaining, 1 + key.len().max(right_key.len()))?;
+                    if key.as_bytes() == right_key.as_bytes() {
+                        found = Some(right_value);
+                    }
+                }
+                if found.is_none() {
+                    for (other_key, other_value) in rhs {
+                        charge(remaining, 1 + key.len().max(other_key.len()))?;
+                        if key.as_bytes() == other_key.as_bytes() {
+                            found = Some(other_value);
+                            break;
+                        }
                     }
                 }
                 let Some(other) = found else { return Ok(1); };

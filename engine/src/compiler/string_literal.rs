@@ -41,7 +41,12 @@ pub(super) fn scan<'a>(s: &'a [u8], i: &mut usize, pos: usize) -> Result<(&'a [u
 
 pub(super) struct Interpolation<'a> {
     pub(super) name: &'a [u8],
-    pub(super) offset: Option<&'a [u8]>,
+    pub(super) access: Access<'a>,
+}
+pub(super) enum Access<'a> {
+    Value,
+    Offset(&'a [u8]),
+    Property(&'a [u8]),
 }
 
 // Unbraced interpolation uses the spelling of a literal offset, rather
@@ -86,12 +91,38 @@ fn variable_at(source: &[u8], at: usize, origin: usize) -> Result<Option<(usize,
         return Err(err(origin + at, "special variable unsupported"));
     }
     if braced {
+        if let Some(body) = tail.strip_prefix(b"->") {
+            let width = body.iter().take_while(|&&b| super::ident_more(b)).count();
+            if width == 0 || !super::ident(body[0]) || body.get(width) != Some(&b'}') {
+                return Err(invalid());
+            }
+            return Ok(Some((end + 3 + width, Interpolation {
+                name, access: Access::Property(&body[..width]),
+            })));
+        }
+        if let Some(body) = tail.strip_prefix(b"[") {
+            let quote = *body.first().filter(|&&b| matches!(b, b'\'' | b'"')).ok_or_else(invalid)?;
+            let key = &body[1..];
+            let len = key.iter().position(|&b| b == quote).ok_or_else(invalid)?;
+            if !key[len+1..].starts_with(b"]}") || key[..len].contains(&b'\\')
+                || quote == b'"' && key[..len].contains(&b'$') {
+                return Err(invalid());
+            }
+            return Ok(Some((end + 5 + len, Interpolation {
+                name, access: Access::Offset(&key[..len]),
+            })));
+        }
         if !tail.starts_with(b"}") { return Err(invalid()); }
-        return Ok(Some((end + 1, Interpolation { name, offset: None })));
+        return Ok(Some((end + 1, Interpolation { name, access: Access::Value })));
     }
     if let Some(body) = tail.strip_prefix(b"[") {
+        match body.first() {
+            Some(b'\'') => return Err(err(origin + end + 1, "quoted interpolation offset")),
+            Some(b'"') => return Err(err(origin + end + 1, "double quoted interpolation offset")),
+            _ => {}
+        }
         let (offset, width) = literal_offset(body).ok_or_else(invalid)?;
-        return Ok(Some((end + 1 + width, Interpolation { name, offset: Some(offset) })));
+        return Ok(Some((end + 1 + width, Interpolation { name, access: Access::Offset(offset) })));
     }
     let extended = [b"->".as_slice(), b"?->"].into_iter()
         .any(|op| tail.strip_prefix(op).and_then(|after| after.first())
@@ -99,7 +130,7 @@ fn variable_at(source: &[u8], at: usize, origin: usize) -> Result<Option<(usize,
     if extended || tail.first().is_some_and(|&b| b >= 0x80) {
         return Err(invalid());
     }
-    Ok(Some((end, Interpolation { name, offset: None })))
+    Ok(Some((end, Interpolation { name, access: Access::Value })))
 }
 
 /// Yields each literal fragment followed by its interpolated value, if any.

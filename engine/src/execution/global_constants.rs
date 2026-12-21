@@ -72,7 +72,17 @@ struct Entry {
     value: Value,
 }
 
-enum Builtin { Value(Value), Newline }
+enum Builtin { Value(Value), Text(&'static [u8]) }
+// Compatibility target shared by direct reads, defined() and constant().
+pub(crate) fn version_number(name: &[u8]) -> Option<i64> {
+    match name {
+        b"PHP_VERSION_ID" => Some(80427),
+        b"PHP_MAJOR_VERSION" => Some(8),
+        b"PHP_MINOR_VERSION" => Some(4),
+        b"PHP_RELEASE_VERSION" => Some(27),
+        _ => None,
+    }
+}
 fn builtin(name: &[u8]) -> Option<Builtin> {
     let value = if name.eq_ignore_ascii_case(b"true") { Value::Bool(true) }
         else if name.eq_ignore_ascii_case(b"false") { Value::Bool(false) }
@@ -95,7 +105,13 @@ fn builtin(name: &[u8]) -> Option<Builtin> {
                 b"INI_PERDIR" => 2,
                 b"INI_SYSTEM" => 4,
                 b"INI_ALL" => 7,
-                b"PHP_EOL" => return Some(Builtin::Newline),
+                b"PHP_EOL" => return Some(Builtin::Text(b"\n")),
+                b"PHP_SAPI" => return Some(Builtin::Text(b"cli")),
+                b"PHP_VERSION" => return Some(Builtin::Text(b"8.4.27")),
+                b"PHP_EXTRA_VERSION" => return Some(Builtin::Text(b"")),
+                b"DIRECTORY_SEPARATOR" => return Some(Builtin::Text(b"/")),
+                b"PATH_SEPARATOR" => return Some(Builtin::Text(b":")),
+                key if version_number(key).is_some() => version_number(key)?,
                 _ => i64::from(crate::ini::Settings::error_constant(name)?),
             };
             Value::Int(integer)
@@ -148,7 +164,7 @@ impl Registry {
             charge(&mut self.remaining, 2)?;
             return Ok(Some(match value {
                 Builtin::Value(value) => value,
-                Builtin::Newline => Value::Bytes(ByteString::from_bytes(b"\n", limits.string_bytes)?),
+                Builtin::Text(text) => Value::Bytes(ByteString::from_bytes(text, limits.string_bytes)?),
             }));
         }
         let Some(index) = self.find(name, prefix)? else { return Ok(None); };

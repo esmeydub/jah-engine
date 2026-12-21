@@ -4,6 +4,9 @@ use std::path::Path;
 use crate::execution::trace::{Body, ClosureIdentity, Layout, Site};
 mod handlers;
 mod request;
+mod local_files;
+pub(crate) mod units;
+pub use local_files::link_local_files;
 mod string_literal;
 mod precedence;
 mod classes;
@@ -167,7 +170,10 @@ fn tokenize(s: &[u8], inspect:bool) -> Result<(Vec<Token<'_>>, Vec<document::Doc
     lex_mode(s,inspect,false)
 }
 fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<document::Document<'_>>),CompileError>{
-    if s.len() > SOURCE_LIMIT { return Err(err(0, "source limit")); }
+    lex_units(s,inspect,linking,false)
+}
+fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_>>,Vec<document::Document<'_>>),CompileError>{
+    if s.len() > if units {SOURCE_LIMIT*8}else{SOURCE_LIMIT} { return Err(err(0, "source limit")); }
     let mut ts = Vec::new();
     let mut docs = Vec::new();
     let mut i = 0;
@@ -225,6 +231,7 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
             let key=&tail[2..end];
             let name=if key.eq_ignore_ascii_case(b"true"){b"1".as_slice()}
                 else if key.eq_ignore_ascii_case(b"false")||key.eq_ignore_ascii_case(b"null"){b"".as_slice()}
+                else if units && key.len()>1 && key[0]==b'$' && ident(key[1]) && key[2..].iter().copied().all(ident_more){key}
                 else if decimal_variable(key){key}
                 else if key.len()>=2 && matches!(key[0],39|34) && key[0]==key[key.len()-1] && key[1..key.len()-1].iter().copied().all(ident_more){
                     &key[1..key.len()-1]
@@ -234,6 +241,7 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
             K::Var(name)
         } else if c == b'$' {
             i += 1; let start = i;
+            if units && s.get(i)==Some(&b'$'){i+=1;}
             if !s.get(i).is_some_and(|&b| ident(b)) { return Err(err(pos,"unsupported variable name")); }
             i += 1; while s.get(i).is_some_and(|&b| ident_more(b)) { i += 1; }
             let name = &s[start..i];
@@ -265,7 +273,18 @@ fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<docum
         } else if matches!(c, b'\'' | b'"') || (matches!(c, b'b' | b'B') && matches!(s.get(i+1), Some(b'\'' | b'"'))) {
             if matches!(c, b'b' | b'B') { i += 1; }
             let origin = i + 1;
-            let (raw, double, interpolated) = string_literal::scan(s, &mut i, pos)?;
+            let (raw, double, interpolated) = if units {
+                // Module expressions are resolved only in the active call frame.
+                let quote=s[i];
+                i+=1;
+                let begin=i;
+                while i<s.len() && s[i]!=quote {
+                    i+=if s[i]==b'\\'{2}else{1};
+                }
+                if i>=s.len(){return Err(err(pos,"unterminated module literal"));}
+                i+=1;
+                (&s[begin..i-1],quote==b'"',false)
+            }else{string_literal::scan(s, &mut i, pos)?};
             let kind = if double { LiteralKind::Double } else { LiteralKind::Single };
             if interpolated { K::Interpolated(raw, origin, kind) } else { K::Str(raw, kind) }
         } else if ident(c) {
@@ -432,7 +451,7 @@ fn integer_constant(name: &[u8]) -> Option<i64> {
         b"INI_PERDIR" => Some(2),
         b"INI_SYSTEM" => Some(4),
         b"INI_ALL" => Some(7),
-        _ => crate::ini::Settings::error_constant(name).map(i64::from),
+        _ => execution::global_constants::version_number(name).or_else(||crate::ini::Settings::error_constant(name).map(i64::from)),
     }
 }
 
@@ -509,7 +528,7 @@ struct ArrowCapture<'a> {
     // No placeholder may survive into an emitted CreateClosure instruction.
     unresolved: Vec<(&'a [u8], usize)>,
 }
-struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool,optional_receiver:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
+struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_returns:link::globals::Plans<'a>,global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool,optional_receiver:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
 impl<'a> Parser<'a> {
     fn cur(&self) -> Token<'a> { self.ts[self.at] }
     fn error(&self, m: &'static str) -> CompileError { err(self.cur().pos,m) }
@@ -970,7 +989,13 @@ impl<'a> Parser<'a> {
             if let Some(interpolation) = interpolation {
                 let array = self.variable(interpolation.name)?;
                 let array=self.handler_read(array,offset)?;
-                let part = if let Some(raw_key) = interpolation.offset {
+                let part = if let string_literal::Access::Property(property) = interpolation.access {
+                    let name = ByteString::from_bytes(property, self.limits.string_bytes)
+                        .map_err(|_| err(offset, "property name capacity"))?;
+                    let dst = self.slot()?;
+                    self.emit(I::PropertyGet { dst, object: array, name })?;
+                    dst
+                } else if let string_literal::Access::Offset(raw_key) = interpolation.access {
                     let value = match crate::ArrayKey::bytes(raw_key).as_int() {
                         Some(index) => Value::Int(index),
                         None => Value::Bytes(ByteString::from_bytes(raw_key, self.limits.string_bytes)
@@ -1047,6 +1072,11 @@ impl<'a> Parser<'a> {
     // and other computations retain their ordinary (non-quiet) semantics.
     fn quietify(&mut self,start:usize,mut wanted:usize,chain:&Chain,mode:QuietMode){
         let terminal = wanted;
+        let property_mode = |slot| match (mode,slot==terminal) {
+            (QuietMode::Isset,true) => execution::QuietPropertyMode::Isset,
+            (QuietMode::Empty,true) => execution::QuietPropertyMode::Empty,
+            _ => execution::QuietPropertyMode::Value,
+        };
         let quiet_variable_chain = mode != QuietMode::Coalesce
             && matches!(chain.last, AccessKind::Property | AccessKind::Dimension);
         let mut guards = chain.guards.iter().rev().peekable();
@@ -1073,7 +1103,8 @@ impl<'a> Parser<'a> {
                 }
                 I::ElementPathGet{dst,array,parent,key,..} if *dst==wanted=>Some((I::ElementPathGet{dst:*dst,array:*array,parent:*parent,key:*key,quiet:true},*array)),
                 I::ArrayGet{dst,array,key} if *dst==wanted=>Some((I::QuietArrayGet{dst:*dst,array:*array,key:*key},*array)),
-                I::PropertyGet{dst,object,name} if *dst==wanted=>Some((I::QuietPropertyGet{dst:*dst,object:*object,name:name.share()},*object)),
+                I::PropertyGet{dst,object,name} if *dst==wanted=>Some((I::QuietPropertyGet{dst:*dst,object:*object,name:name.share(),mode:property_mode(*dst)},*object)),
+                I::ComputedRead{dst,object,key,..} if *dst==wanted&&self.php_diagnostics=>Some((I::ComputedRead{dst:*dst,object:*object,key:*key,quiet:Some(property_mode(*dst))},*object)),
                 _=>None,
             };
             if let Some((instruction,base))=next{*i=instruction;wanted=base;}
@@ -1565,7 +1596,7 @@ impl<'a> Parser<'a> {
             let inherited = &self.classes[parent];
             crate::memory::reserve(&mut fields,inherited.properties.len(),execution::MAX_CLASS_PROPERTIES).map_err(|_|self.error("inherited field metadata capacity"))?;
             for (i,_) in inherited.properties.iter().enumerate() {
-                fields.push(self.type_infos[parent].fields.get(i).copied().unwrap_or(Field {readonly:false,owner:parent,prototype_owner:parent,visibility:Visibility::Public,setter:None,contract:None}));
+                fields.push(self.type_infos[parent].fields.get(i).copied().unwrap_or(Field {slot:i as u8,readonly:false,owner:parent,prototype_owner:parent,visibility:Visibility::Public,setter:None,contract:None}));
             }
             let mut cost = 0usize;
             for (key, value) in &inherited.properties {
@@ -1657,8 +1688,19 @@ impl<'a> Parser<'a> {
                     .map_err(|_| self.error("declared property capacity"))?;
                 declared_properties.push(n);
                 if readonly && self.cur().k==K::Assign{return Err(self.error("readonly default"));}
-                let mut value=if self.eat(K::Assign){self.default_value()?}else{
-                    if contract.is_some(){Value::Undefined}else{Value::Null}
+                let mut value = if self.eat(K::Assign) {
+                    if self.php_diagnostics {
+                        let (value, end, work) = constant_expression::evaluate_property(self)?;
+                        self.at = end;
+                        self.default_work = work;
+                        value
+                    } else {
+                        self.default_value()?
+                    }
+                } else if contract.is_some() {
+                    Value::Undefined
+                } else {
+                    Value::Null
                 };
                 if let Some(ty)=contract {
                     if !matches!(value,Value::Undefined) && !ty.accepts_default(&value) {
@@ -1670,9 +1712,13 @@ impl<'a> Parser<'a> {
                     if ty.kind==execution::ParameterKind::Float { if let Value::Int(n)=value { value=Value::Float(n as f64); } }
                 }
                 self.class_metadata(execution::classes::linked_property_cost(&name,&value,self.limits,true).map_err(|_|self.error("property metadata"))?)?;
-                let mut field=Field {readonly,owner:class,prototype_owner:class,visibility,setter:modifiers.setter,contract};
-                if let Some(index) = descriptor.properties.iter().position(|(key, _)| key.as_bytes() == n) {
+                let mut field=Field {slot:fields.len() as u8,readonly,owner:class,prototype_owner:class,visibility,setter:modifiers.setter,contract};
+                // Private properties belong to the declaring scope. Preserve the
+                // inherited slot and allocate a new one for the same spelling.
+                let inherited = descriptor.properties.iter().rposition(|(key, _)| key.as_bytes() == n);
+                if let Some(index) = inherited.filter(|&i| !self.php_diagnostics || fields[i].visibility != Visibility::Private) {
                     let previous=fields[index];
+                    field.slot=previous.slot;
                     if previous.readonly!=readonly{return Err(err(t.pos,"readonly mismatch"));}
                     let at=self.ts[self.class_plans[class].declaration].pos;
                     let parent_name=self.class_plans[previous.owner].name;
@@ -1712,10 +1758,14 @@ impl<'a> Parser<'a> {
         crate::memory::reserve(&mut self.classes,1,execution::MAX_CLASSES).map_err(|_|self.error("class capacity"))?;
         descriptor.methods.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         // Ordinary public, untyped modules retain their original lookup cost.
-        if fields.iter().all(|f|f.visibility==Visibility::Public && f.contract.is_none()) { fields.clear(); }
+        if fields.iter().all(|f| f.visibility == Visibility::Public && f.contract.is_none())
+            && descriptor.properties.iter().all(|(_, value)| !matches!(value, Value::Array(_)))
+        {
+            fields.clear();
+        }
         else { self.class_metadata(fields.len().checked_mul(32).ok_or_else(||self.error("field metadata limit"))?)?; }
         crate::memory::reserve(&mut self.type_infos,1,execution::MAX_CLASSES).map_err(|_|self.error("type graph capacity"))?;
-        self.type_infos.push(TypeInfo {readonly_class,dynamic,kind,interfaces,fields,constructor});
+        self.type_infos.push(TypeInfo {declared:Vec::new(),readonly_class,dynamic,kind,interfaces,fields,constructor});
         self.classes.push(descriptor);Ok(())
     }
     fn var_dump(&mut self, depth: usize, site: usize) -> Result<usize, CompileError> {
@@ -1818,7 +1868,18 @@ impl<'a> Parser<'a> {
             K::Lb => return Err(err(token.pos, "braced method name needs a runtime variable expression")),
             _ => return Err(err(token.pos, "expected static method name")),
         };
-        if member.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME) {
+        // self:: and parent:: retain the active object, but choose the
+        // implementation from the explicitly named class. Late static binding
+        // instead needs the ordinary virtual receiver lookup.
+        let mut compatible = false;
+        if self.php_diagnostics && self.linking && self.in_method {
+            let mut cursor = self.lexical_class;
+            while let Some(index) = cursor {
+                if index == class { compatible = true; break; }
+                cursor = self.class_plans[index].parent;
+            }
+        }
+        if member.eq_ignore_ascii_case(execution::classes::CONSTRUCTOR_NAME) && !compatible {
             return self.static_constructor_fault(class, token.pos, depth);
         }
         let Some((owner, method)) = classes::resolve_method(&self.class_plans, class, member) else {
@@ -1831,6 +1892,9 @@ impl<'a> Parser<'a> {
             }
             let (owner, handler) = classes::resolve_method(&self.class_plans, class, classes::CALL_STATIC)
                 .ok_or_else(|| err(token.pos, "unknown static method"))?;
+            if handler.is_abstract && self.php_diagnostics {
+                return self.invalid_scoped_call(owner, member, true, token.pos, depth);
+            }
             let function = self.symbol_in(handler.name, Some(owner))?;
             return self.call_static_fallback(function, member, token.pos, depth);
         };
@@ -1839,7 +1903,30 @@ impl<'a> Parser<'a> {
             && classes::resolve_method(&self.class_plans,class,b"__call").is_some(){
             return self.missing_method(0,member,token.pos,depth);
         }
+        if compatible && !method.is_static && !method.is_abstract {
+            if name.eq_ignore_ascii_case(b"static") {
+                return self.method_call(0, member, depth);
+            }
+            let count = method.params;
+            let names = method.names;
+            let defaults = method.defaults;
+            let refs = method.ref_mask;
+            let function = self.symbol_in(method.name, Some(owner))?;
+            self.expect(K::Lp)?;
+            let bound = self.bind_arguments(&names[..count], refs >> 1, None, depth)?;
+            let (args, supplied) = self.fill_defaults(&bound[..count], &defaults, Some(0))?;
+            let mut clear = [0; MAX_ARGS];
+            clear[..args.len()].copy_from_slice(&args);
+            let end = args.len();
+            let dst = self.slot()?;
+            self.emit_at(I::MethodCall {dst, class, function, args}, token.pos, supplied)?;
+            for &slot in &clear[1..end] { self.emit(I::Clear {slot})?; }
+            return Ok(dst);
+        }
         if !method.is_static || method.is_abstract {
+            if self.php_diagnostics && self.linking && method.visibility == execution::class_authority::Visibility::Public {
+                return self.invalid_scoped_call(owner, method.name, method.is_abstract, token.pos, depth);
+            }
             return Err(err(token.pos, "static method must have a concrete body"));
         }
         let authority_check=method.visibility!=execution::class_authority::Visibility::Public;
@@ -1861,6 +1948,21 @@ impl<'a> Parser<'a> {
         for &slot in &captured[..count] { self.emit(I::Clear { slot })?; }
         Ok(dst)
     }
+    fn invalid_scoped_call(
+        &mut self, owner: usize, member: &[u8], abstract_method: bool, site: usize, depth: usize,
+    ) -> Result<usize, CompileError> {
+        let (prefix, suffix): (&[u8], &[u8]) = if abstract_method {
+            (b"Cannot call abstract method ", b"()")
+        } else {
+            (b"Non-static method ", b"() cannot be called statically")
+        };
+        let message = ByteString::from_slices(
+            &[prefix, self.class_plans[owner].name, b"::", member, suffix],
+            self.limits.string_bytes, self.limits.string_bytes,
+        ).map_err(|_| err(site, "method error message capacity"))?;
+        self.scoped_fault(Some(message), site, depth)
+    }
+
     fn static_constructor_fault(
         &mut self, class: usize, site: usize, depth: usize,
     ) -> Result<usize, CompileError> {
@@ -1886,10 +1988,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.scoped_fault(message, site, depth)
+    }
+    fn scoped_fault(&mut self, message: Option<ByteString>, site: usize, depth: usize) -> Result<usize, CompileError> {
         self.expect(K::Lp)?;
         self.emit_at(I::StaticConstructorFault { message }, site, 0)?;
-        // Keep checking argument syntax through the normal frontend. At
-        // runtime static constructor resolution raises before these operands.
+        // Parse each operand, but a failed resolution throws before evaluation.
         if self.cur().k != K::Rp {
             let arguments = self.slot()?;
             self.emit(I::ArrayNew { dst: arguments })?;
@@ -2011,6 +2115,21 @@ impl<'a> Parser<'a> {
             self.emit(I::Clear{slot:src})?;
             return Ok(dst);
         }
+        if self.php_diagnostics && name.eq_ignore_ascii_case(b"get_parent_class") {
+            self.expect(K::Lp)?;
+            let [src, ..]=self.bind_arguments(&[Some(b"object_or_class")],0,None,d)?;
+            let handled=src.is_none()&&self.handlers.is_some();
+            if handled {
+                let msg=ByteString::from_bytes(b"Calling get_parent_class() without arguments is deprecated",self.limits.string_bytes)
+                    .map_err(|_|self.error("diagnostic message capacity"))?;
+                let msg=self.constant(Value::Bytes(msg))?;
+                self.diagnostic_event(execution::DiagnosticEvent::BuiltinDeprecation,msg,None,site)?;
+            }
+            let dst=self.slot()?;
+            self.emit_at(I::ParentClass{dst,src,handled},site,usize::from(src.is_some()))?;
+            if let Some(slot)=src{self.emit(I::Clear{slot})?;}
+            return Ok(dst);
+        }
         if name.eq_ignore_ascii_case(b"get_called_class") {
             self.expect(K::Lp)?;self.expect(K::Rp)?;
             let dst=self.slot()?;
@@ -2047,8 +2166,7 @@ impl<'a> Parser<'a> {
             return self.constant(path)
         }
         if (name.eq_ignore_ascii_case(b"get_required_files")||name.eq_ignore_ascii_case(b"get_included_files"))&&!self.in_method {
-            // Source programs currently have one compilation unit. Includes
-            // require extending this registry before they can be enabled.
+            // Single-unit case. File linking lowers the multi-file registry at each top-level call.
             self.expect(K::Lp)?;self.expect(K::Rp)?;
             let file=self.source_constant(SourceConstant::File,site)?;
             let src=self.constant(file)?;
@@ -2057,11 +2175,109 @@ impl<'a> Parser<'a> {
             self.emit(I::ArraySet{array:dst,key:None,src})?;
             return Ok(dst)
         }
-        if name.eq_ignore_ascii_case(b"debug_print_backtrace"){
+        if name.eq_ignore_ascii_case(b"debug_print_backtrace") || name.eq_ignore_ascii_case(b"debug_backtrace"){
             self.expect(K::Lp)?;
             let args=self.bind_arguments(&[Some(b"options".as_slice()),Some(b"limit".as_slice())],0,None,d)?;
             let dst=self.slot()?;
-            self.emit_at(I::PrintTrace{dst,options:args[0],limit:args[1]},site,args.iter().flatten().count())?;
+            self.emit_at(I::PrintTrace{table:name.eq_ignore_ascii_case(b"debug_backtrace"),dst,options:args[0],limit:args[1]},site,args.iter().flatten().count())?;
+            return Ok(dst)
+        }
+        if name.eq_ignore_ascii_case(b"ini_set") && self.ts.get(self.at+1).is_some_and(|t|matches!(t.k,K::Str(b"zend.enable_gc",_))){
+            self.expect(K::Lp)?;
+            self.take();
+            self.expect(K::Comma)?;
+            let enable=match self.take().k {
+                K::Str(b"0",_)|K::Num(b"0")=>Some(false),
+                K::Str(b"1",_)|K::Num(b"1")=>Some(true),
+                _=>return Err(self.error("unsupported GC setting"))
+            };
+            self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            self.emit_at(I::GcControl{dst,enable,ini:true},site,2)?;
+            return Ok(dst)
+        }
+        let ini=name.eq_ignore_ascii_case(b"ini_get") && self.ts.get(self.at+1).is_some_and(|t|matches!(t.k,K::Str(b"zend.enable_gc",_)));
+        if ini || [b"gc_enable".as_slice(),b"gc_disable",b"gc_enabled"].iter().any(|n|name.eq_ignore_ascii_case(n)){
+            self.expect(K::Lp)?;
+            if ini{self.take();}
+            self.expect(K::Rp)?;
+            let dst=self.slot()?;
+            let enable=if ini || name.eq_ignore_ascii_case(b"gc_enabled"){None}else{Some(name.eq_ignore_ascii_case(b"gc_enable"))};
+            self.emit_at(I::GcControl{dst,enable,ini},site,usize::from(ini))?;
+            return Ok(dst)
+        }
+        if name.eq_ignore_ascii_case(b"min") || name.eq_ignore_ascii_case(b"max") {
+            self.expect(K::Lp)?;
+            let values = self.slot()?;
+            self.emit(I::ArrayNew { dst: values })?;
+            let mut supplied = 0;
+            while !self.eat(K::Rp) {
+                // Keep one bounded argument table rather than requiring a
+                // function frame with one slot per variadic parameter.
+                let value = self.expr(0, d + 1)?;
+                self.emit(I::ArraySet { array: values, key: None, src: value })?;
+                if !self.vars.iter().any(|&(_, slot)| slot == value) {
+                    self.emit(I::Clear { slot: value })?;
+                }
+                supplied += 1;
+                if !self.eat(K::Comma) {
+                    self.expect(K::Rp)?;
+                    break;
+                }
+            }
+            let dst = self.slot()?;
+            let op = if name.eq_ignore_ascii_case(b"min") {
+                execution::Sequence::Minimum
+            } else {
+                execution::Sequence::Maximum
+            };
+            let mut args = Vec::new();
+            crate::memory::reserve(&mut args, 1, MAX_ARGS).map_err(|_| self.error("argument capacity"))?;
+            args.push(values);
+            self.emit_at(I::Sequence { dst, op, args }, site, supplied)?;
+            self.emit(I::Clear { slot: values })?;
+            return Ok(dst);
+        }
+        if let Some(op)=execution::Sequence::named(name).filter(|op| !op.moves_cursor() ||
+            self.ts.get(self.at+1).is_some_and(|t| matches!(t.k,K::Var(_))) &&
+            self.ts.get(self.at+2).is_some_and(|t| matches!(t.k,K::Rp|K::Ls|K::Comma))) {
+            self.expect(K::Lp)?;
+            let mut args=Vec::new();
+            if op.mutates(){
+                let root=self.named_slot()?;
+                if op.moves_cursor(){
+                    crate::memory::reserve(&mut args,2,MAX_ARGS).map_err(|_|self.error("argument capacity"))?;
+                    args.push(root);
+                    if self.eat(K::Ls){
+                        let key=self.expr(0,d+1)?;
+                        self.expect(K::Rs)?;
+                        let saved=self.slot()?;
+                        self.emit(I::Copy{dst:saved,src:key})?;
+                        args.push(saved);
+                    }
+                    self.eat(K::Comma);
+                    self.expect(K::Rp)?;
+                }else if self.eat(K::Comma){args=self.positional_method_args(root,MAX_ARGS-1,d)?;}
+                else{self.expect(K::Rp)?;crate::memory::reserve(&mut args,1,MAX_ARGS).map_err(|_|self.error("argument capacity"))?;args.push(root);}
+            }else{
+                let names=op.parameter_names();
+                let bound=self.bind_arguments(names.unwrap_or(&[None;MAX_ARGS]),0,None,d)?;
+                if let Some(names)=names {
+                    let required=op.required_parameters();
+                    if names.len()<required || bound[..required].iter().any(Option::is_none){
+                        return Err(self.error("missing required argument"));
+                    }
+                }
+                crate::memory::reserve(&mut args,MAX_ARGS,MAX_ARGS).map_err(|_|self.error("argument capacity"))?;
+                args.extend(bound.into_iter().flatten());
+            }
+            let argc=args.len();
+            if !op.accepts(argc){return Err(self.error("unsupported argument count"));}
+            let dst=self.slot()?;
+            let mut cleanup=[0;MAX_ARGS];
+            cleanup[..argc].copy_from_slice(&args);
+            self.emit_at(I::Sequence{dst,op,args},site,argc)?;
+            for &slot in &cleanup[usize::from(op.mutates())..argc]{self.emit(I::Clear{slot})?;}
             return Ok(dst)
         }
         if name.eq_ignore_ascii_case(b"array_push"){
@@ -2412,7 +2628,7 @@ impl<'a> Parser<'a> {
         &mut self, names: &[Option<&[u8]>], mask: u32, rest: Option<usize>, d: usize,
     ) -> Result<[Option<usize>; MAX_ARGS], CompileError> {
         let fixed = names.len();
-        let mut extra_names=[None;MAX_ARGS];let mut supplied=0;
+        let mut extra_names=[None;MAX_ARGS];let mut supplied=0;let mut unpacked=false;
         let mut bound=[None;MAX_ARGS]; let mut positional=0; let mut named=false;
         if !self.eat(K::Rp){loop{
             let label=match self.cur().k {
@@ -2435,6 +2651,15 @@ impl<'a> Parser<'a> {
             };
             if index>=fixed {
                 let array=rest.ok_or_else(||self.error("unsupported argument count"))?;
+                // The PHP frontend can raise catchable duplicate-name and ordering errors.
+                if self.php_diagnostics && fixed==0 && label.is_none() && self.eat(K::Ellipsis){
+                    unpacked=true;
+                    let site=self.cur().pos;
+                    let src=self.expr(0,d+1)?;
+                    self.collect_array(array,src,link::Collect::Spread,site)?;
+                    if self.eat(K::Rp){break;}self.expect(K::Comma)?;if self.eat(K::Rp){break;}continue;
+                }
+                if unpacked && label.is_none(){return Err(self.error("positional argument after unpacking"));}
                 let key=if let Some(label)=label {
                     if extra_names.contains(&Some(label)){return Err(self.error("duplicate variadic named argument"));}
                     extra_names[supplied-1]=Some(label);
@@ -2442,6 +2667,7 @@ impl<'a> Parser<'a> {
                     Some(self.constant(Value::Bytes(bytes))?)
                 }else{None};
                 let src=self.expr(0,d+1)?;
+                if unpacked{if let Some(key)=key{self.emit(I::SpreadCheck{array,key})?;}}
                 self.emit(I::ArraySet{array,key,src})?;
                 if self.eat(K::Rp){break;}self.expect(K::Comma)?;if self.eat(K::Rp){break;}continue;
             }
@@ -2869,7 +3095,7 @@ impl<'a> Parser<'a> {
             } else { None };
             let scalar = typed.as_ref().and_then(parameters::scalar);
             let by_ref=self.eat(K::Amp); let rest=self.eat(K::Ellipsis);if rest && by_ref{return Err(self.error("variadic reference unsupported"));} let t=self.take(); let K::Var(n)=t.k else{return Err(err(t.pos,"expected parameter"));};
-            if typed.is_some() && class.is_some() && (by_ref || name.eq_ignore_ascii_case(classes::CALL_STATIC)) {
+            if typed.is_some() && class.is_some() && (by_ref || !self.php_diagnostics && name.eq_ignore_ascii_case(classes::CALL_STATIC)) {
                 return Err(err(t.pos, "typed method reference or magic parameter unsupported"));
             }
             if by_ref && typed.is_some() && scalar.is_none() {
@@ -2913,7 +3139,7 @@ impl<'a> Parser<'a> {
                     return Err(self.declaration_error(t.pos, false,
                         &[b"Method ", owner, b"::", name, b"() cannot declare a return type"]));
                 }
-                if name.eq_ignore_ascii_case(classes::CALL_STATIC) {
+                if !self.php_diagnostics && name.eq_ignore_ascii_case(classes::CALL_STATIC) {
                     return Err(err(t.pos, "typed magic method unsupported"));
                 }
             }
@@ -2981,6 +3207,7 @@ impl<'a> Parser<'a> {
         let t=self.take(); if let K::Var(n)=t.k {self.variable(n)}else{Err(err(t.pos,"expected variable"))}
     }
     fn reference_source(&mut self,dst:usize,d:usize)->Result<(),CompileError>{
+        if !self.global_returns.is_empty() && self.returned_reference(dst,d)? {return Ok(())}
         let src=self.named_slot()?;
         if self.immutable_this(src) && !matches!(self.cur().k, K::Member | K::Ls) {
             return Err(self.error("cannot bind this as reference"));
@@ -3163,7 +3390,26 @@ impl<'a> Parser<'a> {
         let readback=if self.typed_properties && !dimension {name.as_ref().map(ByteString::share)}else{None};
         match op {
             K::Assign=>{
-                if self.cur().k==K::Amp{return Err(self.error("reference assignment expression unsupported"));}
+                if self.eat(K::Amp) {
+                    if !self.php_diagnostics || dimension {
+                        return Err(self.error("reference assignment expression unsupported"));
+                    }
+                    // Pin the reference through finalization. A destructor may
+                    // mutate its payload when we drop the old destination.
+                    let src=self.slot()?;
+                    self.reference_source(src,d+1)?;
+                    if let Some(name)=name {
+                        self.emit(I::PropertyBind{object:root,name,src})?;
+                    } else {
+                        self.emit(I::BindAlias{dst:root,src})?;
+                    }
+                    if self.destructors && !self.method_body && !self.in_method {
+                        self.drain(false,site)?;
+                    }
+                    self.emit(I::Copy{dst:result,src})?;
+                    self.emit(I::Clear{slot:src})?;
+                    return Ok(result);
+                }
                 let start=self.code.len();let first=self.slots;let first_names=self.vars.len();let src=self.expr(prec::ASSIGN,d+1)?;self.nested_rhs(&parents,start,first,first_names)?;
                 if let Some(key)=key {
                     self.emit(I::DimensionAssign{root,property:name,parents,key,src,result:Some(result)})?;
@@ -3215,7 +3461,7 @@ impl<'a> Parser<'a> {
         let mut value=root;
         if let Some(n)=name{
             value=self.slot()?;
-            self.emit(if quiet {I::QuietPropertyGet{dst:value,object:root,name:n.share()}}else{I::PropertyGet{dst:value,object:root,name:n.share()}})?;
+            self.emit(if quiet {I::QuietPropertyGet{dst:value,object:root,name:n.share(),mode:execution::QuietPropertyMode::Value}}else{I::PropertyGet{dst:value,object:root,name:n.share()}})?;
         }
         for index in parents.iter().copied().chain(key){
             let next=self.slot()?;
@@ -3530,12 +3776,20 @@ impl<'a> Parser<'a> {
                     }else{self.expect(K::Assign)?;None};
                     if end.is_none() && self.eat(K::Amp){
                         let key=key.ok_or_else(||self.error("reference append unsupported"))?;
-                        let src=self.named_slot()?;self.expect(K::Semi)?;
+                        let from_table=self.php_diagnostics && matches!(self.cur().k,K::Var(_)) &&
+                            self.ts.get(self.at+1).is_some_and(|t|t.k==K::Ls);
+                        let src=if from_table {
+                            let tmp=self.slot()?;
+                            self.reference_source(tmp,d+1)?;
+                            tmp
+                        }else{self.named_slot()?};
+                        self.expect(K::Semi)?;
                         match parents.as_slice(){
                             []=>{self.emit(I::ElementBind{array:dst,key,src})?;},
                             [parent]=>{self.emit(I::ElementPathBind{array:dst,parent:*parent,key,src})?;},
                             _=>return Err(self.error("nested reference destination depth unsupported")),
                         }
+                        if from_table{self.emit(I::Clear{slot:src})?;}
                         return Ok(());
                     }
                     let start=self.code.len();let first=self.slots;let first_names=self.vars.len();let src=self.expr(0,d)?;self.nested_rhs(&parents,start,first,first_names)?;self.expect(K::Semi)?;
@@ -3653,6 +3907,7 @@ impl<'a> Parser<'a> {
             K::Foreach=>{
                 self.expect(K::Lp)?;
                 let source_position = self.cur().pos;
+                let literal_root=self.php_diagnostics && matches!(self.cur().k,K::Ls|K::Array);
                 let named_root=matches!(self.cur().k,K::Var(_))&&self.ts.get(self.at+1).is_some_and(|t|t.k==K::As);
                 let src=self.expr(0,d+1)?;self.expect(K::As)?;
                 if self.foreach_destructure_ahead() {
@@ -3665,13 +3920,29 @@ impl<'a> Parser<'a> {
                 }else{(None,first,first_ref)};
                 self.expect(K::Rp)?;
                 if by_ref{
+                    let named_root=named_root || (literal_root && self.code.iter().any(|op|matches!(op,I::ArrayNew{dst} if *dst==src)));
                     if !named_root||src==value||key.is_some_and(|k|k==src||k==value){return Err(self.error("foreach reference requires distinct named root and destinations"));}
                     let cursor=self.slot()?;
                     self.emit(I::ForeachRefStart{array:src,cursor})?;
                     let head=self.code.len();let next=self.emit(I::ForeachRefNext{array:src,cursor,key,value,end:0})?;
                     // Only local exits and return are admitted by the region verifier.
                     // There is no iterator table owner to transfer or clear.
-                    self.begin_loop(head,None)?;self.loop_body(d+1,K::EndForeach)?;self.emit(I::Jump{target:head})?;
+                    self.begin_loop(head,None)?;self.loop_body(d+1,K::EndForeach)?;
+                    if self.php_diagnostics {
+                        // Bind edits to this iterator, never to a by-value snapshot.
+                        for op in &mut self.code[head+1..] {
+                            let edit=match op {
+                                I::ArraySet{array,key,src:v} if *array==src=>execution::LiveEdit::Set(*key,*v),
+                                I::DimensionAssign{root,property:None,parents,key,src:v,result:None}
+                                    if *root==src && parents.is_empty()=>execution::LiveEdit::Set(Some(*key),*v),
+                                I::ArrayUnset{array,key} if *array==src=>execution::LiveEdit::Remove(*key),
+                                I::Copy{dst,src:v} if *v==src && self.vars.iter().any(|(_,n)|n==dst)=>execution::LiveEdit::Snapshot(*dst),
+                                _=>continue
+                            };
+                            *op=I::LiveEdit{array:src,cursor,edit};
+                        }
+                    }
+                    self.emit(I::Jump{target:head})?;
                     self.patch(next)?;self.end_loop()?;self.emit(I::ForeachRefEnd{cursor})?;
                 }else if self.closed_foreach{
                     if !named_root||src==value||key.is_some_and(|k|k==src||k==value){return Err(self.error("closed foreach value requires distinct named root and destinations"));}
@@ -3820,10 +4091,10 @@ fn compile_inner(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_pat
     let result=compile_pass(source,source_path,limits,nested_paths,closed_foreach,php_diagnostics,declaration,notices,false);
     let Err(ref error)=result else{return result};
     if declaration.is_some() || source.len()>32768 || !matches!(error.message,
-        "catch variable outside closed scalar method domain"|"static or abstract constructor unsupported"|"unsupported token"|"method receiver outside immutable this domain"|"unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
+        "static method must have a concrete body"|"scoped constructor call unsupported"|"catch variable outside closed scalar method domain"|"static or abstract constructor unsupported"|"unsupported token"|"method receiver outside immutable this domain"|"unsupported keyword"|"invalid property declaration modifiers"|"expected method parameter"|
         "unknown static instance method"|"expected untyped public property"|"expected supported expression"|"unexpected token"|"unknown function"|
         "special variable unsupported"|"unsupported variable name"|"expected user class name"|"magic method unsupported"|"interface must be declared before use"|"parent must be a preceding user class"|
-        "default must be a supported scalar constant expression"|"static expression not supported"|"static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
+        "default must be a supported scalar constant expression"|"static expression not supported"|"static properties unsupported"|"expected static property name"|"unknown explicit static class"|"unsupported statement"|"expected function name"|"expected method name"|"expected method parameters"|"expected variable"|"unknown static method"|"unsupported argument count"|"unknown class"|"qualified construction unsupported"|"Throwable construction outside closed scalar method domain") {
         return result;
     }
     // A PHP diagnostic takes precedence over any extended grammar. Speculative
@@ -3884,6 +4155,8 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     let mut anonymous=Vec::new();
     let mut strict_types=false;
     let mut internal_class=false;
+    let mut deferred_traits=false;
+    let mut namespaced_link=false;
     let mut raw=if linking {
         let mut raw=raw;
         if let [Token{k:K::Name(keyword),..},Token{k:K::Lp,..},Token{k:K::Name(option),..},Token{k:K::Assign,..},Token{k:K::Num(level),..},Token{k:K::Rp,..},Token{k:K::Semi,..},..]=raw.as_slice(){
@@ -3894,9 +4167,13 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         }
         let raw=attributes.collect(raw,source,strict_types)?;
         let no_classes=!raw.iter().any(|t|t.k==K::Class);
+        let raw=if php_diagnostics {link::globals::arrows(raw)?} else {raw};
         let raw=link::modules(raw,&mut generator_types,&mut anonymous)?;
         internal_class=no_classes && raw.windows(2).any(|w|w[0].k==K::Class && matches!(w[1].k,K::Name(b"Fiber"|b"Deprecated")));
-        link::prepare(link::enums(raw,&mut enum_types,source)?,source,&mut hook_names)?
+        let raw=link::enums(raw,&mut enum_types,source)?;
+        namespaced_link=raw.iter().any(|t|t.k==K::Namespace);
+        deferred_traits=namespaced_link && raw.iter().any(|t|matches!(t.k,K::Name(n) if n.eq_ignore_ascii_case(b"trait")));
+        if deferred_traits {raw} else {link::prepare(raw,source,&mut hook_names,php_diagnostics)?}
     }else{raw};
     for i in 1..raw.len().saturating_sub(1) {
         if !matches!(raw[i - 1].k, K::Lp | K::Comma) || raw[i + 1].k != K::Colon {
@@ -3918,13 +4195,17 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
             .ok_or_else(|| err(pos, "named argument label boundary"))?;
         raw[i].k = K::Name(spelling);
     }
-    let names=if namespaces::needs_plan(&raw) { Some(namespaces::plan(source, &raw, php_diagnostics, declaration)?) } else { None };
+    let names=if namespaces::needs_plan(&raw) { Some(namespaces::plan(source, &raw, php_diagnostics, declaration, deferred_traits)?) } else { None };
     let ts=if let Some(names)=&names {
         let mut normalized=Vec::new();
         normalized.try_reserve_exact(names.len()).map_err(|_| err(0, "token capacity"))?;
         normalized.extend(names.iter().map(|name| name.token()));
         normalized
     } else { raw };
+    let ts=if namespaced_link {link::normalized_registry(ts)?}else{ts};
+    let ts=if deferred_traits {link::prepare(ts,source,&mut hook_names,php_diagnostics)?}else{ts};
+    let mut global_returns=Vec::new();
+    let ts=if linking && php_diagnostics{link::globals::plan(ts,&mut global_returns)?}else{ts};
     let ts=if linking && php_diagnostics{link::late_defaults(ts)?}else{ts};
     let mut class_plans=classes::plans(&ts,linking,php_diagnostics,declaration,notices)?;
     for plan in &mut class_plans {plan.dynamic=attributes.dynamic.contains(&ts[plan.declaration].pos);}
@@ -3939,7 +4220,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         }
     }
     let has_word_logic=ts.iter().any(|t|matches!(t.k,K::WordAnd|K::WordOr|K::WordXor));
-    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,optional_receiver:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
+    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_returns,global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,optional_receiver:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
     if linking {p.plan_globals()?;p.plan_statics()?;p.plan_request()?;}
     if linking && p.ts.windows(2).any(|pair|pair[1].k==K::Lp && matches!(pair[0].k,K::Name(n) if
         [b"set_error_handler".as_slice(), b"restore_error_handler", b"trigger_error", b"user_error"].iter().any(|s|n.eq_ignore_ascii_case(s)))) {
@@ -3991,7 +4272,15 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     for (idx,class) in p.class_plans.iter().enumerate() {
         let label=if let Some((_,function))=generator_types.iter().find(|(id,_)|*id==class.name){
             crate::memory::reserve(&mut generators,1,8).map_err(|_|err(pos,"generator metadata"))?;
-            generators.push((idx,ByteString::from_bytes(function,limits.string_bytes).map_err(|_|err(pos,"generator name"))?));
+            // Lowering preserves the function's source position on the state class.
+            // Match its declaring method, including inherited and static methods.
+            let origin=p.ts[class.declaration].pos;
+            let owner=p.class_plans.iter().find(|c|!generator_types.iter().any(|(id,_)|*id==c.name)
+                && c.methods.iter().any(|m|p.ts[m.declaration].pos==origin && m.name.eq_ignore_ascii_case(function)));
+            let label=if let Some(owner)=owner {
+                ByteString::from_slices(&[owner.name,b"::",function],limits.string_bytes,limits.string_bytes)
+            }else{ByteString::from_bytes(function,limits.string_bytes)};
+            generators.push((idx,label.map_err(|_|err(pos,"generator name"))?));
             b"Generator".as_slice()
         }else if anonymous.contains(&class.name){
             crate::memory::reserve(&mut anonymous_classes,1,8).map_err(|_|err(pos,"anonymous metadata"))?;
@@ -4007,6 +4296,18 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
             continue;
         }else {class.name};
         class_names.push(ByteString::from_bytes(label, limits.string_bytes).map_err(|_|err(pos,"trace class name"))?);
+    }
+    // Preserve declaration order, including abstract methods with no executable body.
+    if p.ts.iter().any(|t| matches!(t.k,K::Name(n) if n.eq_ignore_ascii_case(b"get_class_methods"))){
+        for i in 0..p.type_infos.len(){
+            for method in &p.class_plans[i].methods{
+                let name=ByteString::from_bytes(method.name,execution::MAX_CLASS_NAME).map_err(|_|err(pos,"method name limit"))?;
+                p.class_metadata_left=p.class_metadata_left.checked_sub(32+name.len()).ok_or_else(||err(pos,"method metadata limit"))?;
+                let list=&mut p.type_infos[i].declared;
+                crate::memory::reserve(list,1,execution::MAX_CLASS_METHODS).map_err(|_|err(pos,"method list limit"))?;
+                list.push((name,method.visibility));
+            }
+        }
     }
     let mut method_visibility=Vec::new();
     method_visibility.try_reserve_exact(p.symbols.len()).map_err(|_|err(pos,"method visibility capacity"))?;
@@ -4106,7 +4407,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     }
     let variables = if php_diagnostics || p.handlers.is_some() { diagnostic_variables(&p.vars, pos)? } else { Vec::new() };
     use execution::class_authority::{Authority,Kind,Visibility};
-    let authority=if p.type_infos.iter().any(|t|t.dynamic || t.readonly_class || t.kind!=Kind::Concrete || t.interfaces!=0 || !t.fields.is_empty()) || method_visibility.iter().any(|&v|v!=Visibility::Public) {
+    let authority=if p.type_infos.iter().any(|t|!t.declared.is_empty() || t.dynamic || t.readonly_class || t.kind!=Kind::Concrete || t.interfaces!=0 || !t.fields.is_empty()) || method_visibility.iter().any(|&v|v!=Visibility::Public) {
         Authority {types:p.type_infos,method_visibility,method_prototypes}
     } else { Authority::empty() };
     execution::class_authority::validate(&authority,&p.classes,&parents,&functions,&bodies,limits).map_err(|_|err(pos,"type graph verification"))?;

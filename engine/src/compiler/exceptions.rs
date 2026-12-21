@@ -144,6 +144,12 @@ impl Parser<'_> {
             };
             self.expect(K::Rp)?;
             let target = self.code.len();
+            // Exceptional transfer has cleared the protected temporaries.
+            // Release their unreachable children before running the handler.
+            // A failed constructor never registered its own receiver.
+            if self.destructors && !self.method_body && !self.in_method {
+                self.drain(false, self.cur().pos)?;
+            }
             self.block(depth + 1)?;
             exits[catches.len()] = self.emit(I::Jump { target: 0 })?;
             catches.push(CatchClause { types, target, binding });

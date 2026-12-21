@@ -175,6 +175,7 @@ fn compose<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
     }
     Err(fail())
 }
+mod obligations;
 fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
     let map = pairs(ts)?;
     let defs = declarations(ts, &map)?;
@@ -397,7 +398,9 @@ fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
                         )?;
                         for t in &ts[x + 2..stop] {
                             let mut t = *t;
-                            if word(t.k, b"__TRAIT__") {
+                            if !d.is_trait && word(t.k, b"__CLASS__") {
+                                t.k = NameLiteral(d.id)
+                            } else if word(t.k, b"__TRAIT__") {
                                 t.k = NameLiteral(tr.id)
                             } else if word(t.k, b"__FUNCTION__") {
                                 t.k = NameLiteral(m)
@@ -432,7 +435,9 @@ fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
                         }
                         *seen = true;
                         if let Some(new) = new {
-                            emit(new, *v, *seal)?
+                            if !methods.iter().any(|n| n.eq_ignore_ascii_case(new)) {
+                                emit(new, *v, *seal)?
+                            }
                         } else {
                             visibility = v.or(visibility);
                             sealed = seal.or(sealed);
@@ -448,29 +453,10 @@ fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
                     if !methods.iter().any(|n| n.eq_ignore_ascii_case(m)) {
                         emit(m, visibility, sealed)?
                     } else if ts[open].k == Semi {
-                        // Require a matching concrete declaration. More general
-                        // variance needs the full type compatibility planner.
-                        if !ts[from..x].iter().any(|t| t.k == Abstract)
-                            || !((d.open + 1)..d.end).any(|p| {
-                                ts[p].k == Function
-                                    && word(token(ts, p + 1), m)
-                                    && token(ts, p + open - x) == Lb
-                                    && ts[x + 2..open]
-                                        .iter()
-                                        .map(|t| t.k)
-                                        .eq(ts[p + 2..p + open - x].iter().map(|t| t.k))
-                                    && ts[first(ts, p)..p]
-                                        .iter()
-                                        .map(|t| t.k)
-                                        .filter(|k| *k != Public)
-                                        .eq(ts[from..x]
-                                            .iter()
-                                            .map(|t| t.k)
-                                            .filter(|k| !matches!(k, Abstract | Public)))
-                            })
-                        {
+                        if !ts[from..x].iter().any(|t| t.k == Abstract) {
                             return Err(fail());
                         }
+                        obligations::verify_class_method(ts, &map, d, x, m)?;
                     }
                     x = stop;
                 }
@@ -486,6 +472,7 @@ fn flatten<'a>(ts: &[Token<'a>], ready: Option<u64>) -> Result<Vec<Token<'a>>> {
                 return Err(fail());
             }
         }
+        obligations::resolve(ts, &defs, &map, d, &mut imports)?;
         extend(&mut out, &imports)?;
         add(&mut out, ts[d.end], MAX)?;
     }
@@ -777,13 +764,8 @@ fn constants<'a>(ts: &[Token<'a>]) -> Result<Vec<Token<'a>>> {
                     return Err(fail());
                 }
                 // The existing constant-expression grammar excludes runtime calls, writes and references.
-                if start + 3 != i || ts[start + 1].k != Scope {
-                    if ts[start..i].iter().any(|t| t.k == Scope) {
-                        return Err(fail());
-                    }
-                    if super::global_constants::scan(ts, start, &mut pool.work)? != i {
-                        return Err(fail());
-                    }
+                if super::global_constants::scan(ts, start, &mut pool.work)? != i {
+                    return Err(fail());
                 }
                 add(
                     &mut pool.values,
@@ -844,6 +826,7 @@ pub(super) fn prepare<'a>(
     mut ts: Vec<Token<'a>>,
     source: &'a [u8],
     hook_names: &mut Vec<(&'static [u8], crate::ByteString)>,
+    php_diagnostics: bool,
 ) -> Result<Vec<Token<'a>>> {
     let traits = ts.iter().any(|t| word(t.k, b"trait"));
     let promoted = ts
@@ -852,7 +835,7 @@ pub(super) fn prepare<'a>(
     let constants_present = ts.iter().any(|t| t.k == ConstKeyword)
         && ts.iter().any(|t| matches!(t.k, Class | Interface));
     if !traits && !promoted && !constants_present {
-        return modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?);
+        return modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?, php_diagnostics);
     }
     if ts.iter().any(|t| t.k == Namespace) {
         if traits {
@@ -915,7 +898,7 @@ pub(super) fn prepare<'a>(
     if constants_present {
         ts = constants(&ts)?
     }
-    modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?)
+    modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?, php_diagnostics)
 }
 
 #[derive(Default)]
@@ -1620,6 +1603,7 @@ impl Parser<'_> {
 }
 
 pub(super) enum Collect {
+    Spread,
     Merge,
     Keys,
     Values,
@@ -1659,7 +1643,8 @@ impl Parser<'_> {
             0,
         )?;
         match mode {
-            Collect::Merge => {
+            Collect::Merge | Collect::Spread => {
+                if matches!(mode,Collect::Spread){self.emit_at(I::SpreadCheck{array:dst,key},site,0)?;}
                 let test = self.slot()?;
                 self.emit(I::TypeInspect {
                     op: super::execution::TypeOperation::IsString,
@@ -1770,12 +1755,17 @@ impl Parser<'_> {
     }
 }
 
+pub(super) mod globals;
 mod generators;
 mod fibers;
 mod access;
 mod modules;
+mod autoload;
 mod storage;
 pub(super) use modules::modules;
+pub(super) fn normalized_registry(ts: Vec<Token<'_>>) -> Result<Vec<Token<'_>>> {
+    if modules::has_registry_operations(&ts) {modules::registry(&ts)} else {Ok(ts)}
+}
 
 
 pub(super) mod attributes;

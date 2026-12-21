@@ -100,7 +100,7 @@ impl<'a> Parser<'a> {
             }
             if !matches!(k, K::Member | K::NullsafeMember) { break; }
             let site = self.take().pos;
-            let computed=self.php_diagnostics && !isset && matches!(self.cur().k,K::Var(_)|K::Lb);
+            let computed=self.php_diagnostics && matches!(self.cur().k,K::Var(_)|K::Lb);
             // Keep the pre-existing receiver invariant of instance bodies.
             // $this cannot be null; testing it would expose a reserved slot.
             let this_receiver = self.in_method && receiver == 0;
@@ -121,6 +121,9 @@ impl<'a> Parser<'a> {
                 }else{self.named_slot()?};
                 method=self.cur().k==K::Lp;
                 if method{
+                    if isset && guard.is_none() && chain.guards.is_empty() {
+                        return Err(self.error("ordinary method in isset outside nullsafe chain"));
+                    }
                     let callback=self.slot()?;
                     self.emit(I::ArrayNew{dst:callback})?;
                     self.emit(I::ArraySet{array:callback,key:None,src:object})?;
@@ -129,7 +132,7 @@ impl<'a> Parser<'a> {
                     last=AccessKind::Method;
                 }else{
                     receiver=self.slot()?;
-                    self.emit_at(I::ComputedRead{dst:receiver,object,key},site,0)?;
+                    self.emit_at(I::ComputedRead{dst:receiver,object,key,quiet:None},site,0)?;
                     last=AccessKind::Property;
                 }
             }else{

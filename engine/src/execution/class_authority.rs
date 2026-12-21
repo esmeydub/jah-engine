@@ -24,6 +24,8 @@ impl Visibility {
 }
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Field {
+    // Physical position in the class descriptor and all of its instances.
+    pub(crate) slot: u8,
     pub(crate) readonly: bool,
     pub(crate) owner: usize,
     // The non-private declaration that established access for this field.
@@ -41,6 +43,7 @@ impl Field {
 }
 #[derive(Debug)]
 pub(crate) struct TypeInfo {
+    pub(crate) declared: Vec<(ByteString, Visibility)>,
     pub(crate) readonly_class: bool,
     pub(crate) dynamic: bool,
     pub(crate) kind: Kind,
@@ -60,7 +63,7 @@ impl Authority {
 }
 pub(super) fn field(
     heap: &Heap, id: ObjectId, name: &[u8], source: Option<super::trace::Source<'_>>,
-    classes: &[super::Class],
+    classes: &[super::Class], scope: Option<usize>,
 ) -> Result<Option<Field>, Error> {
     let Some(source) = source else { return Ok(None); };
     if source.layout.authority.types.is_empty() { return Ok(None); }
@@ -71,7 +74,25 @@ pub(super) fn field(
     // Only classes with non-public or typed fields need this extra lookup.
     if info.fields.is_empty() { return Ok(None); }
     heap.charge_class_work(properties.len().checked_mul(1 + MAX_CLASS_NAME).ok_or(Error::ResourceLimit)?)?;
-    Ok(properties.iter().position(|(key, _)| key.as_bytes() == name).map(|i| info.fields[i]))
+    // With a single declared slot there is no ambiguity between owners.
+    // Keep the same name check, work charge and subsequent visibility check.
+    if let ([(key, _)], [field]) = (properties.as_slice(), info.fields.as_slice()) {
+        return Ok((key.as_bytes() == name).then_some(*field));
+    }
+    // The lexical owner always sees its own private slot. Otherwise,
+    // resolve to the most derived declaration and let visibility decide.
+    let mut selected = None;
+    for ((key, _), field) in properties.iter().zip(&info.fields).rev() {
+        if key.as_bytes() != name { continue; }
+        if field.visibility == Visibility::Private && Some(field.owner) == scope {
+            return Ok(Some(*field));
+        }
+        if selected.is_none() {
+            selected = Some(*field);
+            if scope.is_none() { break; }
+        }
+    }
+    Ok(selected)
 }
 pub(super) fn scope(source: Option<super::trace::Source<'_>>, body: Option<usize>) -> Option<usize> {
     source.and_then(|s| s.layout.bodies.get(body?)).and_then(|b| b.class)
@@ -100,6 +121,10 @@ pub(crate) fn validate(authority: &Authority, classes: &[super::Class], parents:
     metadata = metadata.checked_add(super::parameters::general_metadata(functions, limits)?).ok_or(Error::ResourceLimit)?;
     let mut ancestry = [0u64; MAX_CLASSES];
     for (i, info) in authority.types.iter().enumerate() {
+        if info.declared.len()>super::MAX_CLASS_METHODS{return Err(Error::ResourceLimit);}
+        for (method,_) in &info.declared{
+            metadata=metadata.checked_add(super::classes::name_cost(method,limits)?).ok_or(Error::ResourceLimit)?;
+        }
         let parent = parents.get(i).copied().flatten();
         if let Some(p) = parent {
             if p >= i || matches!(authority.types[p].kind, Kind::Interface | Kind::Final) || info.kind == Kind::Interface
@@ -126,6 +151,22 @@ pub(crate) fn validate(authority: &Authority, classes: &[super::Class], parents:
         }
         if !info.fields.is_empty() && info.fields.len() != classes[i].properties.len() { return Err(Error::InvalidProgram); }
         if info.fields.is_empty() && classes[i].properties.iter().any(|(_,v)|matches!(v,super::Value::Undefined)) { return Err(Error::InvalidProgram); }
+        for (slot, (name, _)) in classes[i].properties.iter().enumerate() {
+            if info.fields.get(slot).is_some_and(|f| usize::from(f.slot) != slot) {
+                return Err(Error::InvalidProgram);
+            }
+            // Repeated spellings are legal only after an inherited private
+            // slot and only when the following declaration has a new owner.
+            for (previous, (prior, _)) in classes[i].properties[..slot].iter().enumerate() {
+                if prior.as_bytes() == name.as_bytes() {
+                    let before = info.fields.get(previous).ok_or(Error::InvalidProgram)?;
+                    let after = info.fields.get(slot).ok_or(Error::InvalidProgram)?;
+                    if before.visibility != Visibility::Private || before.owner >= after.owner {
+                        return Err(Error::InvalidProgram);
+                    }
+                }
+            }
+        }
         for (field, (name, value)) in info.fields.iter().zip(&classes[i].properties) {
             if field.setter.is_some_and(|v|field.contract.is_none() || v.rank()>field.visibility.rank()) {return Err(Error::InvalidProgram);}
             if field.owner > i || ancestry[i] & (1u64 << field.owner) == 0 { return Err(Error::InvalidProgram); }
@@ -133,7 +174,7 @@ pub(crate) fn validate(authority: &Authority, classes: &[super::Class], parents:
                 || field.visibility == Visibility::Private && field.prototype_owner != field.owner { return Err(Error::InvalidProgram); }
             if field.prototype_owner != field.owner {
                 let origin = field.prototype_owner;
-                let index = classes[origin].properties.iter().position(|(key,_)|key.as_bytes()==name.as_bytes())
+                let index = classes[origin].properties.iter().rposition(|(key,_)|key.as_bytes()==name.as_bytes())
                     .ok_or(Error::InvalidProgram)?;
                 if authority.types[origin].fields.get(index).is_some_and(|f|f.prototype_owner!=origin || f.visibility==Visibility::Private) {
                     return Err(Error::InvalidProgram);

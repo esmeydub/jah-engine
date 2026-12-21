@@ -114,7 +114,7 @@ impl Contract<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParameterKind { Int, Float, String, Bool, Null, Array, Object }
+pub enum ParameterKind { Int, Float, String, Bool, Null, Array, Object, Mixed, True, False }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ParameterType {
@@ -137,17 +137,23 @@ impl ParameterType {
             (ParameterKind::Array, true) => b"?array",
             (ParameterKind::Object, false) => b"object",
             (ParameterKind::Object, true) => b"?object",
+            (ParameterKind::Mixed,_)=>b"mixed",
+            (ParameterKind::True,false)=>b"true",
+            (ParameterKind::True,true)=>b"?true",
+            (ParameterKind::False,false)=>b"false",
+            (ParameterKind::False,true)=>b"?false",
             (ParameterKind::Null, _) => b"null",
         }
     }
 
     pub(super) fn matches_exactly(self, value: &Value) -> bool {
+        if self.kind==ParameterKind::Mixed{return !matches!(value,Value::Undefined|Value::Reference(_))}
         match value {
             Value::Null => self.nullable || self.kind == ParameterKind::Null,
             Value::Int(_) => self.kind == ParameterKind::Int,
             Value::Float(_) => self.kind == ParameterKind::Float,
             Value::Bytes(_) => self.kind == ParameterKind::String,
-            Value::Bool(_) => self.kind == ParameterKind::Bool,
+            Value::Bool(b) => self.kind == ParameterKind::Bool || self.kind==if *b {ParameterKind::True}else{ParameterKind::False},
             Value::Array(_) => self.kind == ParameterKind::Array,
             Value::Object(_) => self.kind == ParameterKind::Object,
             _ => false,
@@ -163,7 +169,7 @@ impl ParameterType {
         trace_work: &mut usize, output: &mut Vec<u8>, output_limit: usize,
     ) -> Result<Option<Value>, Error> {
         if self.matches_exactly(value) { return Ok(Some(value.share())); }
-        if matches!(self.kind,ParameterKind::Null|ParameterKind::Object|ParameterKind::Array) { return Ok(None); }
+        if matches!(self.kind,ParameterKind::Null|ParameterKind::Object|ParameterKind::Array|ParameterKind::Mixed|ParameterKind::True|ParameterKind::False) { return Ok(None); }
         return_types::coerce(
             value, ScalarCoercion { int: self.kind == ParameterKind::Int, float: self.kind == ParameterKind::Float,
                 string: self.kind == ParameterKind::String, boolean: self.kind == ParameterKind::Bool },

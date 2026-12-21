@@ -196,7 +196,7 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], linking:bool, php_diagnostics:bool, dia
                             if (is_static || is_abstract && !linking) && constructor { return Err(err(t.pos, "static or abstract constructor unsupported")); }
                             let name_position = ts[i + 1].pos;
                             let call_static = m.eq_ignore_ascii_case(CALL_STATIC);
-                            if call_static && (!is_static || is_abstract || visibility!=Visibility::Public) {
+                            if call_static && (!is_static || is_abstract && !php_diagnostics || visibility!=Visibility::Public) {
                                 return Err(err(name_position, "__callStatic requires a static method"));
                             }
                             if m.len() > MAX_CLASS_NAME {
@@ -214,7 +214,11 @@ pub(super) fn plans<'a>(ts:&[Token<'a>], linking:bool, php_diagnostics:bool, dia
                             }
                             let overload=linking && !is_static && !is_abstract && visibility==Visibility::Public &&
                                 [b"__call".as_slice(),b"__get",b"__set",b"__isset",b"__unset",b"__toString",b"__debugInfo",b"__destruct",b"__clone"].iter().any(|s|m.eq_ignore_ascii_case(s));
-                            if m.starts_with(b"__") && !constructor && !call_static && !invoke && !overload {
+                            let serialization = linking && php_diagnostics && visibility == Visibility::Public && !is_abstract
+                                && (if is_static { m.eq_ignore_ascii_case(b"__set_state") }
+                                    else { [b"__serialize".as_slice(), b"__unserialize", b"__sleep", b"__wakeup"].iter().any(|s|m.eq_ignore_ascii_case(s))
+                                        && (token(i+2)==K::Lp && ts[i+3..].iter().take_while(|t|t.k!=K::Lb).any(|t|t.k==K::Colon)) });
+                            if m.starts_with(b"__") && !constructor && !call_static && !invoke && !overload && !serialization {
                                 return Err(err(name_position, "magic method unsupported"));
                             }
                             if token(i+2)!=K::Lp{return Err(err(t.pos,"expected method parameters"));}

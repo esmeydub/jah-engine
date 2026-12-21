@@ -47,6 +47,14 @@ fn part<'a>(source: &'a [u8], token: Token<'a>) -> Option<&'a [u8]> {
 fn token<'a>(tokens: &[Token<'a>], at: usize) -> Token<'a> {
     tokens.get(at).copied().unwrap_or(Token { k: K::Eof, pos: 0 })
 }
+// Keywords may appear as segments of a qualified name.
+fn name_segment(source: &[u8], pos: usize) -> Option<&[u8]> {
+    let tail = source.get(pos..)?;
+    let is_head = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c >= 0x80;
+    if !is_head(*tail.first()?) { return None; }
+    let len = tail.iter().take_while(|&&c| is_head(c) || c.is_ascii_digit()).count();
+    tail.get(..len)
+}
 fn path<'a>(source: &'a [u8], tokens: &[Token<'a>], at: usize) -> Option<Path<'a>> {
     path_inner(source, tokens, at, false)
 }
@@ -60,7 +68,8 @@ fn path_inner<'a>(source: &'a [u8], tokens: &[Token<'a>], at: usize, group: bool
     };
     let initial = token(tokens, start);
     if initial.pos != expected { return None; }
-    let name = part(source, initial)?;
+    let qualified = kind != Kind::Plain || token(tokens, start + 1).k == K::NamespaceSeparator;
+    let name = part(source, initial).or_else(|| qualified.then(|| name_segment(source, initial.pos)).flatten())?;
     let mut end = initial.pos + name.len();
     let mut next = start + 1;
     while token(tokens, next).k == K::NamespaceSeparator {
@@ -69,7 +78,7 @@ fn path_inner<'a>(source: &'a [u8], tokens: &[Token<'a>], at: usize, group: bool
         if sep.pos != end { return None; }
         if group && suffix.k == K::Lb { break; }
         if suffix.pos != end + 1 { return None; }
-        end = suffix.pos + part(source, suffix)?.len();
+        end = suffix.pos + name_segment(source, suffix.pos)?.len();
         next += 2;
     }
     Some(Path { kind, text: source.get(initial.pos..end)?, end: next })
@@ -154,7 +163,8 @@ fn add_import<'a>(source: &'a [u8], tokens: &[Token<'a>], at: &mut usize,
 
 // A lexical import is visible only after its declaration, including when
 // two consecutive namespace blocks happen to have the same namespace name.
-fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>>, Vec<Scope<'a>>), CompileError> {
+fn trait_keyword(k: K<'_>) -> bool { matches!(k, K::Name(n) if n.eq_ignore_ascii_case(b"trait")) }
+fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>], trait_module: bool) -> Result<(Vec<Scoped<'a>>, Vec<Scope<'a>>), CompileError> {
     let mut scopes = Vec::new();
     push(&mut scopes, Scope { name: b"", imports: Vec::new() }, MAX_SCOPES, 0)?;
     let mut flat = Vec::new();
@@ -168,6 +178,7 @@ fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>
     let mut alternatives: Vec<(K<'a>, usize)> = Vec::new();
     let mut style = None; // true: braced; false: semicolon
     let mut inside = false;
+    let mut type_body = false;
     let mut seen_content = false;
     let mut imports = 0usize;
     let mut import_bytes = NAME_BYTES;
@@ -187,8 +198,15 @@ fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>
             }
             let mut end = at + 1;
             let name = if token(tokens, end).k == K::Lb { b"".as_slice() } else {
-                let p = path(source, tokens, end).ok_or_else(|| err(t.pos, "expected namespace name"))?;
+                let p = path(source, tokens, end).or_else(|| {
+                    let first = token(tokens, end);
+                    if first.k == K::Eof { return None; }
+                    name_segment(source, first.pos).map(|text| Path { kind: Kind::Plain, text, end: end + 1 })
+                }).ok_or_else(|| err(t.pos, "expected namespace name"))?;
                 if p.kind != Kind::Plain || p.text.len() > MAX_NAME { return Err(err(t.pos, "invalid namespace name")); }
+                if p.text.eq_ignore_ascii_case(b"namespace") {
+                    return Err(err(t.pos, "invalid namespace name"));
+                }
                 end = p.end;
                 p.text
             };
@@ -230,7 +248,13 @@ fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>
             at += 1;
             continue;
         }
-        if t.k == K::Use {
+        if trait_module && depth == 0 && parens == 0 && squares == 0
+            && (t.k == K::Class || trait_keyword(t.k))
+            && matches!(token(tokens, at + 1).k, K::Name(_))
+            && at.checked_sub(1).is_none_or(|i| tokens[i].k != K::Scope) {
+            type_body = true;
+        }
+        if t.k == K::Use && !(trait_module && type_body && depth == 1 && parens == 0 && squares == 0) {
             if depth != 0 || parens != 0 || squares != 0 || !boundary { return Err(err(t.pos, "only file scope imports supported")); }
             at += 1;
             let explicit = import_kind(token(tokens, at).k);
@@ -272,7 +296,7 @@ fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>
             push(&mut flat, Scoped { token: Token { k: K::NamespaceBoundary, pos: t.pos }, scope: current, depth }, SOURCE_LIMIT + 1, t.pos)?;
             continue;
         }
-        seen_content = true;
+        seen_content |= t.k != K::Semi;
         push(&mut flat, Scoped { token: t, scope: current, depth }, SOURCE_LIMIT + 1, t.pos)?;
         match t.k {
             K::Lb => depth += 1,
@@ -281,6 +305,7 @@ fn flatten<'a>(source: &'a [u8], tokens: &[Token<'a>]) -> Result<(Vec<Scoped<'a>
                     return Err(err(t.pos, "alternative body crosses brace"));
                 }
                 depth = depth.checked_sub(1).ok_or_else(|| err(t.pos, "unbalanced namespace block"))?;
+                if depth == 0 { type_body = false; }
             }
             K::Lp => {
                 if parens == 0 {
@@ -338,9 +363,9 @@ pub(super) fn needs_plan(original: &[Token<'_>]) -> bool {
         || original.windows(2).any(|w| w[0].k == K::Count && w[1].k != K::Lp)
 }
 pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics: bool,
-                       diagnostic: &mut Option<DeclarationDiagnostic>) -> Result<Vec<Planned<'a>>, CompileError> {
+                       diagnostic: &mut Option<DeclarationDiagnostic>, trait_module: bool) -> Result<Vec<Planned<'a>>, CompileError> {
     let mut output = Vec::new();
-    let (flat, scopes) = flatten(source, original)?;
+    let (flat, scopes) = flatten(source, original, trait_module)?;
     let mut tokens = Vec::new();
     tokens.try_reserve_exact(flat.len()).map_err(|_| err(0, "namespace token capacity"))?;
     tokens.extend(flat.iter().map(|item| item.token));
@@ -463,6 +488,8 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
             }
         }
     }
+    let mut trait_clause = None;
+    let mut trait_body = false;
     let mut at = 0;
     let mut catching = false;
     let mut class_scope: Option<ClassScope> = None;
@@ -473,12 +500,44 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
         if t.k == K::Semi && flat[at].depth==1 && function_scope.as_ref().is_some_and(|f|f.end_depth==2) { function_scope=None; }
         if t.k == K::Rb {
             if function_scope.as_ref().is_some_and(|f| f.end_depth == flat[at].depth) { function_scope = None; }
-            if flat[at].depth == 1 { class_scope = None; }
+            if flat[at].depth == 1 { class_scope = None; trait_body = false; }
         }
         let previous = at.checked_sub(1).map_or(K::Eof, |i| tokens[i].k);
         if t.k == K::Catch { catching = true; }
         if t.k == K::Rp { catching = false; }
         let scope = &scopes[flat[at].scope];
+        if trait_module && flat[at].depth == 0 && trait_keyword(t.k)
+            && matches!(token(&tokens, at + 1).k, K::Name(_))
+            && token(&tokens, at + 2).k == K::Lb {
+            push(&mut output, Planned::Original(t), SOURCE_LIMIT + 1, pos)?;
+            at += 1;
+            continue;
+        }
+        if trait_module && class_scope.is_some() && t.k == K::Use && flat[at].depth == 1 {
+            trait_clause = Some(false);
+        }
+        if let Some(adaptations) = trait_clause {
+            let preference = matches!(previous, K::Name(n) if n.eq_ignore_ascii_case(b"insteadof"));
+            let excluded = adaptations && previous == K::Comma;
+            if t.k != K::Use {
+                if let Some(p) = path(source, &tokens, at) {
+                    if !adaptations || preference || excluded || token(&tokens, p.end).k == K::Scope {
+                        let name = resolve(scope, p, ImportKind::Class, pos, &mut bytes, &mut work)?;
+                        push(&mut output, Planned::Name(name, pos), SOURCE_LIMIT + 1, pos)?;
+                        at = p.end;
+                        continue;
+                    }
+                }
+            }
+            trait_clause = match (adaptations, t.k) {
+                (false, K::Lb) => Some(true),
+                (false, K::Semi) | (true, K::Rb) => None,
+                _ => Some(adaptations),
+            };
+            push(&mut output, Planned::Original(t), SOURCE_LIMIT + 1, pos)?;
+            at += 1;
+            continue;
+        }
         let Some(p) = path(source, &tokens, at) else {
             push(&mut output, Planned::Original(t), SOURCE_LIMIT + 1, pos)?;
             at += 1;
@@ -486,7 +545,8 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
         };
         let following = token(&tokens, p.end).k;
         let simple = p.kind == Kind::Plain && !p.text.contains(&b'\\');
-        let declaration = (matches!(previous,K::Class|K::Interface|K::Function)) && flat[at].depth == 0;
+        let trait_decl = trait_module && trait_keyword(previous) && following == K::Lb;
+        let declaration = (trait_decl || matches!(previous,K::Class|K::Interface|K::Function)) && flat[at].depth == 0;
         let member = matches!(previous, K::Member | K::NullsafeMember | K::Scope | K::Function) && !declaration;
         let class_literal = following == K::Scope && token(&tokens, p.end + 1).k == K::Class;
         let argument_label = simple && following == K::Colon && matches!(previous, K::Lp | K::Comma);
@@ -524,14 +584,15 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
             None
         } else if declaration {
             let full = join(scope.name, p.text, pos, &mut bytes)?;
-            if matches!(previous,K::Class|K::Interface) && scope.imports.iter().any(|i| i.kind == ImportKind::Class && i.alias.eq_ignore_ascii_case(p.text) && !i.target.eq_ignore_ascii_case(&full)) {
+            if (trait_decl || matches!(previous,K::Class|K::Interface)) && scope.imports.iter().any(|i| i.kind == ImportKind::Class && i.alias.eq_ignore_ascii_case(p.text) && !i.target.eq_ignore_ascii_case(&full)) {
                 if php_diagnostics && scope.imports.iter().any(|i| i.pos<pos && i.kind==ImportKind::Class && i.alias.eq_ignore_ascii_case(p.text)){
                     let message=crate::ByteString::from_slices(&[b"Cannot redeclare class ",&full,b" (previously declared as local import)"],8192,8192).map_err(|_|err(pos,"name capacity"))?;
                     *diagnostic=Some(DeclarationDiagnostic{active_file:true,parse:false,message});
                 }
                 return Err(err(pos, "class declaration conflicts with import"));
             }
-            if matches!(previous,K::Class|K::Interface) {
+            if trait_decl || matches!(previous,K::Class|K::Interface) {
+                trait_body = trait_decl;
                 let parent = if previous==K::Class && following == K::Extends {
                     let parent_path = path(source, &tokens, p.end + 1).ok_or_else(|| err(pos, "expected parent class name"))?;
                     Some(resolve(scope, parent_path, ImportKind::Class, token(&tokens, p.end + 1).pos, &mut bytes, &mut work)?)
@@ -570,6 +631,9 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
             if simple && !imported && !functions.iter().any(|name| name.eq_ignore_ascii_case(&resolved)) {
                 Some(join(b"", p.text, pos, &mut bytes)?)
             } else { Some(resolved) }
+        } else if simple && lexical_magic(p.text) && !argument_label && trait_body
+            && !p.text.eq_ignore_ascii_case(b"__NAMESPACE__") {
+            None
         } else if simple && lexical_magic(p.text) && !argument_label {
             let literal: &[u8] = if p.text.eq_ignore_ascii_case(b"__NAMESPACE__") { scope.name }
                 else if p.text.eq_ignore_ascii_case(b"__CLASS__") { class_scope.as_ref().map_or(b"".as_slice(), |c| c.name.as_slice()) }

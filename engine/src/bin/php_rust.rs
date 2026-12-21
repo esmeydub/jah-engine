@@ -30,6 +30,17 @@ fn run() -> Result<(),String> {
     file.take((SOURCE_LIMIT+1) as u64).read_to_end(&mut source).map_err(|e|e.to_string())?;
     let diagnostic_profile = php_fatal || set_ini;
     let absolute = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    match php_rust_engine::compiler::link_local_files(&source,&absolute) {
+        Ok(Some(linked))=>source=linked,
+        Ok(None)=>{},
+        Err(e) if !inspect && matches!(e.message,"conditional or scoped include unsupported"|"dynamic local path unsupported"|"conditional file load") &&
+            source.windows(7).any(|w| w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")) => {
+            let output=php_rust_engine::execution::units::run(source,absolute,mode,settings)
+                .map_err(|why|format!("compile error at byte {}: {}",e.offset,why))?;
+            return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
+        }
+        Err(e)=>return Err(format!("compile error at byte {}: {}",e.offset,e.message)),
+    }
     let program = match compile_file(&source, &absolute, DEFAULT_LIMITS, diagnostic_profile) {
         Ok(program) => program,
         Err(error) => {
@@ -64,6 +75,34 @@ fn run() -> Result<(),String> {
                         .map_err(|e| e.to_string())?;
                 }
                 std::process::exit(255);
+            }
+            // Declarations that need the request-local class table cannot be
+            // lowered into the bytecode compiler's fixed class slots.
+            let token=source.get(error.offset..).unwrap_or_default();
+            let name=token.split(|b|!b.is_ascii_alphanumeric()&&*b!=b'_').next().unwrap_or_default();
+            let runtime_access=match error.message{
+                "unexpected token" if token.starts_with(b"{")=>{
+                    let body=token[1..].split(|b|b.is_ascii_whitespace()).find(|part|!part.is_empty()).unwrap_or_default();
+                    body.starts_with(b"get")||body.starts_with(b"set")
+                }
+                "magic method unsupported"=>[b"__get".as_slice(),b"__set",b"__isset",b"__unset",b"__call",b"__callStatic",b"__toString",b"__clone",b"__destruct"].iter().any(|m|name.eq_ignore_ascii_case(m)),
+                "interface must be declared before use"=>[b"ArrayAccess".as_slice(),b"IteratorAggregate",b"Iterator",b"Traversable"].iter().any(|m|name.eq_ignore_ascii_case(m)),
+                "unsupported token"=>token.starts_with(b"#["),
+                "unsupported variable name"=>token.starts_with(b"$$"),
+                "unknown class"=>[b"WeakReference".as_slice(),b"ArrayIterator",b"SplFixedArray",b"EmptyIterator",b"WeakMap",b"ReflectionMethod",b"ReflectionClass",b"ReflectionFunction",b"ReflectionProperty",b"DateTime",b"DateTimeImmutable",b"SplObjectStorage"].iter().any(|m|name.eq_ignore_ascii_case(m)),
+                "invalid or duplicate class name"|"expected static class name" if source.windows(9).any(|w|w.eq_ignore_ascii_case(b"namespace"))=>true,
+                "unknown function"|"expected method name"|"expected function name"|"unsupported statement"|"string interpolation unsupported"=>true,
+                "unexpected token" if token.starts_with(b"=")||token.starts_with(b"(")=>true,
+                "expected supported expression" if token.starts_with(b"&")=>true,
+                "invalid property declaration modifiers"|"expected untyped public property"|"expected method parameter"|"parent must be a preceding user class"|"expected user class name"=>true,
+                "unsupported keyword"=>[b"clone".as_slice(),b"enum",b"global",b"yield",b"from",b"trait"].iter().any(|m|name.eq_ignore_ascii_case(m)),
+                _=>false,
+            };
+            if !inspect && error.prior_deprecations.is_empty() && (runtime_access ||
+                matches!(error.message,"static properties unsupported"|"class declaration must be top-level"|"nested class unsupported"|"unknown explicit static class")) {
+                let output=php_rust_engine::execution::units::run(source,absolute,mode,settings)
+                    .map_err(|why|format!("compile error at byte {}: {}",error.offset,why))?;
+                return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
             }
             return Err(format!("compile error at byte {}: {}", error.offset, error.message));
         }

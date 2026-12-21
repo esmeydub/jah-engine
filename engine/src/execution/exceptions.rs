@@ -144,7 +144,7 @@ impl ThrowableClass {
         }
     }
 
-    fn parent(self) -> Option<Self> {
+    pub(super) fn parent(self) -> Option<Self> {
         match self {
             Self::Exception | Self::Error => None,
             Self::ArithmeticError | Self::TypeError | Self::UnhandledMatchError | Self::ValueError | Self::CompileError | Self::AssertionError | Self::FiberError => Some(Self::Error),

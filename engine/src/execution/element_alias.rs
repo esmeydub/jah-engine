@@ -96,7 +96,7 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
             },
             I::ForeachRefStart{array,cursor}=>{
                 let k=at(states,*array)?;
-                if !is_named(*array)||k==0||k & !(A|E)!=0||at(states,*cursor)?!=U{return Err(Error::InvalidProgram);}
+                if k==0||k & !(A|E)!=0||at(states,*cursor)?!=U{return Err(Error::InvalidProgram);}
                 bind_state(states,*cursor,S)?;
             },
             I::ForeachRefNext{array,cursor,key,value,..}=>{
@@ -133,7 +133,7 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
                 bind_state(states,*dst,R)?;
             },
             I::ElementBind{array,key,src}=>{
-                if array==src||!is_named(*array)||!is_named(*src)||at(states,*src)? & !(U|S|R) != 0{return Err(Error::InvalidProgram);}
+                if array==src||!is_named(*array)||(!is_named(*src)&&!(is_argument(*src)&&at(states,*src)?==R))||at(states,*src)? & !(U|S|R) != 0{return Err(Error::InvalidProgram);}
                 array_slot(states,*array)?;scalar_slot(states,*key)?;flat_written(states,*array)?;bind_state(states,*src,R)?;
             },
             I::ElementPathAlias{dst,array,parent,key}=>{
@@ -141,12 +141,19 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
                 nested_slot(states,*array)?;scalar_slot(states,*parent)?;scalar_slot(states,*key)?;bind_state(states,*dst,R)?;
             },
             I::ElementPathBind{array,parent,key,src}=>{
-                if array==src||array==parent||array==key||!is_named(*array)||!is_named(*src)||at(states,*src)? & !(U|S|R)!=0{return Err(Error::InvalidProgram);}
+                if array==src||array==parent||array==key||!is_named(*array)||(!is_named(*src)&&!(is_argument(*src)&&at(states,*src)?==R))||at(states,*src)? & !(U|S|R)!=0{return Err(Error::InvalidProgram);}
                 nested_slot(states,*array)?;scalar_slot(states,*parent)?;scalar_slot(states,*key)?;bind_state(states,*src,R)?;
             },
             I::ElementPathGet{dst,array,parent,key,..}=>{
                 if dst==array||dst==parent||dst==key||array==parent||array==key||!is_named(*array){return Err(Error::InvalidProgram);}
                 nested_slot(states,*array)?;scalar_slot(states,*parent)?;scalar_slot(states,*key)?;store(states,*dst,S)?;
+            },
+            I::Sequence{dst,op,args} if op.searches_values()=>{
+                if in_foreach || !op.accepts(args.len()){return Err(Error::InvalidProgram);}
+                scalar_slot(states,args[0])?;
+                array_slot(states,args[1])?;
+                if let Some(strict)=args.get(2){scalar_slot(states,*strict)?;}
+                store(states,*dst,S)?;
             },
             I::Call{dst,function,args}=>{
                 let f=functions.get(*function).ok_or(Error::InvalidFunction)?;
@@ -209,6 +216,24 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
             I::Binary{dst,left,right,..}|I::IntDiv{dst,left,right}=>{scalar_slot(states,*left)?;scalar_slot(states,*right)?;store(states,*dst,S)?;},
             I::Cast{kind:super::CastKind::Array|super::CastKind::Object,..}=>return Err(Error::InvalidProgram),
             I::Unary{dst,src,..}|I::Cast{dst,src,..}|I::Truth{dst,src,..}|I::ErrorReporting{dst,src}|I::StringLength{dst,src}|I::Bin2Hex{dst,src}=>{scalar_slot(states,*src)?;store(states,*dst,S)?;},
+            I::VarDump{args}=>{
+                for &arg in args{
+                    let k=at(states,arg)?;
+                    if k==0 || k & !(S|A|E|N)!=0{return Err(Error::InvalidProgram);}
+                }
+            },
+            I::LiveEdit{array,cursor,edit}=>{
+                use super::LiveEdit;
+                if !in_foreach||at(states,*cursor)?!=S||!matches!(at(states,*array)?,A|E){return Err(Error::InvalidProgram)}
+                match edit{
+                    LiveEdit::Set(k,v)=>{if let Some(k)=k{scalar_slot(states,*k)?;}scalar_slot(states,*v)?;},
+                    LiveEdit::Remove(k)=>scalar_slot(states,*k)?,
+                    LiveEdit::Snapshot(dst)=>{
+                        if !is_named(*dst)||dst==array||at(states,*dst)? & !(U|A|E)!=0{return Err(Error::InvalidProgram)}
+                        store(states,*dst,A)?;
+                    }
+                }
+            },
             I::PrintR{dst,src,return_flag}=>{
                 // The native renderer only borrows already verified values.
                 // Its by-value snapshot must not be a direct reference cell;
@@ -262,13 +287,14 @@ fn transfer(i:&I,states:&mut [u8],is_named:&impl Fn(usize)->bool,source_names:bo
 // independently checked by the existing IR verifier; compiler operands are generated.
 fn supported(i:&I,nested:bool)->bool{match i{
     I::Const{value,..}=>scalar(value),
+    I::Sequence{op,..}=>op.searches_values(),
     I::DimensionAssign{property,parents,..}=>property.is_none()&&(parents.is_empty()||(nested&&parents.len()==1)),
     I::ElementPathAlias{..}|I::ElementPathBind{..}|I::ElementPathGet{..}=>nested,
     I::ArrayPathSet{parents,..}=>nested&&parents.len()==1,
     I::ArrayPathUnset{keys,..}=>nested&&keys.len()==2,
     I::ForeachRefStart{..}|I::ForeachRefNext{..}|I::ForeachRefEnd{..}|I::ForeachValueStart{..}|I::ForeachValueNext{..}|I::ForeachValueEnd{..}|I::ArrayNew{..}|I::IntegerRange{..}|I::Copy{..}|I::MoveTemporary{..}|I::BindAlias{..}|I::ElementAlias{..}|I::ElementBind{..}
     |I::ArraySet{..}|I::ArrayGet{..}|I::QuietArrayGet{..}|I::ArrayUnset{..}|I::ArrayCount{..}
-    |I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::InstanceOf{..}|I::GetClass{..}|I::TypeInspect{..}|I::PrintR{..}|I::Interpolate{..}|I::Clear{..}|I::Emit{..}
+    |I::Binary{..}|I::IntDiv{..}|I::Unary{..}|I::Cast{..}|I::Truth{..}|I::Presence{..}|I::NullsafeCheck{..}|I::ErrorReporting{..}|I::StringLength{..}|I::StringRepeat{..}|I::Bin2Hex{..}|I::StringCompare{..}|I::InstanceOf{..}|I::GetClass{..}|I::TypeInspect{..}|I::VarDump{..}|I::LiveEdit{..}|I::PrintR{..}|I::Interpolate{..}|I::Clear{..}|I::Emit{..}
     |I::Call{..}|I::Return{..}|I::Jump{..}|I::JumpIfFalse{..}|I::UnhandledMatch|I::MatchFailure{..}=>true,
     _=>false,
 }}
@@ -382,6 +408,18 @@ fn validate_domain(code:&[I],count:usize,variables:Option<&[(&[u8],usize)]>,func
                 if arg==dst || args[..index].contains(arg) || (variables.is_some()&&is_named(*arg)) ||
                     !matches!(code.get(pc+1+index),Some(I::Clear{slot}) if slot==arg){return Err(Error::InvalidProgram);}
                 *argument.get_mut(*arg).ok_or(Error::InvalidSlot)?=true;
+            }
+        }
+        if let I::VarDump{args}|I::Sequence{args,..}=i{
+            for (n,&arg) in args.iter().enumerate(){
+                if (variables.is_some()&&is_named(arg)) || !matches!(code.get(pc+1+n),Some(I::Clear{slot}) if *slot==arg){return Err(Error::InvalidProgram)}
+                *argument.get_mut(arg).ok_or(Error::InvalidSlot)?=true;
+            }
+        }
+        if let I::ElementBind{src,..}|I::ElementPathBind{src,..}=i{
+            if matches!(code.get(pc.wrapping_sub(1)),Some(I::ElementAlias{dst,..}|I::ElementPathAlias{dst,..}) if dst==src) &&
+                matches!(code.get(pc+1),Some(I::Clear{slot}) if slot==src){
+                *argument.get_mut(*src).ok_or(Error::InvalidSlot)?=true;
             }
         }
         if let I::PrintR{dst,src,return_flag}=i {
