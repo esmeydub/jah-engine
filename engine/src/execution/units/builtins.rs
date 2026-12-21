@@ -357,7 +357,7 @@ impl Request {
         }
     }
     pub(super) fn named(&mut self, f: &Frame, name: &str, args: Vec<V>) -> R<V> {
-        let imported = f.ctx.imported_functions.get(&name.to_ascii_lowercase());
+        let imported = f.ctx.imported_functions.get(name);
         let name = imported.map_or(name, String::as_str);
         let local = if imported.is_some() {
             name.to_ascii_lowercase()

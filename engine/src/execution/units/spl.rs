@@ -27,7 +27,7 @@ impl Request {
         if kind == "file" || kind == "directory" {
             let path = {
                 let mut f = Frame::default();
-                f.ctx.file = self.root.join("index.php");
+                f.ctx.file = Rc::new(self.root.join("index.php"));
                 self.path(&f, &string(value)?)?
             };
             if kind == "file" {

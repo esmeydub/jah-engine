@@ -170,11 +170,19 @@ fn tokenize(s: &[u8], inspect:bool) -> Result<(Vec<Token<'_>>, Vec<document::Doc
     lex_mode(s,inspect,false)
 }
 fn lex_mode(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<document::Document<'_>>),CompileError>{
-    lex_units(s,inspect,linking,false)
+    lex_units::<false>(s,inspect,linking)
 }
-fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_>>,Vec<document::Document<'_>>),CompileError>{
-    if s.len() > if units {SOURCE_LIMIT*8}else{SOURCE_LIMIT} { return Err(err(0, "source limit")); }
+// Unit trees keep the original identifiers and defer interpolation. Specialize
+// that mode once so its hot token loop can omit bytecode-only classification.
+fn lex_units<const UNITS: bool>(s:&[u8],inspect:bool,linking:bool)->Result<(Vec<Token<'_>>,Vec<document::Document<'_>>),CompileError>{
+    let inspect = UNITS || inspect;
+    let linking = UNITS || linking;
+    if s.len() > if UNITS {SOURCE_LIMIT*8}else{SOURCE_LIMIT} { return Err(err(0, "source limit")); }
     let mut ts = Vec::new();
+    if UNITS {
+        // A hint only. push_token still enforces the original logical limit.
+        let _ = ts.try_reserve_exact((s.len() / 6).min(4096));
+    }
     let mut docs = Vec::new();
     let mut i = 0;
     let mut in_php = false;
@@ -197,7 +205,11 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
         }
         let pos = i;
         let c = s[i];
-        if space(c) { i += 1; continue; }
+        if space(c) {
+            i += 1;
+            while i < s.len() && space(s[i]) { i += 1; }
+            continue;
+        }
         let tail = &s[i..];
         if tail.starts_with(b"?>") {
             push_token(&mut ts, K::Semi, pos)?;
@@ -231,7 +243,7 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
             let key=&tail[2..end];
             let name=if key.eq_ignore_ascii_case(b"true"){b"1".as_slice()}
                 else if key.eq_ignore_ascii_case(b"false")||key.eq_ignore_ascii_case(b"null"){b"".as_slice()}
-                else if units && key.len()>1 && key[0]==b'$' && ident(key[1]) && key[2..].iter().copied().all(ident_more){key}
+                else if UNITS && key.len()>1 && key[0]==b'$' && ident(key[1]) && key[2..].iter().copied().all(ident_more){key}
                 else if decimal_variable(key){key}
                 else if key.len()>=2 && matches!(key[0],39|34) && key[0]==key[key.len()-1] && key[1..key.len()-1].iter().copied().all(ident_more){
                     &key[1..key.len()-1]
@@ -241,7 +253,7 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
             K::Var(name)
         } else if c == b'$' {
             i += 1; let start = i;
-            if units && s.get(i)==Some(&b'$'){i+=1;}
+            if UNITS && s.get(i)==Some(&b'$'){i+=1;}
             if !s.get(i).is_some_and(|&b| ident(b)) { return Err(err(pos,"unsupported variable name")); }
             i += 1; while s.get(i).is_some_and(|&b| ident_more(b)) { i += 1; }
             let name = &s[start..i];
@@ -273,7 +285,7 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
         } else if matches!(c, b'\'' | b'"') || (matches!(c, b'b' | b'B') && matches!(s.get(i+1), Some(b'\'' | b'"'))) {
             if matches!(c, b'b' | b'B') { i += 1; }
             let origin = i + 1;
-            let (raw, double, interpolated) = if units {
+            let (raw, double, interpolated) = if UNITS {
                 // Module expressions are resolved only in the active call frame.
                 let quote=s[i];
                 i+=1;
@@ -290,7 +302,10 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
         } else if ident(c) {
             i += 1; while s.get(i).is_some_and(|&b| ident_more(b)) { i += 1; }
             let word = &s[pos..i];
-            if linking && ts.last().is_some_and(|t|matches!(t.k,K::Member|K::NullsafeMember|K::Scope) && !word.eq_ignore_ascii_case(b"class")
+            // Unit trees preserve the spelling and classify words in the active
+            // parser. Keep the slice, including for __halt_compiler below.
+            if UNITS { K::Name(word) }
+            else if linking && ts.last().is_some_and(|t|matches!(t.k,K::Member|K::NullsafeMember|K::Scope) && !word.eq_ignore_ascii_case(b"class")
                 || t.k==K::Function && ts.iter().rev().take(4).skip(1).any(|p|matches!(p.k,K::Lb|K::Public|K::Private|K::Protected|K::Static|K::Rb))) {K::Name(word)}
             else if word.eq_ignore_ascii_case(b"true") { K::True }
             else if word.eq_ignore_ascii_case(b"false") { K::False }
@@ -352,48 +367,77 @@ fn lex_units(s:&[u8],inspect:bool,linking:bool,units:bool)->Result<(Vec<Token<'_
             else if linking && [b"trait".as_slice(),b"clone",b"goto",b"enum",b"insteadof",b"yield",b"from",b"global",b"declare",b"exit",b"die"].iter().any(|n|word.eq_ignore_ascii_case(n)){ K::Name(word) }
             else if !inspect && [b"class".as_slice(),b"trait",b"interface",b"enum",b"new",b"yield",b"from",b"fn",b"global",b"public",b"private",b"protected",b"abstract",b"final",b"readonly",b"declare",b"goto",b"include",b"include_once",b"require",b"require_once",b"eval",b"exit",b"die",b"isset",b"empty",b"clone",b"implements",b"insteadof",b"enddeclare",b"__halt_compiler"].iter().any(|w|word.eq_ignore_ascii_case(w)) { return Err(err(pos,"unsupported keyword")); }
             else { K::Name(word) }
-        } else if tail.starts_with(b"===") { i += 3; K::Eq }
-        else if tail.starts_with(b"!==") { i += 3; K::Ne }
-        else if tail.starts_with(b"??=") { i += 3; K::CoalesceAssign }
-        else if tail.starts_with(b"??") { i += 2; K::Coalesce }
-        else if tail.starts_with(b"&&") { i += 2; K::And }
-        else if tail.starts_with(b"||") { i += 2; K::Or }
-        else if tail.starts_with(b"<<=") { i += 3; K::Update(Op::ShiftLeft) }
-        else if tail.starts_with(b">>=") { i += 3; K::Update(Op::ShiftRight) }
-        else if tail.starts_with(b"<<") { i += 2; K::ShiftLeft }
-        else if tail.starts_with(b">>") { i += 2; K::ShiftRight }
-        else if tail.starts_with(b"&=") { i += 2; K::Update(Op::BitAnd) }
-        else if tail.starts_with(b"|=") { i += 2; K::Update(Op::BitOr) }
-        else if tail.starts_with(b"^=") { i += 2; K::Update(Op::BitXor) }
-        else if tail.starts_with(b"<=>") { i += 3; K::Spaceship }
-        else if tail.starts_with(b"==") { i += 2; K::LooseEq }
-        else if tail.starts_with(b"!=") || tail.starts_with(b"<>") { i += 2; K::LooseNe }
-        else if tail.starts_with(b"<=") { i += 2; K::LessEq }
-        else if tail.starts_with(b">=") { i += 2; K::GreaterEq }
-        else if tail.starts_with(b"::") { i += 2; K::Scope }
-        else if tail.starts_with(b"?->") { i += 3; K::NullsafeMember }
-        else if tail.starts_with(b"->") { i += 2; K::Member }
-        else if tail.starts_with(b"=>") { i += 2; K::Arrow }
-        else if tail.starts_with(b"...") { i += 3; K::Ellipsis }
-        else if tail.starts_with(b"++") { i += 2; K::Inc }
-        else if tail.starts_with(b"--") { i += 2; K::Dec }
-        else if tail.starts_with(b"+=") { i += 2; K::Update(Op::Add) }
-        else if tail.starts_with(b"-=") { i += 2; K::Update(Op::Sub) }
-        else if tail.starts_with(b"**=") { i += 3; K::Update(Op::Pow) }
-        else if tail.starts_with(b"**") { i += 2; K::Pow }
-        else if tail.starts_with(b"*=") { i += 2; K::Update(Op::Mul) }
-        else if tail.starts_with(b"/=") { i += 2; K::Update(Op::Div) }
-        else if tail.starts_with(b"%=") { i += 2; K::Update(Op::Mod) }
-        else if tail.starts_with(b".=") { i += 2; K::Update(Op::Concat) }
-        else {
-            if [b"==".as_slice(), b"!=", b"<=>", b"<<", b">>", b"..."].iter().any(|p| tail.starts_with(p)) { return Err(err(pos,"unsupported operator")); }
-            i += 1;
-            match c { b'@' if linking=>K::Silence,b'('=>K::Lp,b')'=>K::Rp,b'{'=>K::Lb,b'}'=>K::Rb,b'['=>K::Ls,b']'=>K::Rs,b';'=>K::Semi,b','=>K::Comma,b'?'=>K::Question,b':'=>K::Colon,b'='=>K::Assign,b'+'=>K::Add,b'-'=>K::Sub,b'*'=>K::Mul,b'/'=>K::Div,b'%'=>K::Mod,b'.'=>K::Dot,b'<'=>K::Less,b'>'=>K::Greater,b'!'=>K::Not,b'&'=>K::Amp,b'|'=>K::BitOr,b'^'=>K::BitXor,b'~'=>K::BitNot,b'\\'=>K::NamespaceSeparator,_=>return Err(err(pos,"unsupported token")) }
+        } else {
+            // Dispatch by prefix once. Longer operators precede their shorter forms.
+            let (op, width) = match tail {
+                [b'=', b'=', b'=', ..] => (K::Eq, 3),
+                [b'!', b'=', b'=', ..] => (K::Ne, 3),
+                [b'?', b'?', b'=', ..] => (K::CoalesceAssign, 3),
+                [b'?', b'?', ..] => (K::Coalesce, 2),
+                [b'&', b'&', ..] => (K::And, 2),
+                [b'|', b'|', ..] => (K::Or, 2),
+                [b'<', b'<', b'=', ..] => (K::Update(Op::ShiftLeft), 3),
+                [b'>', b'>', b'=', ..] => (K::Update(Op::ShiftRight), 3),
+                [b'<', b'<', ..] => (K::ShiftLeft, 2),
+                [b'>', b'>', ..] => (K::ShiftRight, 2),
+                [b'&', b'=', ..] => (K::Update(Op::BitAnd), 2),
+                [b'|', b'=', ..] => (K::Update(Op::BitOr), 2),
+                [b'^', b'=', ..] => (K::Update(Op::BitXor), 2),
+                [b'<', b'=', b'>', ..] => (K::Spaceship, 3),
+                [b'=', b'=', ..] => (K::LooseEq, 2),
+                [b'!', b'=', ..] | [b'<', b'>', ..] => (K::LooseNe, 2),
+                [b'<', b'=', ..] => (K::LessEq, 2),
+                [b'>', b'=', ..] => (K::GreaterEq, 2),
+                [b':', b':', ..] => (K::Scope, 2),
+                [b'?', b'-', b'>', ..] => (K::NullsafeMember, 3),
+                [b'-', b'>', ..] => (K::Member, 2),
+                [b'=', b'>', ..] => (K::Arrow, 2),
+                [b'.', b'.', b'.', ..] => (K::Ellipsis, 3),
+                [b'+', b'+', ..] => (K::Inc, 2),
+                [b'-', b'-', ..] => (K::Dec, 2),
+                [b'+', b'=', ..] => (K::Update(Op::Add), 2),
+                [b'-', b'=', ..] => (K::Update(Op::Sub), 2),
+                [b'*', b'*', b'=', ..] => (K::Update(Op::Pow), 3),
+                [b'*', b'*', ..] => (K::Pow, 2),
+                [b'*', b'=', ..] => (K::Update(Op::Mul), 2),
+                [b'/', b'=', ..] => (K::Update(Op::Div), 2),
+                [b'%', b'=', ..] => (K::Update(Op::Mod), 2),
+                [b'.', b'=', ..] => (K::Update(Op::Concat), 2),
+                [b'@', ..] if linking => (K::Silence, 1),
+                [b'(', ..] => (K::Lp, 1),
+                [b')', ..] => (K::Rp, 1),
+                [b'{', ..] => (K::Lb, 1),
+                [b'}', ..] => (K::Rb, 1),
+                [b'[', ..] => (K::Ls, 1),
+                [b']', ..] => (K::Rs, 1),
+                [b';', ..] => (K::Semi, 1),
+                [b',', ..] => (K::Comma, 1),
+                [b'?', ..] => (K::Question, 1),
+                [b':', ..] => (K::Colon, 1),
+                [b'=', ..] => (K::Assign, 1),
+                [b'+', ..] => (K::Add, 1),
+                [b'-', ..] => (K::Sub, 1),
+                [b'*', ..] => (K::Mul, 1),
+                [b'/', ..] => (K::Div, 1),
+                [b'%', ..] => (K::Mod, 1),
+                [b'.', ..] => (K::Dot, 1),
+                [b'<', ..] => (K::Less, 1),
+                [b'>', ..] => (K::Greater, 1),
+                [b'!', ..] => (K::Not, 1),
+                [b'&', ..] => (K::Amp, 1),
+                [b'|', ..] => (K::BitOr, 1),
+                [b'^', ..] => (K::BitXor, 1),
+                [b'~', ..] => (K::BitNot, 1),
+                [b'\\', ..] => (K::NamespaceSeparator, 1),
+                _ => return Err(err(pos, "unsupported token")),
+            };
+            i += width;
+            op
         };
         push_token(&mut ts, k, pos)?;
         // Payload bytes need not be PHP or UTF-8. Recognise only the full
         // outer statement, never the same text inside strings or comments.
-        if linking && k==K::Semi && ts.len()>=4 {
+        if linking && matches!(k,K::Semi) && ts.len()>=4 {
             let start=ts.len()-4;
             if matches!(ts[start].k,K::Name(n) if n.eq_ignore_ascii_case(b"__halt_compiler"))
                 && ts[start+1].k==K::Lp && ts[start+2].k==K::Rp

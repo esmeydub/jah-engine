@@ -13,7 +13,7 @@ impl Request {
     pub(super) fn attributes(&mut self, attrs: &Tokens, args: &[V]) -> R<V> {
         let mut out = self.array();
         for a in attrs.iter().filter(|x| x.s() == "[") {
-            for item in parts(&a.body) {
+            for item in parts(a.body()) {
                 let key = spelling(&item[..seek(item, "(").unwrap_or(item.len())]);
                 if let Some(filter) = args.first() {
                     let filter = string(filter)?;

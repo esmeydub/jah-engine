@@ -1,23 +1,5 @@
+use super::mano_amiga::rank;
 use super::*;
-fn rank(op: &str) -> usize {
-    match op {
-        "=" | "??=" | ".=" | "+=" | "-=" => 1,
-        "?" => 2,
-        "??" => 3,
-        "||" | "or" => 4,
-        "&&" | "and" => 5,
-        "|" => 6,
-        "&" => 7,
-        "===" | "!==" | "==" | "!=" => 8,
-        "<" | ">" | "<=" | ">=" => 9,
-        "." => 10,
-        "<<" | ">>" => 11,
-        "+" | "-" => 12,
-        "*" | "/" | "%" => 13,
-        "instanceof" => 14,
-        _ => 99,
-    }
-}
 pub(super) fn binary(op: &str, left: &V, right: &V) -> R<V> {
     let operation = match op {
         "." => Op::Concat,
@@ -42,6 +24,13 @@ pub(super) fn binary(op: &str, left: &V, right: &V) -> R<V> {
     };
     super::super::binary(operation, left, right, OUTPUT_LIMIT)
         .map_err(|e| format!("operation {op} {e:?}"))
+}
+fn literal(raw: &str) -> R<V> {
+    if raw.len() <= SOURCE_LIMIT && !raw.as_bytes().contains(&b'\\') {
+        text(raw)
+    } else {
+        text(&decode(raw, false)?)
+    }
 }
 fn global(n: &str) -> bool {
     matches!(
@@ -97,6 +86,10 @@ impl Request {
         }
         let mut name = self.objects.get(&o).ok_or("accessor class")?;
         while let Some(c) = self.classes.get(&name.to_ascii_lowercase()) {
+            if c.hooks.is_empty() {
+                name = &c.base;
+                continue;
+            }
             if let Some(a) = c.hooks.get(&(k.to_string(), write)) {
                 return Ok(Some(a.clone()));
             }
@@ -117,13 +110,13 @@ impl Request {
         if let Some(v) = value {
             frame.vars.insert(a.parameter.clone(), v);
         }
-        if generators::yields(&a.code) {
-            return self.generator(frame, a.code.clone());
+        if a.body.is_generator() {
+            return self.generator(frame, a.body.code.clone());
         }
         if a.short {
-            return self.eval(&mut frame, &a.code);
+            return self.eval(&mut frame, &a.body.code);
         }
-        match self.block(&mut frame, &a.code)? {
+        match self.block(&mut frame, &a.body.code)? {
             Flow::Return(v) => Ok(v),
             Flow::Next => Ok(V::Null),
             _ => Err("hook flow".into()),
@@ -228,13 +221,20 @@ impl Request {
                 .map_err(|_| "property write".into())
         }
     }
+    fn read_variable(&self, f: &Frame, name: &str) -> R<V> {
+        let vars = if global(name) { &self.globals } else { &f.vars };
+        let Some(value) = vars.get(name) else {
+            return Ok(V::Null);
+        };
+        Ok(self
+            .heap
+            .dereference(value)
+            .map_err(|_| "variable reference")?
+            .share())
+    }
     fn read(&mut self, f: &Frame, p: &Place) -> R<V> {
         Ok(match p {
-            Place::Var(k) => self
-                .heap
-                .dereference(&lookup(if global(k) { &self.globals } else { &f.vars }, k))
-                .map_err(|_| "variable reference")?
-                .share(),
+            Place::Var(k) => self.read_variable(f, k)?,
             Place::Property(o, k) => self.property(f, *o, k, Access::Read, true)?,
             Place::Static(c, k) => lookup(&self.classes.get(c).ok_or("static class")?.statics, k),
         })
@@ -290,7 +290,7 @@ impl Request {
     }
     fn field_name(&mut self, f: &mut Frame, x: &T) -> R<String> {
         if x.s() == "{" {
-            string(&self.eval(f, &x.body)?)
+            string(&self.eval(f, x.body())?)
         } else if x.s().starts_with('$') {
             string(&lookup(&f.vars, x.s()))
         } else {
@@ -310,11 +310,11 @@ impl Request {
     pub(super) fn assign(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<()> {
         if t.len() == 2 && s(t, 0) == "list" && s(t, 1) == "(" {
             let mut list = t[1].clone();
-            list.spelling = "[".into();
+            list.as_list();
             return self.assign(f, &[list], v);
         }
         if t.len() == 1 && s(t, 0) == "[" {
-            for (i, d) in t[0].body.split(|a| a.s() == ",").enumerate() {
+            for (i, d) in t[0].body().split(|a| a.s() == ",").enumerate() {
                 if !d.is_empty() {
                     let key = V::Int(i as i64);
                     let item = if matches!(v, V::Object(_))
@@ -362,7 +362,7 @@ impl Request {
                     {
                         return Err("indirect modification".into());
                     }
-                    let offset = self.eval(f, &x.body)?;
+                    let offset = self.eval(f, x.body())?;
                     root = self.dispatch(f, &root, "offsetGet", vec![offset])?;
                 }
                 let end = t.len() - 1;
@@ -371,10 +371,10 @@ impl Request {
                 {
                     return Err("indirect offset write".into());
                 }
-                let offset = if t[end].body.is_empty() {
+                let offset = if t[end].body().is_empty() {
                     V::Null
                 } else {
-                    self.eval(f, &t[end].body)?
+                    self.eval(f, t[end].body())?
                 };
                 if matches!(v, V::Undefined) {
                     self.dispatch(f, &root, "offsetUnset", vec![offset])?;
@@ -385,10 +385,10 @@ impl Request {
             }
             let mut keys = Vec::new();
             for (i, x) in t[end..].iter().enumerate() {
-                if x.body.is_empty() && i + end == t.len() - 1 {
+                if x.body().is_empty() && i + end == t.len() - 1 {
                     break;
                 }
-                keys.push(key(&self.eval(f, &x.body)?)?);
+                keys.push(key(&self.eval(f, x.body())?)?);
             }
             if matches!(v, V::Undefined) {
                 if keys.len() != t.len() - end {
@@ -515,7 +515,7 @@ impl Request {
                 V::Array(a) => a,
                 V::Null => self.array(),
                 obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
-                    let key = self.eval(f, &t[t.len() - 1].body)?;
+                    let key = self.eval(f, t[t.len() - 1].body())?;
                     let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;
                     if !matches!(value, V::Object(_) | V::Reference(_)) {
                         return Err("non-addressable overloaded offset".into());
@@ -530,7 +530,7 @@ impl Request {
                 }
                 _ => return Err("expected reference array".into()),
             };
-            if t[t.len() - 1].body.is_empty() {
+            if t[t.len() - 1].body().is_empty() {
                 let id = self
                     .heap
                     .reference_for(&V::Null)
@@ -540,7 +540,7 @@ impl Request {
                 self.assign(f, base, V::Array(a))?;
                 return Ok(V::Reference(id));
             }
-            let key = key(&self.eval(f, &t[t.len() - 1].body)?)?;
+            let key = key(&self.eval(f, t[t.len() - 1].body())?)?;
             let id = self
                 .heap
                 .reference_for(a.get(&key).unwrap_or(&V::Null))
@@ -552,16 +552,29 @@ impl Request {
         }
         Err("reference argument must be addressable".into())
     }
-    fn method_arguments(&mut self, f: &mut Frame, target: &V, name: &str, t: &Tokens) -> R<Vec<V>> {
+    fn method_arguments(
+        &mut self,
+        f: &mut Frame,
+        target: &V,
+        name: &str,
+        t: &Tokens,
+        predicted: Option<&predictor::Target>,
+    ) -> R<Vec<V>> {
+        if t.is_empty() && matches!(target, V::Object(_) | V::Bytes(_)) {
+            // Dispatch still resolves and validates the receiver.
+            return Ok(Vec::new());
+        }
         if !parts(t).any(|p| s(p, 1) == ":") {
-            if let Some(fun) = self.method(&self.object_class(target)?, name) {
-                if seek(&fun.params, "&").is_ok() {
+            let fun = if let Some(target) = predicted {
+                Some(target.fun.clone())
+            } else {
+                self.method(&self.object_class(target)?, name)
+            };
+            if let Some(fun) = fun {
+                if fun.params.has_ampersand() {
                     let mut out = Vec::new();
                     for (i, expr) in parts(t).enumerate() {
-                        if parts(&fun.params)
-                            .nth(i)
-                            .is_some_and(|p| seek(p, "&").is_ok())
-                        {
+                        if fun.params.slots().get(i).is_some_and(|p| p.ampersand) {
                             out.push(self.bind_argument(f, expr)?)
                         } else {
                             out.push(self.eval(f, expr)?)
@@ -658,7 +671,7 @@ impl Request {
                     while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                         i += 1
                     }
-                    out.push_str(&string(&self.read(f, &Place::Var(s[start..i].into()))?)?);
+                    out.push_str(&string(&self.read_variable(f, &s[start..i])?)?);
                 }
                 if out.len() > OUTPUT_LIMIT {
                     return Err("interpolation size".into());
@@ -676,7 +689,13 @@ impl Request {
     }
     fn access(&mut self, f: &mut Frame, t: &Tokens, how: Access) -> R<V> {
         self.enter(t.len() + 1)?;
-        let r = self.expression(f, t, how);
+        let r = match t {
+            [x] if x.s().starts_with('$') && !x.s().starts_with("$$") => {
+                self.read_variable(f, x.s())
+            }
+            [x] if x.s().starts_with('\'') && x.binary().is_none() => literal(&x.s()[1..]),
+            _ => self.expression(f, t, how),
+        };
         self.depth -= 1;
         r
     }
@@ -732,16 +751,14 @@ impl Request {
             let n = seek(t, "=>")?;
             let mut body = vec![T {
                 spelling: "return".into(),
-                binary: None,
                 pos: t[0].pos,
-                body: Code::default(),
+                plan: Default::default(),
             }];
             body.extend_from_slice(&t[n + 1..]);
             body.push(T {
                 spelling: ";".into(),
-                binary: None,
                 pos: t[0].pos,
-                body: Code::default(),
+                plan: Default::default(),
             });
             let mut captures = Vars::new();
             for (k, v) in &f.vars {
@@ -754,14 +771,14 @@ impl Request {
                 captures,
                 attributes: Code::default(),
                 typed: seek(&t[..n], ":").is_ok(),
-                params: t[seek(t, "(")?].body.clone(),
-                body: body.into(),
+                params: t[seek(t, "(")?].body_code().into(),
+                body: Body::new(body.into()),
                 visibility: "public".into(),
             }));
         }
         if first == "function" || first == "static" && s(t, 1) == "function" {
             if let Ok(i) = seek(t, "use") {
-                for capture in parts(&at(t, i + 1)?.body) {
+                for capture in parts(at(t, i + 1)?.body()) {
                     if s(capture, 0) == "&" {
                         self.bind_argument(f, &capture[1..])?;
                     }
@@ -783,33 +800,15 @@ impl Request {
                 Ok(v)
             };
         }
-        if let Ok(i) = seek(t, "xor") {
-            let left = yes(&self.eval(f, &t[..i])?)?;
-            let right = yes(&self.eval(f, &t[i + 1..])?)?;
-            return Ok(V::Bool(left ^ right));
-        }
-        let mut split = None;
-        let mut min = 99;
-        for (i, x) in t.iter().enumerate().skip(1) {
-            let p = rank(x.s());
-            if p == 99 {
-                continue;
-            }
-            if (p == 1 && min <= 5) || (p == 1 && min == 8) {
-                break;
-            }
-            if p < min || p == min && p > 3 {
-                split = Some(i);
-                min = p;
-            }
-            if p == 1 || p == 2 {
-                break;
-            }
-        }
-        if let Some(i) = split {
+        if let Some(i) = mano_amiga::operator(t) {
             let a = &t[..i];
             let b = &t[i + 1..];
             let op = s(t, i);
+            if op == "xor" {
+                let left = yes(&self.eval(f, a)?)?;
+                let right = yes(&self.eval(f, b)?)?;
+                return Ok(V::Bool(left ^ right));
+            }
             if op == "=" && first == "!" {
                 return Ok(V::Bool(!yes(&self.eval(f, &t[1..])?)?));
             }
@@ -927,7 +926,7 @@ impl Request {
                     right = self.dispatch(f, &right, "__toString", vec![])?;
                 }
             }
-            if min == 1 {
+            if rank(op) == 1 {
                 let v = if op == "??=" {
                     right
                 } else {
@@ -1018,7 +1017,7 @@ impl Request {
         let mut v = if first == "new" && s(t, 1) == "class" {
             let n = seek(t, "{")?;
             let args = if s(t, 2) == "(" {
-                self.arguments(f, &t[2].body)?
+                self.arguments(f, t[2].body())?
             } else {
                 vec![]
             };
@@ -1027,21 +1026,22 @@ impl Request {
                 decl.remove(1);
             }
             let mut label = decl[0].clone();
-            label.spelling = format!("class@anonymous\\0{}:{}", f.ctx.file.display(), t[1].pos);
-            let name = qualify(&f.ctx.ns, &label.spelling);
+            label.spelling =
+                format!("class@anonymous\\0{}:{}", f.ctx.file.display(), t[1].pos).into();
+            let name = qualify(&f.ctx.ns, label.s());
             decl.insert(1, label);
             if !self.known(&name) {
-                self.declare(f, &decl, &t[n].body)?
+                self.declare(f, &decl, t[n].body())?
             }
             i = n + 1;
             self.new_object(&name, args)?
         } else if first == "match" && s(t, 1) == "(" && s(t, 2) == "{" {
             i = 3;
-            let key = self.eval(f, &t[1].body)?;
+            let key = self.eval(f, t[1].body())?;
             let mut fallback = None;
             let mut selected = None;
             let mut matched = false;
-            for part in parts(&t[2].body) {
+            for part in parts(t[2].body()) {
                 let end = seek(part, "=>").ok();
                 let condition = &part[..end.unwrap_or(part.len())];
                 if s(condition, 0) == "default" {
@@ -1064,13 +1064,13 @@ impl Request {
             }
             self.eval(f, selected.or(fallback).ok_or("unhandled match")?)?
         } else if first == "(" {
-            self.eval(f, &t[0].body)?
+            self.eval(f, t[0].body())?
         } else if first == "[" || first == "array" && s(t, 1) == "(" {
             if first == "array" {
                 i = 2
             }
             let mut a = self.array();
-            for p in parts(&t[i - 1].body) {
+            for p in parts(t[i - 1].body()) {
                 if s(p, 0) == "..." {
                     let src = self.eval(f, &p[1..])?;
                     for (k, v) in self.iterable_values(src)? {
@@ -1085,7 +1085,11 @@ impl Request {
                     }
                     continue;
                 }
-                if let Some(j) = seek(p, "=>").ok().filter(|&j| seek(&p[..j], "fn").is_err()) {
+                if let Some(j) = p
+                    .iter()
+                    .position(|x| x.s() == "=>")
+                    .filter(|&j| !p[..j].iter().any(|x| x.s() == "fn"))
+                {
                     let k = key(&self.eval(f, &p[..j])?)?;
                     let v = if s(p, j + 1) == "&" {
                         self.bind_argument(f, &p[j + 2..])?
@@ -1103,16 +1107,20 @@ impl Request {
                 }
             }
             V::Array(a)
-        } else if let Some(raw) = &t[0].binary {
+        } else if let Some(raw) = t[0].binary() {
             V::Bytes(ByteString::from_bytes(raw, OUTPUT_LIMIT).map_err(|_| "literal size")?)
         } else if let Some(raw) = first.strip_prefix('§') {
             text(raw)?
         } else if let Some(raw) = first.strip_prefix('\'') {
-            text(&decode(raw, false)?)?
+            literal(raw)?
         } else if let Some(raw) = first.strip_prefix('"') {
             self.interpolate(f, raw)?
         } else if first.starts_with('$') {
-            self.read(f, &Place::Var(self.var_name(f, first)?))?
+            if first.starts_with("$$") {
+                self.read_variable(f, &self.var_name(f, first)?)?
+            } else {
+                self.read_variable(f, first)?
+            }
         } else if first.starts_with("0b") || first.starts_with("0B") {
             V::Int(i64::from_str_radix(&first[2..], 2).map_err(|_| "binary literal")?)
         } else if first.starts_with("0o") || first.starts_with("0O") {
@@ -1143,7 +1151,13 @@ impl Request {
                 i += 2
             }
             let names = t.get(start..i).ok_or("qualified name")?;
-            let name = spelling(names);
+            let joined;
+            let name = if let [x] = names {
+                x.s()
+            } else {
+                joined = spelling(names);
+                joined.as_str()
+            };
             let short = name.trim_start_matches('\\');
             if make {
                 let class = if s(t, i) == "->" && s(t, start).starts_with('$') {
@@ -1167,7 +1181,7 @@ impl Request {
                 };
                 let args = if s(t, i) == "(" {
                     i += 1;
-                    self.arguments(f, &t[i - 1].body)?
+                    self.arguments(f, t[i - 1].body())?
                 } else {
                     vec![]
                 };
@@ -1175,7 +1189,7 @@ impl Request {
             } else if s(t, i) == "::" {
                 self.target(f, names)?
             } else if s(t, i) == "(" {
-                let arg = &t[i].body;
+                let arg = t[i].body();
                 i += 1;
                 match short {
                     "array_walk" if s(arg, 0) != "..." => {
@@ -1188,9 +1202,7 @@ impl Request {
                         let extra = fields.get(2).map(|t| self.eval(f, t)).transpose()?;
                         let by_ref = match &callback {
                             V::Object(id) => self.closures.get(id).is_some_and(|fun| {
-                                parts(&fun.params)
-                                    .next()
-                                    .is_some_and(|p| seek(p, "&").is_ok())
+                                fun.params.slots().first().is_some_and(|p| p.ampersand)
                             }),
                             _ => false,
                         };
@@ -1261,7 +1273,7 @@ impl Request {
                         let resolved = f
                             .ctx
                             .imported_functions
-                            .get(&id)
+                            .get(short)
                             .cloned()
                             .unwrap_or_else(|| qualify(&f.ctx.ns, short))
                             .to_ascii_lowercase();
@@ -1535,14 +1547,11 @@ impl Request {
                             .get(&key)
                             .or_else(|| self.functions.get(&short.to_ascii_lowercase()))
                             .cloned();
-                        let args = if let Some(fun) = fun.filter(|x| seek(&x.params, "&").is_ok()) {
+                        let args = if let Some(fun) = fun.filter(|x| x.params.has_ampersand()) {
                             let mut inputs = vec![];
                             for (i, item) in parts(arg).enumerate() {
-                                let ref_param = parts(&fun.params).nth(i).is_some_and(|p| {
-                                    p.windows(2).any(|pair| {
-                                        pair[0].s() == "&" && pair[1].s().starts_with('$')
-                                    })
-                                });
+                                let ref_param =
+                                    fun.params.slots().get(i).is_some_and(|p| p.by_reference);
                                 inputs.push(if ref_param {
                                     self.bind_argument(f, item)?
                                 } else {
@@ -1629,10 +1638,10 @@ impl Request {
             }
             match t[i].s() {
                 "[" => {
-                    let k = if t[i].body.is_empty() && matches!(v, V::Object(_)) {
+                    let k = if t[i].body().is_empty() && matches!(v, V::Object(_)) {
                         V::Null
                     } else {
-                        self.eval(f, &t[i].body)?
+                        self.eval(f, t[i].body())?
                     };
                     if matches!(v, V::Object(_))
                         && self.is_a(&self.object_class(&v)?, "ArrayAccess")
@@ -1656,12 +1665,12 @@ impl Request {
                     i += 1;
                 }
                 "(" => {
-                    if t[i].body.len() == 1 && s(&t[i].body, 0) == "..." {
+                    if t[i].body().len() == 1 && s(t[i].body(), 0) == "..." {
                         v = self.dispatch(f, &text("Closure")?, "fromCallable", vec![v])?;
                         i += 1;
                         continue;
                     }
-                    let args = self.arguments(f, &t[i].body)?;
+                    let args = self.arguments(f, t[i].body())?;
                     v = self.invoke(&v, args)?;
                     i += 1;
                 }
@@ -1677,15 +1686,26 @@ impl Request {
                     } else {
                         self.field_name(f, x)?
                     };
-                    if s(t, i) == "(" && t[i].body.len() == 1 && s(&t[i].body, 0) == "..." {
+                    if s(t, i) == "(" && t[i].body().len() == 1 && s(t[i].body(), 0) == "..." {
                         let pair = self.list(&[v, text(&name)?])?;
                         v = self.dispatch(f, &text("Closure")?, "fromCallable", vec![pair])?;
                         i += 1;
                     } else if s(t, i) == "(" {
-                        let args = self.method_arguments(f, &v, &name, &t[i].body)?;
+                        // Match against the evaluated receiver, not its variable:
+                        // argument evaluation may reassign that variable or recurse.
+                        let site = self.predict.then_some(x.pos);
+                        let predicted = match (site, &v) {
+                            (Some(pos), V::Object(o)) => self
+                                .objects
+                                .get(o)
+                                .and_then(|class| self.methods.probe(pos, class, &name)),
+                            _ => None,
+                        };
+                        let args =
+                            self.method_arguments(f, &v, &name, t[i].body(), predicted.as_deref())?;
                         i += 1;
                         let forward = stat && matches!(first, "self" | "parent" | "static");
-                        v = self.dispatch_scope(f, &v, &name, args, forward)?;
+                        v = self.dispatch_scope(f, &v, &name, args, forward, site, predicted)?;
                     } else if stat {
                         let c = self.object_class(&v)?;
                         v = if let Some(n) = self.spl_constant(&c, &name) {

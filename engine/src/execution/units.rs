@@ -3,11 +3,12 @@
 //! arrays, array writes, constants and operators of the bytecode VM.
 use super::{global_constants::Registry, ArrayMode, Op};
 use crate::compiler::{
-    units::{decode, scan, Code, Item as T},
+    units::{decode, scan, Code, Item as T, Units},
     DEFAULT_LIMITS, OUTPUT_LIMIT, SOURCE_LIMIT,
 };
 use crate::{ArrayKey as Key, ByteString, Heap, ObjectId, PhpArray, Value as V};
 use std::{
+    cell::OnceCell,
     collections::{HashMap as Map, HashSet},
     io::Read,
     path::{Path, PathBuf},
@@ -18,9 +19,13 @@ mod calls;
 mod digest;
 mod expr;
 mod generators;
+mod mano_amiga;
+mod parametros;
 mod pattern;
+mod predictor;
 mod reflection;
 mod spl;
+mod tipos;
 mod tokens;
 mod utc;
 type R<A> = Result<A, String>;
@@ -33,10 +38,18 @@ fn s(t: &Tokens, i: usize) -> &str {
 fn at(t: &Tokens, i: usize) -> R<&T> {
     t.get(i).ok_or_else(|| "missing operand".into())
 }
-fn seek(t: &Tokens, target: &str) -> R<usize> {
+// Optional lookups are common during preparation. Only materialize the
+// diagnostic when a caller actually propagates the missing token.
+struct MissingToken(&'static str);
+impl From<MissingToken> for String {
+    fn from(token: MissingToken) -> Self {
+        format!("expected {}", token.0)
+    }
+}
+fn seek(t: &Tokens, target: &'static str) -> Result<usize, MissingToken> {
     t.iter()
         .position(|u| u.s() == target)
-        .ok_or_else(|| format!("expected {target}"))
+        .ok_or(MissingToken(target))
 }
 fn parts(t: &Tokens) -> impl Iterator<Item = &Tokens> {
     t.split(|u| u.s() == ",").filter(|p| !p.is_empty())
@@ -101,12 +114,39 @@ fn values(v: &V) -> R<Vec<(V, V)>> {
         })
         .collect()
 }
+// Declarations retain the imports visible at their definition. Empty scopes
+// need no allocation, and only a later use statement can detach a snapshot.
 #[derive(Clone, Default)]
-struct Context {
-    file: PathBuf,
+struct Imports(Option<Rc<Map<String, String>>>);
+impl Imports {
+    fn get(&self, name: &str) -> Option<&String> {
+        self.0.as_ref()?.get(&name.to_ascii_lowercase())
+    }
+    fn insert(&mut self, alias: String, target: String) {
+        Rc::make_mut(self.0.get_or_insert_with(Rc::default)).insert(alias, target);
+    }
+}
+#[derive(Clone, Default)]
+struct Context(Rc<Scope>);
+impl std::ops::Deref for Context {
+    type Target = Scope;
+    fn deref(&self) -> &Scope {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Context {
+    fn deref_mut(&mut self) -> &mut Scope {
+        Rc::make_mut(&mut self.0)
+    }
+}
+// A predicted method may re-enter or outlive its caller in a generator.
+// Share only lexical metadata. Any rebinding detaches the frame's scope.
+#[derive(Clone, Default)]
+struct Scope {
+    file: Rc<PathBuf>,
     ns: String,
-    aliases: Map<String, String>,
-    imported_functions: Map<String, String>,
+    aliases: Imports,
+    imported_functions: Imports,
     class: String,
     called: String,
     method: String,
@@ -122,7 +162,7 @@ impl Context {
             return self.called.clone();
         }
         let first = n.split('\\').next().unwrap_or("");
-        if let Some(alias) = self.aliases.get(&first.to_ascii_lowercase()) {
+        if let Some(alias) = self.aliases.get(first) {
             format!("{alias}{}", &n[first.len()..])
         } else {
             qualify(&self.ns, n)
@@ -136,11 +176,31 @@ struct Frame {
     ctx: Context,
     vars: Vars,
     args: Vec<V>,
-    locals: Map<String, (PathBuf, usize)>,
+    locals: Map<String, (Rc<PathBuf>, usize)>,
+}
+// Generator status depends only on the immutable tokens. Calls and
+// reflection consult the same lazy flag, never the suspended frame.
+#[derive(Clone)]
+struct Body {
+    code: Code,
+    generator: OnceCell<bool>,
+}
+impl Body {
+    fn new(code: Code) -> Self {
+        Self {
+            code,
+            generator: OnceCell::new(),
+        }
+    }
+    fn is_generator(&self) -> bool {
+        *self
+            .generator
+            .get_or_init(|| generators::yields(&self.code))
+    }
 }
 struct Accessor {
     ctx: Context,
-    code: Code,
+    body: Body,
     parameter: String,
     short: bool,
 }
@@ -148,8 +208,8 @@ struct Function {
     attributes: Code,
     typed: bool,
     ctx: Context,
-    params: Code,
-    body: Code,
+    params: parametros::Parameters,
+    body: Body,
     captures: Vars,
     visibility: String,
 }
@@ -212,6 +272,10 @@ impl super::var_dump::RuntimeNames for Names<'_> {
     }
 }
 struct Request {
+    predict: bool,
+    types: tipos::TypePredictor,
+    methods: predictor::Methods,
+    units: Units,
     spl: Map<ObjectId, spl::State>,
     thrown: Option<V>,
     zones: Map<ObjectId, String>,
@@ -240,11 +304,14 @@ struct Request {
     objects: Map<ObjectId, String>,
     named_callbacks: Map<ObjectId, (Context, String)>,
     closures: Map<ObjectId, Rc<Function>>,
-    locals: Map<(PathBuf, usize), V>,
+    locals: Map<(Rc<PathBuf>, usize), V>,
     functions: Map<String, Rc<Function>>,
     stack: Vec<V>,
     autoloading: HashSet<String>,
-    files: Vec<PathBuf>,
+    // Preserve include order for userland and index only paths already
+    // checked by path(). Never bypass canonicalization or a fresh read.
+    files: Vec<Rc<PathBuf>>,
+    included: HashSet<Rc<PathBuf>>,
     output: Vec<u8>,
     buffers: Vec<(usize, V)>,
     in_buffer: bool,
@@ -270,6 +337,19 @@ pub fn run(
     mode: ArrayMode,
     settings: crate::ini::Settings,
 ) -> R<Vec<u8>> {
+    run_configured(source, file, mode, settings, true, false)
+}
+
+/// The diagnostic switch toggles only request-local predictions. The normal
+/// execution path never prints statistics or changes the input program.
+pub fn run_configured(
+    source: Vec<u8>,
+    file: PathBuf,
+    mode: ArrayMode,
+    settings: crate::ini::Settings,
+    predict: bool,
+    report: bool,
+) -> R<Vec<u8>> {
     if source.len() > SOURCE_LIMIT {
         return Err("source limit".into());
     }
@@ -279,7 +359,12 @@ pub fn run(
         .stack_size(48 * 1024 * 1024)
         .spawn(move || {
             let root = file.parent().ok_or("missing root")?.to_owned();
+            let file = Rc::new(file);
             let mut req = Request {
+                predict,
+                types: Default::default(),
+                methods: Default::default(),
+                units: Units::default(),
                 spl: Map::new(),
                 thrown: None,
                 zones: Map::new(),
@@ -313,6 +398,7 @@ pub fn run(
                 stack: Vec::new(),
                 autoloading: HashSet::new(),
                 files: vec![file.clone()],
+                included: HashSet::from([file.clone()]),
                 output: Vec::new(),
                 buffers: Vec::new(),
                 in_buffer: false,
@@ -340,9 +426,11 @@ pub fn run(
             }
             let mut frame = Frame::default();
             frame.ctx.file = file;
-            let code = scan(&source)?;
-            req.bind_imports(&mut frame, &code)?;
-            req.block(&mut frame, &code)?;
+            let unit = req.units.prepare(source)?;
+            if unit.globals {
+                req.bind_imports(&mut frame, &unit.code)?;
+            }
+            req.block(&mut frame, &unit.code)?;
             let mut i = 0;
             while let Some((cb, values)) = req.shutdown.get(i) {
                 let cb = cb.share();
@@ -362,6 +450,13 @@ pub fn run(
             req.close_generators(true)?;
             while !req.buffers.is_empty() {
                 req.finish_buffer(false)?;
+            }
+            if report {
+                let (hits, misses) = req.types.counts();
+                eprintln!(
+                    "predictor methods={} misses={} types={} misses={} skipped={} units={} scans={}",
+                    req.methods.hits, req.methods.misses, hits, misses, req.methods.skipped, req.units.hits, req.units.scans
+                );
             }
             Ok(req.output)
         })
@@ -398,8 +493,8 @@ impl Request {
                         }
                     }
                 }
-                if !x.body.is_empty() {
-                    imports(&x.body, out)
+                if !x.body().is_empty() {
+                    imports(x.body(), out)
                 }
             }
         }
@@ -579,39 +674,52 @@ impl Request {
         if !matches!(
             path.extension().and_then(|p| p.to_str()),
             Some("php" | "inc" | "phtml")
-        ) || !path.is_file()
-        {
+        ) {
             return Err("module file type".into());
         }
-        if self.files.contains(&path) {
+        let info = path
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .ok_or("module file type")?;
+        let path = if let Some(previous) = self.included.get(&path) {
             if once {
                 return Ok(V::Bool(true));
             }
+            previous.clone()
         } else {
             if self.files.len() >= 512 {
                 return Err("unit count".into());
             }
-            self.files.push(path.clone())
-        }
+            let path = Rc::new(path);
+            self.included.insert(path.clone());
+            self.files.push(path.clone());
+            path
+        };
         self.loads += 1;
         if self.loads > 768 {
             return Err("unit load limit".into());
         }
-        let data = self.read_unit(&path)?;
-        let code = scan(&data).map_err(|e| format!("{} {e}", path.display()))?;
+        let data = self.read_sized(&path, info.len())?;
+        let unit = self
+            .units
+            .prepare(data)
+            .map_err(|e| format!("{} {e}", path.display()))?;
         let old = std::mem::replace(
             &mut f.ctx,
-            Context {
+            Context(Rc::new(Scope {
                 file: path,
                 ..Default::default()
-            },
+            })),
         );
         let level = self.collect_at;
         if self.depth == level + 1 && f.ctx.function.is_empty() && self.autoloading.is_empty() {
-            self.bind_imports(f, &code)?;
+            if unit.globals {
+                self.bind_imports(f, &unit.code)?;
+            }
             self.collect_at = self.depth + 1;
         }
-        let result = self.block(f, &code);
+        let result = self.block(f, &unit.code);
         self.collect_at = level;
         f.ctx = old;
         match result? {
@@ -646,7 +754,7 @@ impl Request {
             if self.depth == self.collect_at
                 && s(a, 0) == "gc_collect_cycles"
                 && s(a, 1) == "("
-                && a[1].body.is_empty()
+                && a[1].body().is_empty()
                 && s(a, 2) == ";"
             {
                 if *i == 0 {
@@ -685,13 +793,13 @@ impl Request {
                     let file = f.ctx.file.clone();
                     let ctx = std::mem::replace(
                         &mut f.ctx,
-                        Context {
+                        Context(Rc::new(Scope {
                             file,
                             ns: spelling(&a[1..n]),
                             ..Default::default()
-                        },
+                        })),
                     );
-                    let result = self.block(f, &a[n].body);
+                    let result = self.block(f, a[n].body());
                     f.ctx = ctx;
                     *i += n + 1;
                     match result? {
@@ -701,7 +809,7 @@ impl Request {
                 }
                 "class" | "interface" | "trait" | "enum" => {
                     let b = seek(a, "{")?;
-                    self.declare(f, &a[..b], &a[b].body)?;
+                    self.declare(f, &a[..b], a[b].body())?;
                     let mut start = *i;
                     while start > 0
                         && matches!(s(t, start - 1), "final" | "abstract" | "readonly" | "[")
@@ -722,7 +830,7 @@ impl Request {
                     *i += b + 1;
                     continue;
                 }
-                "function" if s(a, 1) != "(" => {
+                word if word.eq_ignore_ascii_case("function") && s(a, 1) != "(" => {
                     let b = seek(a, "{")?;
                     let name = qualify(&f.ctx.ns, s(a, 1 + usize::from(s(a, 1) == "&")))
                         .to_ascii_lowercase();
@@ -746,13 +854,13 @@ impl Request {
                     if n == 2 && !finally {
                         return Err("try requires catch or finally".into());
                     }
-                    let mut result = self.block(f, &a[1].body);
+                    let mut result = self.block(f, a[1].body());
                     if result.is_err() {
                         if let Some(value) = self.thrown.take() {
                             let class = self.object_class(&value)?;
                             let mut handler = None;
                             for j in (2..n).step_by(3) {
-                                let clause = &a[j + 1].body;
+                                let clause = a[j + 1].body();
                                 let end = clause
                                     .iter()
                                     .position(|x| x.s().starts_with('$'))
@@ -764,7 +872,7 @@ impl Request {
                                     if end < clause.len() {
                                         self.assign(f, &clause[end..], value.share())?
                                     }
-                                    handler = Some(&a[j + 2].body);
+                                    handler = Some(a[j + 2].body());
                                     break;
                                 }
                             }
@@ -780,7 +888,7 @@ impl Request {
                     }
                     if finally {
                         let pending = self.thrown.take();
-                        match self.block(f, &a[n + 1].body)? {
+                        match self.block(f, a[n + 1].body())? {
                             Flow::Next => self.thrown = pending,
                             flow => return Ok(flow),
                         }
@@ -807,11 +915,11 @@ impl Request {
                         let run = if kw == "else" {
                             !done
                         } else {
-                            !done && yes(&self.eval(f, &at(a, n + 1)?.body)?)?
+                            !done && yes(&self.eval(f, at(a, n + 1)?.body())?)?
                         };
                         n += if kw == "else" { 1 } else { 2 };
                         let (body, next) = if s(a, n) == "{" {
-                            (&*a[n].body, n + 1)
+                            (a[n].body(), n + 1)
                         } else {
                             let end = n + seek(a.get(n..).ok_or("condition")?, ";")?;
                             (&a[n..=end], end + 1)
@@ -832,11 +940,11 @@ impl Request {
                     continue;
                 }
                 "switch" if s(a, 1) == "(" && s(a, 2) == "{" => {
-                    let key = self.eval(f, &a[1].body)?;
+                    let key = self.eval(f, a[1].body())?;
                     let mut arms = Vec::new();
                     let mut matched = None;
                     let mut otherwise = None;
-                    let mut code = &*a[2].body;
+                    let mut code = a[2].body();
                     while !code.is_empty() {
                         let colon = seek(code, ":")?;
                         if s(code, 0) == "default" {
@@ -874,7 +982,7 @@ impl Request {
                     continue;
                 }
                 "for" if s(a, 1) == "(" && s(a, 2) == "{" => {
-                    let clauses: Vec<_> = a[1].body.split(|x| x.s() == ";").collect();
+                    let clauses: Vec<_> = a[1].body().split(|x| x.s() == ";").collect();
                     let [init, cond, step] = clauses.as_slice() else {
                         return Err("for syntax".into());
                     };
@@ -889,7 +997,7 @@ impl Request {
                         if !yes(&test)? {
                             break;
                         }
-                        match self.block(f, &a[2].body)? {
+                        match self.block(f, a[2].body())? {
                             Flow::Break => break,
                             v @ Flow::Return(_) => return Ok(v),
                             _ => {}
@@ -902,7 +1010,7 @@ impl Request {
                     continue;
                 }
                 "foreach" | "while" => {
-                    let h = &at(a, 1)?.body;
+                    let h = at(a, 1)?.body();
                     let (block, end) = generators::statement_body(a, 2)?;
                     let body = &block;
                     if s(a, 0) == "foreach" {
@@ -974,7 +1082,7 @@ impl Request {
                     }
                 }
                 "static" if s(body, 0).starts_with('$') => {
-                    let site = (f.ctx.file.clone(), stmt[0].pos);
+                    let site = (f.ctx.file.clone(), stmt[0].pos as usize);
                     let name = body[0].s();
                     if !self.locals.contains_key(&site) {
                         let v = if s(body, 1) == "=" {
@@ -989,8 +1097,8 @@ impl Request {
                 }
                 "namespace" => {
                     f.ctx.ns = spelling(body);
-                    f.ctx.aliases.clear();
-                    f.ctx.imported_functions.clear();
+                    f.ctx.aliases = Imports::default();
+                    f.ctx.imported_functions = Imports::default();
                 }
                 "use" => {
                     for item in parts(body) {
@@ -1009,17 +1117,16 @@ impl Request {
                             s(item, len + 1)
                         } else {
                             target.rsplit('\\').next().ok_or("alias")?
-                        };
+                        }
+                        .to_ascii_lowercase();
                         if functions {
-                            f.ctx
-                                .imported_functions
-                                .insert(alias.to_ascii_lowercase(), target);
+                            f.ctx.imported_functions.insert(alias, target);
                         } else {
-                            f.ctx.aliases.insert(alias.to_ascii_lowercase(), target);
+                            f.ctx.aliases.insert(alias, target);
                         }
                     }
                 }
-                "declare" if s(body, 0) == "(" && s(&body[0].body, 0) == "strict_types" => {}
+                "declare" if s(body, 0) == "(" && s(body[0].body(), 0) == "strict_types" => {}
                 "return" => {
                     return Ok(Flow::Return(if body.is_empty() {
                         V::Null
@@ -1048,7 +1155,7 @@ impl Request {
                     }
                 }
                 "unset" if s(body, 0) == "(" => {
-                    for dest in parts(&body[0].body) {
+                    for dest in parts(body[0].body()) {
                         self.assign(f, dest, V::Undefined)?
                     }
                 }
@@ -1073,12 +1180,19 @@ impl Request {
 
 impl Request {
     fn read_unit(&mut self, path: &Path) -> R<Vec<u8>> {
+        self.read_sized(path, 0)
+    }
+    fn read_sized(&mut self, path: &Path, hint: u64) -> R<Vec<u8>> {
         let mut data = Vec::new();
         let limit = self.remaining.min(if self.autoloading.is_empty() {
             SOURCE_LIMIT
         } else {
             SOURCE_LIMIT * 8
         });
+        // Length can change. Only the freshly read bytes decide acceptance.
+        if hint != 0 {
+            let _ = data.try_reserve_exact(hint.min(limit as u64) as usize + 1);
+        }
         std::fs::File::open(&path)
             .and_then(|file| file.take((limit + 1) as u64).read_to_end(&mut data))
             .map_err(|_| "module read")?;

@@ -21,7 +21,7 @@ pub(super) fn yields(t: &Tokens) -> bool {
             }
             continue;
         }
-        if yields(&t[i].body) {
+        if yields(t[i].body()) {
             return true;
         }
         i += 1;
@@ -343,7 +343,7 @@ impl Request {
             match step {
                 Step::Catch(handlers) => {
                     for entry in handlers.chunks_exact(3) {
-                        let clause = &entry[1].body;
+                        let clause = entry[1].body();
                         let end = clause
                             .iter()
                             .position(|x| x.s().starts_with('$'))
@@ -355,7 +355,7 @@ impl Request {
                             if end < clause.len() {
                                 self.assign(&mut g.frame, &clause[end..], value)?
                             }
-                            g.stack.push(Step::Block(entry[2].body.clone(), 0));
+                            g.stack.push(Step::Block(entry[2].body_code(), 0));
                             return Ok(());
                         }
                     }
@@ -466,7 +466,7 @@ impl Request {
                                 }
                                 let run = selected.is_none()
                                     && (s(a, i) == "else"
-                                        || yes(&self.eval(f, &at(a, i + 1)?.body)?)?);
+                                        || yes(&self.eval(f, at(a, i + 1)?.body())?)?);
                                 i += if s(a, i) == "else" { 1 } else { 2 };
                                 let (body, end) = statement_body(a, i)?;
                                 if run {
@@ -484,7 +484,7 @@ impl Request {
                             continue;
                         }
                         "foreach" | "while" | "for" => {
-                            let h = at(a, 1)?.body.clone();
+                            let h = at(a, 1)?.body_code();
                             let (body, n) = statement_body(a, 2)?;
                             rest(n);
                             if s(a, 0) == "foreach" {
@@ -524,7 +524,7 @@ impl Request {
                             let catches: Code = a[2..n].into();
                             let cleanup = if s(a, n) == "finally" {
                                 n += 2;
-                                Some(at(a, n - 1)?.body.clone())
+                                Some(at(a, n - 1)?.body_code())
                             } else {
                                 None
                             };
@@ -535,7 +535,7 @@ impl Request {
                             if !catches.is_empty() {
                                 g.stack.push(Step::Catch(catches))
                             }
-                            g.stack.push(Step::Block(at(a, 1)?.body.clone(), 0));
+                            g.stack.push(Step::Block(at(a, 1)?.body_code(), 0));
                             continue;
                         }
                         _ => {}
@@ -605,7 +605,7 @@ impl Request {
 }
 pub(super) fn statement_body(a: &Tokens, i: usize) -> R<(Code, usize)> {
     if s(a, i) == "{" {
-        return Ok((a[i].body.clone(), i + 1));
+        return Ok((a[i].body_code(), i + 1));
     }
     let n = i + seek(a.get(i..).ok_or("missing body")?, ";")?;
     Ok((a[i..=n].into(), n + 1))

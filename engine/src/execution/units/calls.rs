@@ -15,7 +15,7 @@ impl Request {
             let mut parameter = "$value".to_owned();
             if setter && s(code, 0) == "(" {
                 parameter = code[0]
-                    .body
+                    .body()
                     .iter()
                     .map(T::s)
                     .find(|n| n.starts_with('$'))
@@ -30,7 +30,7 @@ impl Request {
                 code = &code[end + 1..];
                 body
             } else if s(code, 0) == "{" {
-                let body = code[0].body.clone();
+                let body = code[0].body_code();
                 code = &code[1..];
                 body
             } else {
@@ -39,7 +39,7 @@ impl Request {
             fn references(t: &Tokens, name: &str) -> bool {
                 t.windows(3)
                     .any(|w| s(w, 0) == "$this" && s(w, 1) == "->" && s(w, 2) == name)
-                    || t.iter().any(|v| references(&v.body, name))
+                    || t.iter().any(|v| references(v.body(), name))
             }
             backed |= setter && short || references(&body, name);
             let mut ctx = ctx.clone();
@@ -52,7 +52,7 @@ impl Request {
                     (name.into(), setter),
                     Rc::new(Accessor {
                         ctx,
-                        code: body,
+                        body: Body::new(body),
                         short,
                         parameter,
                     }),
@@ -73,7 +73,7 @@ impl Request {
         }
         if closure {
             if let Ok(i) = seek(t, "use") {
-                for param in parts(&at(t, i + 1)?.body) {
+                for param in parts(at(t, i + 1)?.body()) {
                     if param.len() == 2 && s(param, 0) == "&" {
                         let n = s(param, 1);
                         captures.insert(n.into(), lookup(&f.vars, n));
@@ -129,8 +129,8 @@ impl Request {
                 .collect::<Vec<_>>()
                 .into(),
             typed: seek(&t[left + 1..body], ":").is_ok(),
-            params: t[left].body.clone(),
-            body: t[body].body.clone(),
+            params: t[left].body_code().into(),
+            body: Body::new(t[body].body_code()),
             captures,
             visibility,
         }))
@@ -296,7 +296,7 @@ impl Request {
                             (key.clone(), *write),
                             Rc::new(Accessor {
                                 ctx,
-                                code: a.code.clone(),
+                                body: a.body.clone(),
                                 parameter: a.parameter.clone(),
                                 short: a.short,
                             }),
@@ -343,7 +343,7 @@ impl Request {
                             .unwrap_or("public");
                         c.visibility.insert(k.into(), vis.into());
                         if a[member_end].s() == "{"
-                            && !Self::accessors(&mut c, &env.ctx, k, &a[member_end].body)?
+                            && !Self::accessors(&mut c, &env.ctx, k, a[member_end].body())?
                         {
                             continue;
                         }
@@ -369,11 +369,13 @@ impl Request {
         Ok(())
     }
     pub(super) fn known(&self, name: &str) -> bool {
-        let id = name.to_ascii_lowercase();
-        self.aliases.contains_key(&id)
-            || self.classes.contains_key(&id)
+        self.known_id(&name.to_ascii_lowercase())
+    }
+    fn known_id(&self, id: &str) -> bool {
+        self.aliases.contains_key(id)
+            || self.classes.contains_key(id)
             || matches!(
-                id.as_str(),
+                id,
                 "closure"
                     | "reflectionfunction"
                     | "reflectionproperty"
@@ -423,7 +425,7 @@ impl Request {
     }
     pub(super) fn autoload(&mut self, name: &str) -> R<()> {
         let id = name.to_ascii_lowercase();
-        if self.known(name) || !self.autoloading.insert(id.clone()) {
+        if self.known_id(&id) || !self.autoloading.insert(id.clone()) {
             return Ok(());
         }
         let calls: Vec<_> = self.stack.iter().map(V::share).collect();
@@ -437,6 +439,9 @@ impl Request {
         Ok(())
     }
     pub(super) fn ensure(&mut self, name: &str) -> R<()> {
+        if self.known(name) {
+            return Ok(());
+        }
         self.autoload(name)?;
         if !self.known(name) {
             return Err(format!("class unavailable {name}"));
@@ -451,70 +456,102 @@ impl Request {
         }
     }
     pub(super) fn is_a(&self, class: &str, name: &str) -> bool {
-        let target = self.aliases.get(&name.to_ascii_lowercase());
+        let target = (!self.aliases.is_empty())
+            .then(|| self.aliases.get(&name.to_ascii_lowercase()))
+            .flatten();
         let name = target.map_or(name, String::as_str);
-        let mut queue = vec![class.to_owned()];
-        let mut visited = HashSet::new();
-        while let Some(x) = queue.pop() {
-            if x.eq_ignore_ascii_case(name) {
-                return true;
-            }
-            let key = x.to_ascii_lowercase();
-            match key.as_str() {
-                "weakmap" | "splobjectstorage" | "splfixedarray" => {
-                    queue.extend(["ArrayAccess".into(), "Countable".into()])
-                }
-                "datetime" | "datetimeimmutable" => queue.push("DateTimeInterface".into()),
-                "exception" | "error" => queue.push("Throwable".into()),
-                "runtimeexception" | "logicexception" => queue.push("Exception".into()),
-                "invalidargumentexception" => queue.push("LogicException".into()),
-                _ => {}
-            }
-            if matches!(
-                key.as_str(),
-                "recursiveiterator"
-                    | "recursivedirectoryiterator"
-                    | "filteriterator"
-                    | "recursiveiteratoriterator"
-                    | "iteratoriterator"
-            ) {
-                queue.push("Iterator".into())
-            }
-            if key == "recursivedirectoryiterator" {
-                queue.push("RecursiveIterator".into())
-            }
-            if matches!(
-                key.as_str(),
-                "generator" | "arrayiterator" | "emptyiterator"
-            ) {
-                queue.push("Iterator".into());
-            }
-            if matches!(key.as_str(), "iterator" | "iteratoraggregate") {
-                queue.push("Traversable".into());
-            }
-            if !visited.insert(key.clone()) {
-                continue;
-            }
-            if let Some(c) = self.classes.get(&key) {
-                if !c.base.is_empty() {
-                    queue.push(c.base.clone())
-                }
-                queue.extend(c.interfaces.iter().cloned())
-            }
+        if class.eq_ignore_ascii_case(name) {
+            return true;
         }
-        false
+        let walk = || {
+            let mut queue = vec![class];
+            let mut visited = HashSet::new();
+            while let Some(x) = queue.pop() {
+                if x.eq_ignore_ascii_case(name) {
+                    return true;
+                }
+                let key = x.to_ascii_lowercase();
+                match key.as_str() {
+                    "weakmap" | "splobjectstorage" | "splfixedarray" => {
+                        queue.extend(["ArrayAccess", "Countable"])
+                    }
+                    "datetime" | "datetimeimmutable" => queue.push("DateTimeInterface"),
+                    "exception" | "error" => queue.push("Throwable"),
+                    "runtimeexception" | "logicexception" => queue.push("Exception"),
+                    "invalidargumentexception" => queue.push("LogicException"),
+                    _ => {}
+                }
+                if matches!(
+                    key.as_str(),
+                    "recursiveiterator"
+                        | "recursivedirectoryiterator"
+                        | "filteriterator"
+                        | "recursiveiteratoriterator"
+                        | "iteratoriterator"
+                ) {
+                    queue.push("Iterator")
+                }
+                if key == "recursivedirectoryiterator" {
+                    queue.push("RecursiveIterator")
+                }
+                if matches!(
+                    key.as_str(),
+                    "generator" | "arrayiterator" | "emptyiterator"
+                ) {
+                    queue.push("Iterator");
+                }
+                if matches!(key.as_str(), "iterator" | "iteratoraggregate") {
+                    queue.push("Traversable");
+                }
+                let decl = self.classes.get(&key);
+                if !visited.insert(key) {
+                    continue;
+                }
+                if let Some(c) = decl {
+                    if !c.base.is_empty() {
+                        queue.push(&c.base)
+                    }
+                    queue.extend(c.interfaces.iter().map(String::as_str))
+                }
+            }
+            false
+        };
+        if self.predict {
+            self.types.resolve(self.classes.len(), class, name, walk)
+        } else {
+            walk()
+        }
     }
     pub(super) fn method(&self, name: &str, method: &str) -> Option<Rc<Function>> {
-        let mut id = name.to_ascii_lowercase();
-        while let Some(c) = self.classes.get(&id) {
-            if let Some(r) = c.methods.get(&method.to_ascii_lowercase()) {
+        self.method_by_id(&name.to_ascii_lowercase(), method)
+    }
+    fn method_by_id(&self, id: &str, method: &str) -> Option<Rc<Function>> {
+        let mut c = self.classes.get(id)?;
+        let method = method.to_ascii_lowercase();
+        loop {
+            if let Some(r) = c.methods.get(&method) {
                 return Some(r.clone());
             }
-            id = c.base.to_ascii_lowercase();
+            if c.base.is_empty() {
+                return None;
+            }
+            c = self.classes.get(&c.base.to_ascii_lowercase())?;
         }
-        None
     }
     pub(super) fn spl_constant(&self, class: &str, name: &str) -> Option<i64> {
+        if !matches!(
+            name,
+            "SKIP_DOTS"
+                | "UNIX_PATHS"
+                | "FOLLOW_SYMLINKS"
+                | "CURRENT_AS_PATHNAME"
+                | "CURRENT_AS_SELF"
+                | "LEAVES_ONLY"
+                | "SELF_FIRST"
+                | "CHILD_FIRST"
+        ) {
+            return None;
+        }
         if self.is_a(class, "RecursiveDirectoryIterator") {
             match name {
                 "SKIP_DOTS" => Some(4096),
@@ -715,7 +752,7 @@ impl Request {
             args,
             ..Default::default()
         };
-        if !class.is_empty() {
+        if !class.is_empty() && f.ctx.called != class {
             f.ctx.called = class.into()
         }
         for (k, v) in &fun.captures {
@@ -724,25 +761,18 @@ impl Request {
         if let Some(o) = obj {
             f.vars.insert("$this".into(), V::Object(o));
         }
-        for (i, param) in parts(&fun.params).enumerate() {
-            let j = param
-                .iter()
-                .position(|x| x.s().starts_with('$'))
-                .ok_or("parameter name")?;
-            let n = param[j].s();
-            let v = if seek(param, "...").is_ok() {
+        for (i, slot) in fun.params.slots().iter().enumerate() {
+            let n = fun.params[slot.name.ok_or("parameter name")?].s();
+            let v = if slot.variadic {
                 self.list(f.args.get(i..).unwrap_or(&[]))?
             } else if let Some(v) = f.args.get(i).filter(|v| !matches!(v, V::Undefined)) {
                 v.share()
-            } else if let Ok(q) = seek(param, "=") {
-                self.eval(&mut f, &param[q + 1..])?
+            } else if let Some(default) = &slot.default {
+                self.eval(&mut f, &fun.params[default.clone()])?
             } else {
                 return Err(format!("required parameter {n}"));
             };
-            if param[..j]
-                .iter()
-                .any(|t| matches!(t.s(), "public" | "protected" | "private"))
-            {
+            if slot.promoted {
                 let o = obj.ok_or("promoted parameter without instance")?;
                 self.heap
                     .set_property(o, &bytes(n.trim_start_matches('$'))?, &v)
@@ -750,10 +780,10 @@ impl Request {
             }
             f.vars.insert(n.into(), v);
         }
-        if generators::yields(&fun.body) {
-            return self.generator(f, fun.body.clone());
+        if fun.body.is_generator() {
+            return self.generator(f, fun.body.code.clone());
         }
-        match self.block(&mut f, &fun.body)? {
+        match self.block(&mut f, &fun.body.code)? {
             Flow::Next => Ok(V::Null),
             Flow::Return(v) => Ok(v),
             _ => Err("function flow".into()),
@@ -766,7 +796,7 @@ impl Request {
         name: &str,
         args: Vec<V>,
     ) -> R<V> {
-        self.dispatch_scope(caller, target, name, args, false)
+        self.dispatch_scope(caller, target, name, args, false, None, None)
     }
     pub(super) fn dispatch_scope(
         &mut self,
@@ -775,13 +805,16 @@ impl Request {
         name: &str,
         args: Vec<V>,
         forward_scope: bool,
+        site: Option<u32>,
+        predicted: Option<Rc<predictor::Target>>,
     ) -> R<V> {
+        // Keep native dispatch, scope and visibility checks on every call.
+        // A positive prediction can only come from a published ordinary class.
         let class = self.object_class(target)?;
-        if let Some(c) = self
-            .classes
-            .get(&class.to_ascii_lowercase())
-            .filter(|c| c.kind == "enum")
-        {
+        let predicted = predicted.filter(|p| p.class == class);
+        let class_id = predicted.is_none().then(|| class.to_ascii_lowercase());
+        let declared = class_id.as_ref().and_then(|id| self.classes.get(id));
+        if let Some(c) = declared.filter(|c| c.kind == "enum") {
             if name.eq_ignore_ascii_case("cases") {
                 return self.list(
                     &c.cases
@@ -1043,15 +1076,12 @@ impl Request {
                     return Ok(V::Bool(fun.typed));
                 }
                 if name == "isGenerator" {
-                    return Ok(V::Bool(generators::yields(&fun.body)));
+                    return Ok(V::Bool(fun.body.is_generator()));
                 }
                 if name == "getParameters" {
                     let mut out = self.array();
-                    for (i, param) in parts(&fun.params).enumerate() {
-                        let key = param
-                            .iter()
-                            .find_map(|v| v.s().strip_prefix('$'))
-                            .ok_or("parameter name")?;
+                    for (i, slot) in fun.params.slots().iter().enumerate() {
+                        let key = &fun.params[slot.name.ok_or("parameter name")?].s()[1..];
                         let id = self.reflect("ReflectionParameter", &[("name", text(key)?)])?;
                         self.parameters.insert(id, (fun.clone(), i));
                         out.append(V::Object(id)).map_err(|_| "parameter list")?;
@@ -1059,7 +1089,7 @@ impl Request {
                     return Ok(V::Array(out));
                 }
                 if name == "getNumberOfParameters" {
-                    return Ok(V::Int(parts(&fun.params).count() as i64));
+                    return Ok(V::Int(fun.params.slots().len() as i64));
                 }
             }
         }
@@ -1157,14 +1187,29 @@ impl Request {
                 visibility: "public".into(),
             }));
         }
-        self.ensure(&class)?;
+        let ordinary = declared.is_some_and(|c| c.kind == "class");
+        if predicted.is_none() && declared.is_none() {
+            self.ensure(&class)?;
+        }
         let obj = if let V::Object(o) = target {
             Some(*o)
         } else {
             None
         };
-        if self.method(&class, name).is_none() {
-            if self.is_a(&class, "DateTimeZone") && matches!(name, "__construct" | "getName") {
+        let resolved = match predicted {
+            Some(entry) => Some(entry.fun.clone()),
+            None => {
+                let fun = self.method_by_id(class_id.as_deref().ok_or("method class")?, name);
+                if ordinary && obj.is_some() {
+                    if let (Some(site), Some(fun)) = (site, &fun) {
+                        self.methods.train(site, &class, name, fun);
+                    }
+                }
+                fun
+            }
+        };
+        if resolved.is_none() {
+            if matches!(name, "__construct" | "getName") && self.is_a(&class, "DateTimeZone") {
                 let id = obj
                     .or_else(|| match caller.vars.get("$this") {
                         Some(V::Object(id)) if self.is_a(&caller.ctx.class, &class) => Some(*id),
@@ -1173,11 +1218,10 @@ impl Request {
                     .ok_or("timezone receiver")?;
                 return self.zone_call(id, name, &args);
             }
-            if self.is_a(&class, "DateTimeInterface")
-                && matches!(
-                    name,
-                    "__construct" | "getLastErrors" | "getTimestamp" | "format" | "setTimezone"
-                )
+            if matches!(
+                name,
+                "__construct" | "getLastErrors" | "getTimestamp" | "format" | "setTimezone"
+            ) && self.is_a(&class, "DateTimeInterface")
             {
                 if name == "getLastErrors" {
                     return Ok(V::Bool(false));
@@ -1204,7 +1248,7 @@ impl Request {
                 return self.spl_call(id, base, name, args);
             }
         }
-        if let Some(fun) = self.method(&class, name) {
+        if let Some(fun) = resolved {
             if fun.visibility != "public"
                 && !caller.ctx.class.eq_ignore_ascii_case(&fun.ctx.class)
                 && !(fun.visibility == "protected"

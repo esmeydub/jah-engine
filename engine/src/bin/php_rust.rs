@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use php_rust_engine::execution::ArrayMode;
 fn run() -> Result<(),String> {
     let mut inspect=false;
+    let mut predict=true;
+    let mut report=false;
     let mut php_fatal=false;
     let mut mode=ArrayMode::Contiguous;
     let mut path=None;
@@ -15,6 +17,8 @@ fn run() -> Result<(),String> {
         if arg.as_os_str()==std::ffi::OsStr::new("--inspect-return") && !inspect {inspect=true;}
         else if arg.as_os_str()==std::ffi::OsStr::new("--php-fatal") && !php_fatal {php_fatal=true;}
         else if arg.as_os_str()==std::ffi::OsStr::new("--segmented-arrays") && mode==ArrayMode::Contiguous {mode=ArrayMode::Segmented;}
+        else if arg == "--no-predictor" && predict {predict=false;}
+        else if arg == "--predictor-stats" && !report {report=true;}
         else if arg == "-d" {
             let assignment = args.next().ok_or("expected -d directive=value")?;
             settings.apply(assignment.to_str().ok_or("INI assignment must be UTF-8")?)?;
@@ -23,10 +27,11 @@ fn run() -> Result<(),String> {
         else if arg.to_string_lossy().starts_with('-'){return Err("unknown or duplicate option".into());}
         else {path=Some(arg);}
     }
-    let path=path.ok_or("usage: php_rust [--inspect-return] [--segmented-arrays] [--php-fatal] [-d directive=value] FILE")?;
+    let path=path.ok_or("usage: php_rust [--inspect-return] [--segmented-arrays] [--php-fatal] [--no-predictor] [--predictor-stats] [-d directive=value] FILE")?;
     let file=std::fs::File::open(&path).map_err(|e|e.to_string())?;
-    if !file.metadata().map_err(|e|e.to_string())?.is_file(){return Err("regular file required".into());}
-    let mut source=Vec::new();source.try_reserve_exact(SOURCE_LIMIT+1).map_err(|_|"source reservation")?;
+    let metadata=file.metadata().map_err(|e|e.to_string())?;
+    if !metadata.is_file(){return Err("regular file required".into());}
+    let mut source=Vec::new();source.try_reserve_exact(metadata.len().min(SOURCE_LIMIT as u64) as usize+1).map_err(|_|"source reservation")?;
     file.take((SOURCE_LIMIT+1) as u64).read_to_end(&mut source).map_err(|e|e.to_string())?;
     let diagnostic_profile = php_fatal || set_ini;
     let absolute = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
@@ -35,7 +40,7 @@ fn run() -> Result<(),String> {
         Ok(None)=>{},
         Err(e) if !inspect && matches!(e.message,"conditional or scoped include unsupported"|"dynamic local path unsupported"|"conditional file load") &&
             source.windows(7).any(|w| w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")) => {
-            let output=php_rust_engine::execution::units::run(source,absolute,mode,settings)
+            let output=php_rust_engine::execution::units::run_configured(source,absolute,mode,settings,predict,report)
                 .map_err(|why|format!("compile error at byte {}: {}",e.offset,why))?;
             return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
         }
@@ -100,7 +105,7 @@ fn run() -> Result<(),String> {
             };
             if !inspect && error.prior_deprecations.is_empty() && (runtime_access ||
                 matches!(error.message,"static properties unsupported"|"class declaration must be top-level"|"nested class unsupported"|"unknown explicit static class")) {
-                let output=php_rust_engine::execution::units::run(source,absolute,mode,settings)
+                let output=php_rust_engine::execution::units::run_configured(source,absolute,mode,settings,predict,report)
                     .map_err(|why|format!("compile error at byte {}: {}",error.offset,why))?;
                 return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
             }
