@@ -262,7 +262,15 @@ pub(super) fn print_r(
     string_limit: usize, heap: &Heap, source: Option<trace::Source<'_>>, classes: &[Class],
     work: &mut usize,
 ) -> Result<Value, Error> {
-    let mut dump = Dump { names:None, source,heap, layout:source.map(|s|s.layout), classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
+    print_with_names(output, value, wants_return, output_limit, string_limit, heap, source, classes, work, None)
+}
+
+pub(super) fn print_with_names(
+    output: &mut Vec<u8>, value: &Value, wants_return: bool, output_limit: usize,
+    string_limit: usize, heap: &Heap, source: Option<trace::Source<'_>>, classes: &[Class],
+    work: &mut usize, names: Option<&dyn RuntimeNames>,
+) -> Result<Value, Error> {
+    let mut dump = Dump { names, source,heap, layout:source.map(|s|s.layout), classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
     if wants_return {
         let value = heap.dereference(value)?;
         // A scalar already has the exact PHP string-conversion contract;
@@ -362,7 +370,10 @@ impl<'a> Dump<'a> {
                     sink.indentation(depth,0,work)?;
                     return sink.write(b")\n",work)
                 }
-                let name = trace::object_name(heap, *id, self.layout, self.classes)?;
+                let name = match self.names {
+                    Some(table) => table.class_name(*id).ok_or(Error::UnsupportedValue)?.as_bytes(),
+                    None => trace::object_name(heap, *id, self.layout, self.classes)?,
+                };
                 sink.write(name, work)?;
                 let (tag, fields) = heap.comparison_fields(*id)?;
                 let label:&[u8]=if tag>0&&tag<=64&&self.layout.is_some_and(|l|l.enum_mask&(1u64<<(tag-1))!=0){

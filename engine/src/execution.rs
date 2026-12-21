@@ -1421,6 +1421,29 @@ fn execute_into<'a>(
 
     // The offset is checked before a writable table is acquired. A caught
     // TypeError must not commit a bucket or separate the destination.
+    macro_rules! string_index {
+        ($number:expr) => {{
+            if let Some(source) = warning_source.filter(|_|show_warnings) {
+                diagnostics::Context { source, body: trace_body, pc }
+                    .warning(output, output_limit, &[b"String offset cast occurred"])?;
+            }
+            Value::Int(integer_coercion::native_integer($number))
+        }};
+    }
+    macro_rules! float_offset {
+        ($number:expr) => {{
+            let number = $number;
+            let original = Value::Float(number);
+            let index = integer_coercion::native_integer(number);
+            if integer_coercion::exact_float(number).is_err() {
+                if let Some(source) = warning_source {
+                    diagnostics::Context { source, body: trace_body, pc }
+                        .integer_precision_loss(&original, number, output, output_limit)?;
+                }
+            }
+            index
+        }};
+    }
     macro_rules! offset_key {
         ($label:lifetime,$value:expr,$prefix:expr,$suffix:expr) => {{
             let raw=$value;
@@ -1432,7 +1455,11 @@ fn execute_into<'a>(
                 let message=ByteString::from_slices(&[$prefix,name,$suffix],limits.string_bytes,limits.string_bytes)?;
                 route_exception!($label,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
             }
-            array_key(raw)?
+            match raw {
+                Value::Float(number) if source.is_some_and(|s|s.settings.is_some()) =>
+                    ArrayKey::int(float_offset!(*number)),
+                _ => array_key(raw)?,
+            }
         }};
     }
     macro_rules! object_offset {
@@ -2103,6 +2130,20 @@ fn execute_into<'a>(
                             Value::Bytes(classes::display_name(tag, classes, source, limits.string_bytes, &mut builtin_names)?)
                         }
                     },
+                    (TypeOperation::Chr, Value::Bytes(_) | Value::Float(_)) if source.is_some() => {
+                        let context = return_types::Context {
+                            heap: &heap, source: source.ok_or(Error::InvalidProgram)?, classes,
+                            ancestors: &ancestors, body: trace_body.unwrap_or(usize::MAX), pc,
+                        };
+                        let choices = return_types::ScalarCoercion {
+                            int: true, float: false, string: false, boolean: false,
+                        };
+                        let number = return_types::coerce(value, choices, &context, limits.string_bytes,
+                            &mut cast_remaining, &mut trace_remaining, output, output_limit)?
+                            .ok_or(Error::UnsupportedOperands)?;
+                        type_inspection::evaluate(*op, &number, limits.string_bytes,
+                            &mut string_operation_remaining, &mut cast_remaining)?
+                    }
                     _ => type_inspection::evaluate(*op, value, limits.string_bytes,
                         &mut string_operation_remaining, &mut cast_remaining)?,
                 };
@@ -2317,7 +2358,9 @@ fn execute_into<'a>(
                     let source=source.ok_or(Error::InvalidProgram)?;
                     let context=return_types::Context {heap:&heap,source,classes,ancestors:&ancestors,body:trace_body.unwrap_or(usize::MAX),pc};
                     let Some(value)=contract.verify(v,&context,limits.string_bytes,&mut cast_remaining,&mut trace_remaining,output,output_limit)? else {
-                        let actual=match v {Value::Null=>b"null".as_slice(),Value::Bool(_)=>b"bool",Value::Int(_)=>b"int",Value::Float(_)=>b"float",Value::Bytes(_)=>b"string",Value::Array(_)=>b"array",Value::Object(id)=>trace::object_name(&heap,*id,Some(source.layout),classes)?,_=>return Err(Error::InvalidProgram)};
+                        let actual=match v {Value::Null=>b"null".as_slice(),Value::Bool(true) if contract.name()==b"false"=>b"true",
+                            Value::Bool(false) if contract.name()==b"true"=>b"false",
+                            Value::Bool(_)=>b"bool",Value::Int(_)=>b"int",Value::Float(_)=>b"float",Value::Bytes(_)=>b"string",Value::Array(_)=>b"array",Value::Object(id)=>trace::object_name(&heap,*id,Some(source.layout),classes)?,_=>return Err(Error::InvalidProgram)};
                         let owner=source.layout.classes.get(field.owner).ok_or(Error::InvalidProgram)?.as_bytes();
                         let message=ByteString::from_slices(&[b"Cannot assign ",actual,b" to property ",owner,b"::$",name.as_bytes(),b" of type ",contract.name()],limits.string_bytes,limits.string_bytes)?;
                         route_exception!('dispatch,Raised::Described {class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},None);
@@ -3046,9 +3089,14 @@ fn execute_into<'a>(
                 let key=read_value!(*key)?;
                 let v=match read_raw(&heap,&slots,*array)? {
                     Value::Array(a)=>match a.get(&offset_key!('dispatch,key,b"Cannot access offset of type ",b" in isset or empty")) {Some(v)=>heap.dereference(v)?.share(),None=>Value::Null},
-                    Value::Bytes(s) => match string_offset::read(s, key, limits.string_bytes, &mut string_operation_remaining, &mut offset_reads)? {
-                        string_offset::OffsetRead::Present(value) => Value::Bytes(value),
-                        string_offset::OffsetRead::Missing(_) => Value::Null,
+                    Value::Bytes(s) => match string_offset::read(s, key, limits.string_bytes, &mut string_operation_remaining, &mut offset_reads) {
+                        Ok(string_offset::OffsetRead::Present(value)) => Value::Bytes(value),
+                        Ok(string_offset::OffsetRead::Missing(_)) => Value::Null,
+                        // A textual key without an integer offset denotes absence
+                        // in a quiet PHP read. Preserve budget and ordinary read errors.
+                        Err(Error::UnsupportedOperands) if source.is_some_and(|s| s.settings.is_some())
+                            && matches!(key, Value::Bytes(_)) => Value::Null,
+                        Err(error) => return Err(error),
                     },
                     Value::Object(id) => object_offset!('dispatch,id),
                     _=>Value::Null,
@@ -3294,6 +3342,14 @@ fn execute_into<'a>(
                     let key = read(&heap, &slots, *key)?;
                     (read(&heap, &slots, *array)?, key)
                 };
+                let converted;
+                let key = match (target, key) {
+                    (Value::Bytes(_), Value::Float(number)) if source.is_some_and(|s|s.settings.is_some()) => {
+                        converted = string_index!(*number);
+                        &converted
+                    }
+                    _ => key,
+                };
                 let v = match target {
                     Value::Bytes(s) => match string_offset::read(s, key, limits.string_bytes, &mut string_operation_remaining, &mut offset_reads)? {
                         string_offset::OffsetRead::Present(value) => Value::Bytes(value),
@@ -3329,9 +3385,28 @@ fn execute_into<'a>(
                 let v=v.share();
                 let path=if element_domain{Vec::new()}else{read_keys(&heap,&slots,parents)?};
                 // Preserve the raw final offset: array keys and string offsets differ.
-                let k=read_value!(*key)?.share();
+                let mut k=read_value!(*key)?.share();
                 if property.is_none() && parents.is_empty() && !element_domain {
+                    if let Value::Float(number) = &k {
+                        if source.is_some_and(|s|s.settings.is_some()) {
+                            match read_raw(&heap,&slots,*root)? {
+                                Value::Array(_)|Value::Undefined|Value::Null => k = Value::Int(float_offset!(*number)),
+                                Value::Bytes(_) => k = string_index!(*number),
+                                _ => {}
+                            }
+                        }
+                    }
                     match read_raw(&heap,&slots,*root)? {
+                        Value::Bytes(s) if (php_fatal || has_handlers)
+                            && matches!(&k,Value::Int(i) if *i>=0 || i.unsigned_abs()<=s.len() as u64)
+                            && matches!(&v,Value::Bytes(b) if b.len()==0) => {
+                            let class = ThrowableClass::Error;
+                            let message = ByteString::from_bytes(
+                                b"Cannot assign an empty string to a string offset", limits.string_bytes)?;
+                            route_exception!('dispatch,Raised::Described {
+                                class, terminal:Error::UncaughtThrown(class), message, trace:None
+                            },None);
+                        }
                         Value::Object(id)=>object_offset!('dispatch,id),
                         Value::Array(_)|Value::Undefined|Value::Null if matches!(k,Value::Object(_)|Value::Array(_))=>{
                             offset_key!('dispatch,&k,b"Cannot access offset of type ",b" on array");

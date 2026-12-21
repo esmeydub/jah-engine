@@ -187,7 +187,7 @@ pub(super) fn apply(kind: CastKind, v: &Value, limit: usize, remaining: &mut usi
         },
         CastKind::Int => Value::Int(match v {
             Value::Null => 0, Value::Bool(x) => if *x { 1 } else { 0 }, Value::Int(x) => *x,
-            Value::Float(x) => numeric::native_integer(*x),
+            Value::Float(x) => super::integer_coercion::native_integer(*x),
             Value::Bytes(s) => numeric::string_integer(checked_bytes(s,limit,remaining)?)?,
             Value::Array(a) => if a.is_empty() { 0 } else { 1 },
             _ => return Err(Error::UnsupportedOperands),

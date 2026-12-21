@@ -3,7 +3,7 @@
 //! arrays, array writes, constants and operators of the bytecode VM.
 use super::{global_constants::Registry, ArrayMode, Op};
 use crate::compiler::{
-    units::{decode, scan, Code, Item as T, Units},
+    units::{decode, scan, Code, Item as T, Shared, Units},
     DEFAULT_LIMITS, OUTPUT_LIMIT, SOURCE_LIMIT,
 };
 use crate::{ArrayKey as Key, ByteString, Heap, ObjectId, PhpArray, Value as V};
@@ -227,6 +227,8 @@ struct Class {
     declared: String,
     visibility: Map<String, String>,
     field_order: Vec<String>,
+    static_order: Vec<String>,
+    static_defaults: Vars,
     statics: Vars,
     constants: Vars,
     kind: String,
@@ -253,6 +255,12 @@ impl super::var_dump::RuntimeNames for Names<'_> {
     }
     fn class_name(&self, id: ObjectId) -> Option<&str> {
         let name = self.0.get(&id)?;
+        if name.eq_ignore_ascii_case("stdClass") {
+            return Some("stdClass");
+        }
+        if name.contains("class@anonymous\\0") {
+            return Some("class@anonymous");
+        }
         Some(
             self.1
                 .get(&name.to_ascii_lowercase())
@@ -353,116 +361,167 @@ pub fn run_configured(
     if source.len() > SOURCE_LIMIT {
         return Err("source limit".into());
     }
-    // Native frames include expression temporaries. Keep a separate stack with
-    // an explicit nesting budget even in unoptimized development builds.
+    with_worker(false, move |_| {
+        execute_request(source, file, mode, settings, predict, report, None)
+    })
+}
+
+/// One sequential worker. Cached syntax cannot outlive this thread.
+pub struct Worker {
+    cache: Option<Shared>,
+}
+
+pub fn with_worker<T: Send + 'static>(
+    cached: bool,
+    f: impl FnOnce(&mut Worker) -> R<T> + Send + 'static,
+) -> R<T> {
+    // Keep a dedicated stack and the same per-request nesting limits.
     std::thread::Builder::new()
         .stack_size(48 * 1024 * 1024)
-        .spawn(move || {
-            let root = file.parent().ok_or("missing root")?.to_owned();
-            let file = Rc::new(file);
-            let mut req = Request {
-                predict,
-                types: Default::default(),
-                methods: Default::default(),
-                units: Units::default(),
-                spl: Map::new(),
-                thrown: None,
-                zones: Map::new(),
-                dates: Map::new(),
-                weak_refs: Map::new(),
-                finalized: HashSet::new(),
-                ghosts: Map::new(),
-                object_maps: Map::new(),
-                generators: Map::new(),
-                iterators: Map::new(),
-                settings,
-                root,
-                active_hooks: HashSet::new(),
-                reflected_classes: Map::new(),
-                parameters: Map::new(),
-                shutdown: vec![],
-                locale: "en_US_POSIX".into(),
-                timezone: "UTC".into(),
-                heap: Heap::new(4096, 256, 64 * 1024 * 1024),
-                mode,
-                declared: Map::new(),
-                globals: Map::new(),
-                constants: Registry::new(),
-                aliases: Map::new(),
-                classes: Map::new(),
-                objects: Map::new(),
-                named_callbacks: Map::new(),
-                closures: Map::new(),
-                locals: Map::new(),
-                functions: Map::new(),
-                stack: Vec::new(),
-                autoloading: HashSet::new(),
-                files: vec![file.clone()],
-                included: HashSet::from([file.clone()]),
-                output: Vec::new(),
-                buffers: Vec::new(),
-                in_buffer: false,
-                status: None,
-                streams: Map::new(),
-                handlers: Map::new(),
-                reflections: Map::new(),
-                depth: 0,
-                collect_at: 1,
-                work: 1_000_000,
-                remaining: 8 * 1024 * 1024,
-                loads: 0,
-            };
-            for k in [
-                "$_SERVER",
-                "$_POST",
-                "$_GET",
-                "$_FILES",
-                "$_REQUEST",
-                "$_COOKIE",
-                "$_ENV",
-                "$GLOBALS",
-            ] {
-                req.globals.insert(k.into(), V::Array(req.array()));
-            }
-            let mut frame = Frame::default();
-            frame.ctx.file = file;
-            let unit = req.units.prepare(source)?;
-            if unit.globals {
-                req.bind_imports(&mut frame, &unit.code)?;
-            }
-            req.block(&mut frame, &unit.code)?;
-            let mut i = 0;
-            while let Some((cb, values)) = req.shutdown.get(i) {
-                let cb = cb.share();
-                let args = values.iter().map(V::share).collect();
-                req.invoke(&cb, args)?;
-                i += 1;
-            }
-            for _ in 0..4096 {
-                let Some(id) = req.finalizers().pop() else {
-                    break;
-                };
-                req.destruct(id)?;
-            }
-            if !req.finalizers().is_empty() {
-                return Err("destructor limit".into());
-            }
-            req.close_generators(true)?;
-            while !req.buffers.is_empty() {
-                req.finish_buffer(false)?;
-            }
-            if report {
-                let (hits, misses) = req.types.counts();
-                eprintln!(
-                    "predictor methods={} misses={} types={} misses={} skipped={} units={} scans={}",
-                    req.methods.hits, req.methods.misses, hits, misses, req.methods.skipped, req.units.hits, req.units.scans
-                );
-            }
-            Ok(req.output)
-        })
+        .spawn(move || f(&mut Worker { cache: cached.then(Shared::default) }))
         .map_err(|_| "unit stack")?
         .join()
         .map_err(|_| "unit worker failed")?
+}
+
+impl Worker {
+    pub fn run(
+        &mut self,
+        source: Vec<u8>,
+        file: PathBuf,
+        mode: ArrayMode,
+        settings: crate::ini::Settings,
+        predict: bool,
+    ) -> R<Vec<u8>> {
+        if source.len() > SOURCE_LIMIT {
+            return Err("source limit".into());
+        }
+        execute_request(source, file, mode, settings, predict, false, self.cache.clone())
+    }
+
+    pub fn clear(&mut self) {
+        if self.cache.is_some() {
+            self.cache = Some(Shared::default());
+        }
+    }
+
+    pub fn stats(&self) -> String {
+        self.cache.as_ref().map(Shared::stats).unwrap_or_default()
+    }
+}
+
+fn execute_request(
+    source: Vec<u8>,
+    file: PathBuf,
+    mode: ArrayMode,
+    settings: crate::ini::Settings,
+    predict: bool,
+    report: bool,
+    shared: Option<Shared>,
+) -> R<Vec<u8>> {
+    let root = file.parent().ok_or("missing root")?.to_owned();
+    let file = Rc::new(file);
+    let mut units = Units::default();
+    units.shared = shared;
+    let mut req = Request {
+        predict,
+        types: Default::default(),
+        methods: Default::default(),
+        units,
+        spl: Map::new(),
+        thrown: None,
+        zones: Map::new(),
+        dates: Map::new(),
+        weak_refs: Map::new(),
+        finalized: HashSet::new(),
+        ghosts: Map::new(),
+        object_maps: Map::new(),
+        generators: Map::new(),
+        iterators: Map::new(),
+        settings,
+        root,
+        active_hooks: HashSet::new(),
+        reflected_classes: Map::new(),
+        parameters: Map::new(),
+        shutdown: vec![],
+        locale: "en_US_POSIX".into(),
+        timezone: "UTC".into(),
+        heap: Heap::new(4096, 256, 64 * 1024 * 1024),
+        mode,
+        declared: Map::new(),
+        globals: Map::new(),
+        constants: Registry::new(),
+        aliases: Map::new(),
+        classes: Map::new(),
+        objects: Map::new(),
+        named_callbacks: Map::new(),
+        closures: Map::new(),
+        locals: Map::new(),
+        functions: Map::new(),
+        stack: Vec::new(),
+        autoloading: HashSet::new(),
+        files: vec![file.clone()],
+        included: HashSet::from([file.clone()]),
+        output: Vec::new(),
+        buffers: Vec::new(),
+        in_buffer: false,
+        status: None,
+        streams: Map::new(),
+        handlers: Map::new(),
+        reflections: Map::new(),
+        depth: 0,
+        collect_at: 1,
+        work: 1_000_000,
+        remaining: 8 * 1024 * 1024,
+        loads: 0,
+    };
+    for k in [
+        "$_SERVER",
+        "$_POST",
+        "$_GET",
+        "$_FILES",
+        "$_REQUEST",
+        "$_COOKIE",
+        "$_ENV",
+        "$GLOBALS",
+    ] {
+        req.globals.insert(k.into(), V::Array(req.array()));
+    }
+    let mut frame = Frame::default();
+    frame.ctx.file = file;
+    let unit = req.units.prepare(source)?;
+    if unit.globals {
+        req.bind_imports(&mut frame, &unit.code)?;
+    }
+    req.block(&mut frame, &unit.code)?;
+    let mut i = 0;
+    while let Some((cb, values)) = req.shutdown.get(i) {
+        let cb = cb.share();
+        let args = values.iter().map(V::share).collect();
+        req.invoke(&cb, args)?;
+        i += 1;
+    }
+    for _ in 0..4096 {
+        let Some(id) = req.finalizers().pop() else {
+            break;
+        };
+        req.destruct(id)?;
+    }
+    if !req.finalizers().is_empty() {
+        return Err("destructor limit".into());
+    }
+    req.close_generators(true)?;
+    while !req.buffers.is_empty() {
+        req.finish_buffer(false)?;
+    }
+    if report {
+        let (hits, misses) = req.types.counts();
+        eprintln!(
+            "predictor methods={} misses={} types={} misses={} skipped={} units={} scans={}",
+            req.methods.hits, req.methods.misses, hits, misses, req.methods.skipped, req.units.hits, req.units.scans
+        );
+    }
+    Ok(req.output)
 }
 impl Request {
     fn visible(&self, id: ObjectId, key: &str, f: &Frame) -> bool {
@@ -586,6 +645,7 @@ impl Request {
             for c in self.classes.values() {
                 roots.extend(c.fields.values());
                 roots.extend(c.statics.values());
+                roots.extend(c.static_defaults.values());
                 roots.extend(c.constants.values());
             }
             for cb in self
@@ -670,7 +730,15 @@ impl Request {
         Ok(p)
     }
     fn load(&mut self, f: &mut Frame, name: &str, once: bool) -> R<V> {
-        let path = self.path(f, name)?;
+        if name.contains("://") || name.len() > 4096 || name.is_empty() {
+            return Err("invalid module path".into());
+        }
+        let parent = f.ctx.file.parent().ok_or("unit folder")?;
+        let path = crate::compiler::local_files::include_candidate(&self.root, parent, name)
+            .canonicalize().map_err(|_| "module not found")?;
+        if !path.starts_with(&self.root) {
+            return Err("outside local PHP file set".into());
+        }
         if !matches!(
             path.extension().and_then(|p| p.to_str()),
             Some("php" | "inc" | "phtml")

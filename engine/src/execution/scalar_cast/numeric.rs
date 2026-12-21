@@ -43,15 +43,3 @@ pub(super) fn string_integer(raw: &[u8]) -> Result<i64,Error> {
     // PHP clamps finite overflowing numeric strings, but not native doubles.
     Ok(if x.is_finite() { x.trunc() as i64 } else { 0 })
 }
-pub(super) fn native_integer(x: f64) -> i64 {
-    if !x.is_finite() { return 0; }
-    if (-9223372036854775808.0..9223372036854775808.0).contains(&x) {
-        return x.trunc() as i64;
-    }
-    // IEEE binary64 remainder with 2^64: magnitude is strictly below 2^64.
-    // A negative remainder stays negative. Convert magnitude, then apply sign
-    // in unsigned space and reinterpret using Rust's defined integer cast.
-    let r = x.abs() % 18446744073709551616.0;
-    let n = r as u64;
-    (if x.is_sign_negative() { n.wrapping_neg() } else { n }) as i64
-}

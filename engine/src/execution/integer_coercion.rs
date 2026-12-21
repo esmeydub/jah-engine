@@ -48,3 +48,17 @@ pub(super) fn parameter(v: &Value, limit: usize) -> Result<i64, Error> {
     }
     integer(v, limit)
 }
+
+// Native doubles wrap on overflow. The caller selects the diagnostic policy.
+pub(super) fn native_integer(x: f64) -> i64 {
+    if !x.is_finite() { return 0; }
+    if (-9223372036854775808.0..9223372036854775808.0).contains(&x) {
+        return x.trunc() as i64;
+    }
+    // IEEE binary64 remainder with 2^64: magnitude is strictly below 2^64.
+    // A negative remainder stays negative. Convert magnitude, then apply sign
+    // in unsigned space and reinterpret using Rust's defined integer cast.
+    let r = x.abs() % 18446744073709551616.0;
+    let n = r as u64;
+    (if x.is_sign_negative() { n.wrapping_neg() } else { n }) as i64
+}

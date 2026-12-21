@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::execution::trace::{Body, ClosureIdentity, Layout, Site};
 mod handlers;
 mod request;
-mod local_files;
+pub(crate) mod local_files;
 pub(crate) mod units;
 pub use local_files::link_local_files;
 mod string_literal;
@@ -54,8 +54,11 @@ pub struct DeclarationDiagnostic {
 }
 
 #[derive(Debug)]
-pub struct Program { code: Vec<I>, slots: usize, functions: Vec<Function>, classes: Vec<execution::Class>, parents: Vec<Option<usize>>, traces: Layout, deprecations: Vec<(u32, &'static [u8])> }
+pub struct Program { class_defaults: bool, code: Vec<I>, slots: usize, functions: Vec<Function>, classes: Vec<execution::Class>, parents: Vec<Option<usize>>, traces: Layout, deprecations: Vec<(u32, &'static [u8])> }
 impl Program {
+    /// The unit interpreter retains declaration order and static defaults.
+    pub fn needs_class_defaults(&self) -> bool { self.class_defaults }
+
     pub fn instructions(&self) -> &[I] { &self.code }
     pub fn slots(&self) -> usize { self.slots }
     pub fn run(&self, limits: Limits, output_limit: usize) -> Result<(Value, Vec<u8>), execution::Error> {
@@ -572,7 +575,7 @@ struct ArrowCapture<'a> {
     // No placeholder may survive into an emitted CreateClosure instruction.
     unresolved: Vec<(&'a [u8], usize)>,
 }
-struct Parser<'a> { attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_returns:link::globals::Plans<'a>,global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool,optional_receiver:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
+struct Parser<'a> { class_defaults: bool, attributes:link::attributes::Attributes, request:Option<usize>,destructors:bool, handlers:Option<usize>, static_roots:Vec<(usize,usize,usize)>, global_returns:link::globals::Plans<'a>,global_names:Vec<&'a [u8]>, labels:link::Labels<'a>, linking:bool, named_callable: Option<(Option<usize>, &'a [u8])>, closure_lines: Vec<u32>, closure_type_scope: Option<usize>, default_work: usize, destructure_work: usize, declaration: Option<DeclarationDiagnostic>, source: &'a [u8], source_path: Option<&'a Path>, return_type: Option<ReturnType>, php_diagnostics: bool, sites: Vec<Site>, line_breaks: Vec<usize>, protected_depth: usize, finally_depth: usize, signatures: Vec<Signature<'a>>, ts: Vec<Token<'a>>, at: usize, arrow_capture: Option<ArrowCapture<'a>>, vars: Vec<(&'a [u8],usize)>, code: Vec<I>, slots: usize, limits: Limits, loops: Vec<LoopContext>, symbols: Vec<Symbol<'a>>, emitted: usize, has_word_logic: bool, nested_paths: bool, closed_foreach: bool, class_plans:Vec<classes::ClassPlan<'a>>, classes:Vec<execution::Class>, in_method:bool, method_body:bool, closure_this:bool,optional_receiver:bool, class_metadata_left:usize, type_infos:Vec<execution::class_authority::TypeInfo>, lexical_class:Option<usize>, typed_properties:bool }
 impl<'a> Parser<'a> {
     fn cur(&self) -> Token<'a> { self.ts[self.at] }
     fn error(&self, m: &'static str) -> CompileError { err(self.cur().pos,m) }
@@ -2439,6 +2442,10 @@ impl<'a> Parser<'a> {
             return Ok(dst);
         }
         if let Some(op) = execution::TypeOperation::named(name) {
+            // Ordered static defaults and declaration scopes require the unit interpreter.
+            if matches!(op, execution::TypeOperation::ClassVars) {
+                self.class_defaults = true;
+            }
             // Pair-shaped native predicates borrow two PHP-owned operands in
             // source evaluation order, including references and object edges.
             if matches!(op, execution::TypeOperation::ArrayKeyExists | execution::TypeOperation::PropertyExists
@@ -4264,7 +4271,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         }
     }
     let has_word_logic=ts.iter().any(|t|matches!(t.k,K::WordAnd|K::WordOr|K::WordXor));
-    let mut p=Parser{attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_returns,global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,optional_receiver:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
+    let mut p=Parser{class_defaults:false,attributes,request:None,destructors:false,handlers:None,static_roots:Vec::new(),global_returns,global_names:Vec::new(),labels:Default::default(),linking,named_callable:None,closure_lines:Vec::new(),closure_type_scope:None,default_work:constant_expression::WORK_LIMIT,destructure_work:destructure::SCAN_WORK, declaration:None,source,source_path,return_type:None,php_diagnostics,sites:Vec::new(),line_breaks,protected_depth:0,finally_depth:0,signatures,ts,at:0,arrow_capture:None,vars:Vec::new(),code:Vec::new(),slots:0,limits,loops:Vec::new(),symbols:Vec::new(),emitted:0,has_word_logic,nested_paths,closed_foreach,class_plans,classes:Vec::new(),in_method:false,method_body:false,closure_this:false,optional_receiver:false,class_metadata_left:execution::CLASS_METADATA_LIMIT,type_infos:Vec::new(),lexical_class:None,typed_properties};
     if linking {p.plan_globals()?;p.plan_statics()?;p.plan_request()?;}
     if linking && p.ts.windows(2).any(|pair|pair[1].k==K::Lp && matches!(pair[0].k,K::Name(n) if
         [b"set_error_handler".as_slice(), b"restore_error_handler", b"trigger_error", b"user_error"].iter().any(|s|n.eq_ignore_ascii_case(s)))) {
@@ -4460,5 +4467,5 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         let id=p.class_plans.iter().position(|plan|plan.name==n).ok_or_else(||err(0,"enum metadata"))?;
         enum_mask |= 1u64<<id;
     }
-    Ok(Program{deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{internal_class,hook_names,strict_types,generators,anonymous:anonymous_classes,enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
+    Ok(Program{class_defaults:p.class_defaults,deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{internal_class,hook_names,strict_types,generators,anonymous:anonymous_classes,enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
 }

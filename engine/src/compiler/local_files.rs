@@ -46,6 +46,20 @@ fn key<'a>(t: &[Token<'a>], i: usize) -> K<'a> {
     t.get(i).map_or(Eof, |x| x.k)
 }
 
+// In the closed file set the working directory is eligible only when
+// it is the entry root. Explicit ./ and ../ do not search the caller.
+// Both loaders still canonicalize and enforce containment before reading.
+pub(crate) fn include_candidate(root: &Path, parent: &Path, name: &str) -> PathBuf {
+    let path = Path::new(name);
+    if parent != root && path.is_relative() && std::env::current_dir().is_ok_and(|cwd| cwd == root) {
+        let first = root.join(path);
+        if name.starts_with("./") || name.starts_with("../") || first.exists() {
+            return first;
+        }
+    }
+    parent.join(path)
+}
+
 struct Unit {
     root: PathBuf,
     seen: Vec<PathBuf>,
@@ -104,7 +118,7 @@ impl Unit {
             return Err(err(pos, "invalid local path"));
         }
         let path = std::str::from_utf8(&buf).map_err(|_| err(pos, "path encoding"))?;
-        let candidate = parent.join(path);
+        let candidate = include_candidate(&self.root, parent, path);
         if !candidate.starts_with(&self.root) {
             return Err(err(pos, "outside local file root"));
         }

@@ -264,6 +264,7 @@ impl Request {
                     | "interface_exists"
                     | "trait_exists"
                     | "property_exists"
+                    | "get_class_vars"
                     | "method_exists"
                     | "is_callable"
                     | "is_string"
@@ -454,7 +455,7 @@ impl Request {
             }
             "print_r" => {
                 let ret = args.len() > 1 && yes(get(1)?)?;
-                super::super::var_dump::print_r(
+                super::super::var_dump::print_with_names(
                     &mut self.output,
                     get(0)?,
                     ret,
@@ -464,6 +465,7 @@ impl Request {
                     None,
                     &[],
                     &mut self.work,
+                    Some(&Names(&self.objects, &self.classes, &self.object_maps)),
                 )
                 .map_err(|_| "cannot print this value".into())
             }
@@ -529,6 +531,61 @@ impl Request {
             "function_exists" => {
                 let id = strarg(0)?.trim_start_matches('\\').to_ascii_lowercase();
                 Ok(V::Bool(self.has_function(&id)))
+            }
+            "get_class_vars" => {
+                let name = strarg(0)?;
+                let name = name.trim_start_matches('\\');
+                self.autoload(name)?;
+                let key = name.to_ascii_lowercase();
+                let id = self.aliases.get(&key).map_or(key, |v| v.to_ascii_lowercase());
+                if !self.classes.contains_key(&id) {
+                    return self.raise_error(format!(
+                        "get_class_vars(): Argument #1 ($class) must be a valid class name, {name} given"
+                    ));
+                }
+                let mut hierarchy = Vec::new();
+                let mut owner = id;
+                loop {
+                    let c = self.classes.get(&owner).ok_or("unknown class")?;
+                    hierarchy.push(c);
+                    if c.base.is_empty() {
+                        break;
+                    }
+                    if hierarchy.len() > self.classes.len() {
+                        return Err("cyclic inheritance".into());
+                    }
+                    owner = c.base.to_ascii_lowercase();
+                }
+                let caller = &f.ctx.class;
+                let mut result = self.array();
+                for stat in [false, true] {
+                    let mut seen = HashSet::new();
+                    for c in &hierarchy {
+                        let (order, values) = if stat {
+                            (&c.static_order, &c.statics)
+                        } else {
+                            (&c.field_order, &c.fields)
+                        };
+                        for k in order {
+                            let visible = match c.visibility.get(k).map(String::as_str) {
+                                Some("private") => caller.eq_ignore_ascii_case(&c.declared),
+                                Some("protected") => !caller.is_empty()
+                                    && (self.is_a(caller, &c.declared) || self.is_a(&c.declared, caller)),
+                                _ => true,
+                            };
+                            if visible && seen.insert(k) {
+                                let value = if stat {
+                                    c.static_defaults.get(k).or_else(|| values.get(k))
+                                } else {
+                                    values.get(k)
+                                }.ok_or("property metadata")?;
+                                result.set(Key::bytes(k.as_bytes()), value.share())
+                                    .map_err(|_| "property count")?;
+                            }
+                        }
+                    }
+                }
+                Ok(V::Array(result))
             }
             "property_exists" => {
                 let target = get(0)?;

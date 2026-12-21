@@ -3,6 +3,9 @@
 use super::{lex_units, string_literal, LiteralKind, K, SOURCE_LIMIT};
 use std::{cell::Cell, rc::Rc};
 
+mod persistent;
+pub(crate) use persistent::Shared;
+
 pub(crate) type Code = Rc<[Item]>;
 // A leaf has either spelling or decoded bytes. Keep the common symbols
 // static and share uncommon text across copies of methods and closures.
@@ -206,6 +209,7 @@ pub(crate) struct Prepared {
 // bound the number of retained tokens even for punctuation-only inputs.
 #[derive(Default)]
 pub(crate) struct Units {
+    pub(crate) shared: Option<Shared>,
     slots: [Option<(Rc<String>, Prepared)>; 4],
     pub hits: usize,
     pub scans: usize,
@@ -230,7 +234,19 @@ impl Units {
             Ok(s) => Rc::new(s),
             Err(e) => return prepare(e.as_bytes(), None),
         };
+        if let Some(shared) = &self.shared {
+            if let Some(unit) = shared.find(&text) {
+                self.scans -= 1;
+                if small {
+                    self.slots[index] = Some((text, unit.clone()));
+                }
+                return Ok(unit);
+            }
+        }
         let unit = prepare(text.as_bytes(), Some(&text))?;
+        if let Some(shared) = &self.shared {
+            shared.insert(text.clone(), unit.clone());
+        }
         if small {
             self.slots[index] = Some((text, unit.clone()));
         }

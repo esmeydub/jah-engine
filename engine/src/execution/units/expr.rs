@@ -441,11 +441,11 @@ impl Request {
                 dst.insert(k, value);
             }
             Place::Static(c, k) => {
-                self.classes
-                    .get_mut(&c)
-                    .ok_or("field")?
-                    .statics
-                    .insert(k, value);
+                let class = self.classes.get_mut(&c).ok_or("field")?;
+                if let Some(initial) = class.statics.get(&k) {
+                    class.static_defaults.entry(k.clone()).or_insert_with(|| initial.share());
+                }
+                class.statics.insert(k, value);
             }
             Place::Property(o, k) => self.write_field(f, o, &k, value)?,
         }
@@ -694,6 +694,20 @@ impl Request {
                 self.read_variable(f, x.s())
             }
             [x] if x.s().starts_with('\'') && x.binary().is_none() => literal(&x.s()[1..]),
+            [x] if matches!(x.s().as_bytes(), [b'0'..=b'9']) => {
+                Ok(V::Int(i64::from(x.s().as_bytes()[0] - b'0')))
+            }
+            [x] if x.s() == "(" => self.eval(f, x.body()),
+            // Two simple operands have no precedence ambiguity. Evaluate
+            // each normally so reads, references and work limits still apply.
+            [lhs, op, rhs] if lhs.s().starts_with('$')
+                && (rhs.s().starts_with('$') || matches!(rhs.s().as_bytes(), [b'0'..=b'9']))
+                && matches!(op.s(), "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=") => {
+                self.eval(f, &t[..1]).and_then(|left| {
+                    let right = self.eval(f, &t[2..])?;
+                    binary(op.s(), &left, &right)
+                })
+            }
             _ => self.expression(f, t, how),
         };
         self.depth -= 1;
@@ -1016,11 +1030,6 @@ impl Request {
         let mut i = 1;
         let mut v = if first == "new" && s(t, 1) == "class" {
             let n = seek(t, "{")?;
-            let args = if s(t, 2) == "(" {
-                self.arguments(f, t[2].body())?
-            } else {
-                vec![]
-            };
             let mut decl = t[1..n].to_vec();
             if s(t, 2) == "(" {
                 decl.remove(1);
@@ -1034,7 +1043,16 @@ impl Request {
                 self.declare(f, &decl, t[n].body())?
             }
             i = n + 1;
-            self.new_object(&name, args)?
+            // NEW allocates the receiver before evaluating constructor
+            // arguments. Publish it only after argument evaluation succeeds.
+            let obj = self.heap.object().map_err(|_| "object limit")?;
+            let args = if s(t, 2) == "(" {
+                self.arguments(f, t[2].body())?
+            } else {
+                vec![]
+            };
+            self.objects.insert(obj, name.clone());
+            self.construct_instance(obj, &name, args)?
         } else if first == "match" && s(t, 1) == "(" && s(t, 2) == "{" {
             i = 3;
             let key = self.eval(f, t[1].body())?;
@@ -1681,13 +1699,17 @@ impl Request {
                     }
                     let x = at(t, i + 1)?;
                     i += 2;
-                    let name = if stat && s(t, i) != "(" {
-                        x.s().to_owned()
+                    let dynamic;
+                    let name = if (stat && s(t, i) != "(")
+                        || (x.s() != "{" && !x.s().starts_with('$'))
+                    {
+                        x.s()
                     } else {
-                        self.field_name(f, x)?
+                        dynamic = self.field_name(f, x)?;
+                        &dynamic
                     };
                     if s(t, i) == "(" && t[i].body().len() == 1 && s(t[i].body(), 0) == "..." {
-                        let pair = self.list(&[v, text(&name)?])?;
+                        let pair = self.list(&[v, text(name)?])?;
                         v = self.dispatch(f, &text("Closure")?, "fromCallable", vec![pair])?;
                         i += 1;
                     } else if s(t, i) == "(" {
@@ -1698,17 +1720,17 @@ impl Request {
                             (Some(pos), V::Object(o)) => self
                                 .objects
                                 .get(o)
-                                .and_then(|class| self.methods.probe(pos, class, &name)),
+                                .and_then(|class| self.methods.probe(pos, class, name)),
                             _ => None,
                         };
                         let args =
-                            self.method_arguments(f, &v, &name, t[i].body(), predicted.as_deref())?;
+                            self.method_arguments(f, &v, name, t[i].body(), predicted.as_deref())?;
                         i += 1;
                         let forward = stat && matches!(first, "self" | "parent" | "static");
-                        v = self.dispatch_scope(f, &v, &name, args, forward, site, predicted)?;
+                        v = self.dispatch_scope(f, &v, name, args, forward, site, predicted)?;
                     } else if stat {
                         let c = self.object_class(&v)?;
-                        v = if let Some(n) = self.spl_constant(&c, &name) {
+                        v = if let Some(n) = self.spl_constant(&c, name) {
                             V::Int(n)
                         } else if c.eq_ignore_ascii_case("ReflectionAttribute")
                             && name == "IS_INSTANCEOF"
@@ -1720,15 +1742,15 @@ impl Request {
                             let id = self.static_owner(f, &c, k, false)?;
                             self.read(f, &Place::Static(id, k.into()))?
                         } else if c.eq_ignore_ascii_case(&f.ctx.class)
-                            && f.declared_constants.contains_key(&name)
+                            && f.declared_constants.contains_key(name)
                         {
-                            lookup(&f.declared_constants, &name)
+                            lookup(&f.declared_constants, name)
                         } else {
-                            let id = self.static_owner(f, &c, &name, true)?;
-                            lookup(&self.classes[&id].constants, &name)
+                            let id = self.static_owner(f, &c, name, true)?;
+                            lookup(&self.classes[&id].constants, name)
                         };
                     } else if let V::Object(obj) = v {
-                        v = self.property(f, obj, &name, how, i == t.len())?
+                        v = self.property(f, obj, name, how, i == t.len())?
                     } else {
                         return Err(format!("property {name} on {}", v.kind()));
                     }

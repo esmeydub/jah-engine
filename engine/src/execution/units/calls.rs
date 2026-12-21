@@ -306,13 +306,16 @@ impl Request {
                         c.constants.insert(k.clone(), v.share());
                         env.declared_constants.insert(k.clone(), v.share());
                     }
-                    for (k, v) in &base.statics {
+                    for k in &base.static_order {
+                        let v = &base.statics[k];
+                        c.static_order.push(k.clone());
                         c.statics.insert(k.clone(), v.share());
                     }
                     for (k, v) in &base.visibility {
                         c.visibility.insert(k.clone(), v.clone());
                     }
-                    for (k, v) in &base.fields {
+                    for k in &base.field_order {
+                        let v = &base.fields[k];
                         c.fields.insert(k.clone(), v.share());
                         c.field_order.push(k.clone());
                         if let Some(vis) = base.visibility.get(k) {
@@ -348,6 +351,7 @@ impl Request {
                             continue;
                         }
                         let fields = if seek(head, "static").is_ok() {
+                            c.static_order.push(k.into());
                             &mut c.statics
                         } else {
                             c.field_order.push(k.into());
@@ -450,7 +454,7 @@ impl Request {
     }
     pub(super) fn object_class(&self, obj: &V) -> R<String> {
         match obj {
-            V::Object(o) => self.objects.get(o).cloned().ok_or("object class".into()),
+            V::Object(o) => self.objects.get(o).cloned().ok_or_else(|| "object class".into()),
             V::Bytes(_) => Ok(string(obj)?.trim_start_matches('\\').to_owned()),
             _ => Err(format!("invalid receiver {}", obj.kind())),
         }
@@ -721,6 +725,10 @@ impl Request {
                 .insert(obj, self.closures.get(o).ok_or("not a closure")?.clone());
             return Ok(V::Object(obj));
         }
+        self.construct_instance(obj, name, args)
+    }
+
+    pub(super) fn construct_instance(&mut self, obj: ObjectId, name: &str, args: Vec<V>) -> R<V> {
         self.init_fields(obj, name)?;
         if self.is_a(name, "Throwable") {
             if let Some(v) = args.first() {
@@ -810,8 +818,16 @@ impl Request {
     ) -> R<V> {
         // Keep native dispatch, scope and visibility checks on every call.
         // A positive prediction can only come from a published ordinary class.
-        let class = self.object_class(target)?;
-        let predicted = predicted.filter(|p| p.class == class);
+        let predicted = predicted.as_deref().filter(|p| {
+            matches!(target, V::Object(id) if self.objects.get(id) == Some(&p.class))
+        });
+        let fallback;
+        let class = if let Some(hit) = predicted {
+            &hit.class
+        } else {
+            fallback = self.object_class(target)?;
+            &fallback
+        };
         let class_id = predicted.is_none().then(|| class.to_ascii_lowercase());
         let declared = class_id.as_ref().and_then(|id| self.classes.get(id));
         if let Some(c) = declared.filter(|c| c.kind == "enum") {
@@ -1261,7 +1277,7 @@ impl Request {
                 Some(V::Object(o)) if self.is_a(&caller.ctx.class, &class) => Some(*o),
                 _ => None,
             });
-            let called = if (forward_scope || forwarded.is_some()) && obj.is_none() {
+            let called: &str = if (forward_scope || forwarded.is_some()) && obj.is_none() {
                 &caller.ctx.called
             } else {
                 &class

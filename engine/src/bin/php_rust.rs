@@ -2,7 +2,21 @@
 use php_rust_engine::{compiler::{compile_file, DEFAULT_LIMITS, OUTPUT_LIMIT, SOURCE_LIMIT}, ini::Settings, Value};
 use std::io::{Read, Write};
 use php_rust_engine::execution::ArrayMode;
+#[path="php_rust/worker.rs"]
+mod worker;
+struct Options {
+    path: std::ffi::OsString,
+    mode: ArrayMode,
+    settings: Settings,
+    php_fatal: bool,
+    set_ini: bool,
+    predict: bool,
+    inspect: bool,
+    report: bool,
+}
 fn run() -> Result<(),String> {
+    let mut resident=false;
+    let mut no_cache=false;
     let mut inspect=false;
     let mut predict=true;
     let mut report=false;
@@ -19,6 +33,8 @@ fn run() -> Result<(),String> {
         else if arg.as_os_str()==std::ffi::OsStr::new("--segmented-arrays") && mode==ArrayMode::Contiguous {mode=ArrayMode::Segmented;}
         else if arg == "--no-predictor" && predict {predict=false;}
         else if arg == "--predictor-stats" && !report {report=true;}
+        else if arg == "--worker" && !resident {resident=true;}
+        else if arg == "--no-cache" && !no_cache {no_cache=true;}
         else if arg == "-d" {
             let assignment = args.next().ok_or("expected -d directive=value")?;
             settings.apply(assignment.to_str().ok_or("INI assignment must be UTF-8")?)?;
@@ -27,7 +43,24 @@ fn run() -> Result<(),String> {
         else if arg.to_string_lossy().starts_with('-'){return Err("unknown or duplicate option".into());}
         else {path=Some(arg);}
     }
-    let path=path.ok_or("usage: php_rust [--inspect-return] [--segmented-arrays] [--php-fatal] [--no-predictor] [--predictor-stats] [-d directive=value] FILE")?;
+    let path=path.ok_or("usage: php_rust [--worker [--no-cache]] [--inspect-return] [--segmented-arrays] [--php-fatal] [--no-predictor] [--predictor-stats] [-d directive=value] FILE")?;
+    let options=Options{path,mode,settings,php_fatal,set_ini,predict,inspect,report};
+    if resident {
+        if inspect || report {return Err("worker requires framed output".into());}
+        return worker::run(options,!no_cache);
+    }
+    if no_cache {return Err("--no-cache requires --worker".into());}
+    let status=execute(&options,None,&mut std::io::stdout().lock())?;
+    if status!=0 {std::process::exit(status);}
+    Ok(())
+}
+
+fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&mut dyn Write)->Result<i32,String> {
+    let Options{ref path,mode,settings,php_fatal,set_ini,predict,inspect,report}=*options;
+    let run_units=|source,file,worker:Option<&mut worker::Session>| match worker {
+        Some(w)=>w.units.run(source,file,mode,settings,predict),
+        None=>php_rust_engine::execution::units::run_configured(source,file,mode,settings,predict,report),
+    };
     let file=std::fs::File::open(&path).map_err(|e|e.to_string())?;
     let metadata=file.metadata().map_err(|e|e.to_string())?;
     if !metadata.is_file(){return Err("regular file required".into());}
@@ -40,18 +73,27 @@ fn run() -> Result<(),String> {
         Ok(None)=>{},
         Err(e) if !inspect && matches!(e.message,"conditional or scoped include unsupported"|"dynamic local path unsupported"|"conditional file load") &&
             source.windows(7).any(|w| w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")) => {
-            let output=php_rust_engine::execution::units::run_configured(source,absolute,mode,settings,predict,report)
+            let output=run_units(source,absolute,session)
                 .map_err(|why|format!("compile error at byte {}: {}",e.offset,why))?;
-            return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
+            stdout.write_all(&output).map_err(|e|e.to_string())?;
+            return Ok(0);
         }
         Err(e)=>return Err(format!("compile error at byte {}: {}",e.offset,e.message)),
     }
+    // Local linking must read and validate dependencies even on a hit.
+    if let Some(program)=session.as_deref_mut().and_then(|w|w.lookup(&absolute,&source)){
+        return run_program(program,&absolute,options,stdout);
+    }
     let program = match compile_file(&source, &absolute, DEFAULT_LIMITS, diagnostic_profile) {
+        Ok(program) if !inspect && program.needs_class_defaults() => {
+            let output=run_units(source,absolute,session)?;
+            stdout.write_all(&output).map_err(|e|e.to_string())?;
+            return Ok(0);
+        }
         Ok(program) => program,
         Err(error) => {
             if let Some(diagnostic) = error.declaration.filter(|_| php_fatal) {
                 if settings.displays(Settings::E_DEPRECATED) && !error.prior_deprecations.is_empty() {
-                    let mut stdout=std::io::stdout().lock();
                     for (offset,message) in error.prior_deprecations {
                         let line=1+source[..offset].iter().enumerate().filter(|&(i,b)| *b==b'\n'||(*b==b'\r'&&source.get(i+1)!=Some(&b'\n'))).count();
                         stdout.write_all(b"\nDeprecated: ").and_then(|_|stdout.write_all(message))
@@ -70,7 +112,6 @@ fn run() -> Result<(),String> {
                     let (file,line) = if diagnostic.active_file {
                         (absolute.as_os_str().as_encoded_bytes(), line)
                     } else { (b"[no active file]".as_slice(), 0) };
-                    let mut stdout = std::io::stdout().lock();
                     stdout.write_all(prefix)
                         .and_then(|_| stdout.write_all(diagnostic.message.as_bytes()))
                         .and_then(|_| stdout.write_all(b" in "))
@@ -79,7 +120,7 @@ fn run() -> Result<(),String> {
                         .and_then(|_| stdout.flush())
                         .map_err(|e| e.to_string())?;
                 }
-                std::process::exit(255);
+                return Ok(255);
             }
             // Declarations that need the request-local class table cannot be
             // lowered into the bytecode compiler's fixed class slots.
@@ -104,14 +145,25 @@ fn run() -> Result<(),String> {
                 _=>false,
             };
             if !inspect && error.prior_deprecations.is_empty() && (runtime_access ||
-                matches!(error.message,"static properties unsupported"|"class declaration must be top-level"|"nested class unsupported"|"unknown explicit static class")) {
-                let output=php_rust_engine::execution::units::run_configured(source,absolute,mode,settings,predict,report)
+                matches!(error.message,"scoped dynamic static call unsupported"|"static properties unsupported"|"class declaration must be top-level"|"nested class unsupported"|"unknown explicit static class")) {
+                let output=run_units(source,absolute,session)
                     .map_err(|why|format!("compile error at byte {}: {}",error.offset,why))?;
-                return std::io::stdout().lock().write_all(&output).map_err(|e|e.to_string());
+                stdout.write_all(&output).map_err(|e|e.to_string())?;
+            return Ok(0);
             }
             return Err(format!("compile error at byte {}: {}", error.offset, error.message));
         }
     };
+    if let Some(w)=session.filter(|w|w.enabled()) {
+        let program=w.remember(absolute.clone(),source,program);
+        return run_program(program,&absolute,options,stdout);
+    }
+    run_program(&program,&absolute,options,stdout)
+}
+
+fn run_program(program:&php_rust_engine::compiler::Program,absolute:&std::path::Path,options:&Options,stdout:&mut dyn Write)->Result<i32,String>{
+    let Options{mode,settings,php_fatal,set_ini,inspect,..}=*options;
+    let diagnostic_profile=php_fatal || set_ini;
     let (outcome, fatal) = program.run_with_settings(
         DEFAULT_LIMITS, OUTPUT_LIMIT, mode, absolute.as_os_str().as_encoded_bytes(), php_fatal, diagnostic_profile.then_some(settings),
     );
@@ -121,18 +173,17 @@ fn run() -> Result<(),String> {
         inspect_value(&mut record, result, &mut remaining).map_err(|e| e.to_string())?;
     }
     {
-        let mut stdout = std::io::stdout().lock();
         stdout.write_all(&outcome.output).map_err(|e| e.to_string())?;
         if let Some(bytes) = &fatal {
             if settings.displays(Settings::E_ERROR) { stdout.write_all(bytes).map_err(|e| e.to_string())?; }
         }
         stdout.flush().map_err(|e| e.to_string())?;
     }
-    if fatal.is_some() { std::process::exit(255); }
-    if let Err(php_rust_engine::execution::Error::ExitStatus(code))=outcome.result {std::process::exit(code);}
+    if fatal.is_some() { return Ok(255); }
+    if let Err(php_rust_engine::execution::Error::ExitStatus(code))=outcome.result {return Ok(code);}
     outcome.result.map_err(|error| format!("execution error: {error:?}"))?;
     if inspect { std::io::stderr().lock().write_all(&record.0).map_err(|e| e.to_string())?; }
-    Ok(())
+    Ok(0)
 }
 fn hex(out:&mut impl Write, bytes:&[u8])->std::io::Result<()> {for b in bytes {write!(out,"{b:02x}")?;} Ok(())}
 fn inspect_scalar(out:&mut impl Write,v:&Value)->std::io::Result<()> {
