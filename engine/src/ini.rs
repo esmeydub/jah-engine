@@ -16,6 +16,7 @@ impl Settings {
     pub const E_PARSE: i32 = 4;
     pub const E_CORE_ERROR: i32 = 1 << 4;
     pub const E_COMPILE_ERROR: i32 = 64;
+    pub const E_COMPILE_WARNING: i32 = 1 << 7;
     pub const E_USER_ERROR: i32 = 1 << 8;
     pub const E_USER_WARNING: i32 = 1 << 9;
     pub const E_USER_NOTICE: i32 = 1 << 10;
@@ -33,7 +34,7 @@ impl Settings {
             b"E_CORE_ERROR" => 1 << 4,
             b"E_CORE_WARNING" => 1 << 5,
             b"E_COMPILE_ERROR" => Self::E_COMPILE_ERROR,
-            b"E_COMPILE_WARNING" => 1 << 7,
+            b"E_COMPILE_WARNING" => Self::E_COMPILE_WARNING,
             b"E_USER_ERROR" => 1 << 8,
             b"E_USER_WARNING" => 1 << 9,
             b"E_USER_NOTICE" => 1 << 10,

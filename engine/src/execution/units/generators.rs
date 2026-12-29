@@ -35,7 +35,7 @@ pub(super) fn yields(t: &Tokens) -> bool {
 type Pair = (V, V);
 pub(super) enum Cursor {
     Array(std::vec::IntoIter<Pair>),
-    Object(V, bool, bool),
+    Object(V, bool, bool, bool),
     Properties(Box<property_iteration::PropertyCursor>),
 }
 impl Cursor {
@@ -161,7 +161,7 @@ impl Request {
                 if !delegate && self.generators.get(&id).is_some_and(|generator| generator.result.is_some()) {
                     return self.native_exception("Exception", "Cannot traverse an already closed generator".into());
                 }
-                return Ok(Cursor::Object(source, false, delegate));
+                return Ok(Cursor::Object(source, false, delegate, false));
             }
             if !delegate && (name == "stdClass" || self.classes.contains_key(&name.to_ascii_lowercase())) {
                 let props = self.mangled_object_vars(&Frame::default(), id, false)?;
@@ -176,7 +176,11 @@ impl Request {
         match cursor {
             Cursor::Array(it) => Ok(it.next()),
             Cursor::Properties(cursor) => self.pull_property(cursor),
-            Cursor::Object(obj, started, delegate) => {
+            Cursor::Object(obj, started, delegate, reference) => {
+                let backing_iterator = match &*obj {
+                    V::Object(iterator) if *reference => Some(*iterator),
+                    _ => None,
+                };
                 let f = Frame::default();
                 let generator = matches!(obj,V::Object(id) if self.generators.contains_key(id));
                 let mut call = |request: &mut Self, name, args| {
@@ -200,7 +204,11 @@ impl Request {
                 if !yes(&call(self,"valid",vec![])?)? {
                     return Ok(None);
                 }
-                let v = call(self,"current",vec![])?;
+                let v = if let Some(iterator) = backing_iterator {
+                    self.object_iterator_current(iterator, true)?
+                } else {
+                    call(self,"current",vec![])?
+                };
                 let k = call(self,"key",vec![])?;
                 Ok(Some((k, v)))
             }
@@ -799,26 +807,9 @@ impl Request {
                         }
                     }
                     if let Some((leaf, continuation)) = self.prepare_suspended_expression(f, stmt)? {
-                        let body = &leaf[1..];
-                        if s(body, 0) == "from" {
-                            let value = self.eval(f, &body[1..])?;
-                            let cursor = self.cursor(value, true)?;
-                            g.stack.push(Step::DelegatedExpression(cursor, continuation));
-                            continue;
-                        }
-                        let (key, expr) = if let Ok(split) = seek(body, "=>") {
-                            let key = self.eval(f, &body[..split])?;
-                            if let V::Int(index) = key { g.index = g.index.max(index); }
-                            (key, &body[split + 1..])
-                        } else {
-                            g.index = g.index.checked_add(1).ok_or("generator key overflow")?;
-                            (V::Int(g.index), body)
-                        };
-                        let value = self.suspended_yield_value(f, &leaf[0], expr)?;
-                        g.stack.push(Step::Expression(continuation));
-                        g.item = Some((key, value));
-                        g.count += 1;
-                        return Ok(());
+                        let resumed = self.evaluate_generator_leaf(f, &leaf, continuation)?;
+                        if self.apply_resumed_expression(g, resumed)? { return Ok(()); }
+                        continue;
                     }
                     if let Ok(j) = seek(stmt, "yield") {
                         let dest: Code = if j == 0 {
@@ -879,9 +870,30 @@ impl Request {
         self.gen_return(g, V::Null)
     }
 
+    fn evaluate_generator_leaf(
+        &mut self, frame: &mut Frame, leaf: &Tokens, resume: generator_expressions::Resume,
+    ) -> R<generator_expressions::Resumed> {
+        use generator_expressions::Resumed;
+        let body = &leaf[1..];
+        if s(body, 0) == "from" {
+            return Ok(Resumed::Delegate(self.eval(frame, &body[1..])?, resume));
+        }
+        let (key, expression) = if let Some(split) = generator_expressions::yield_arrow(leaf, 1) {
+            (Some(self.eval(frame, &leaf[1..split])?), &leaf[split + 1..])
+        } else {
+            (None, body)
+        };
+        let value = self.suspended_yield_value(frame, &leaf[0], expression)?;
+        Ok(Resumed::Yield(key, value, resume))
+    }
+
     fn apply_resumed_expression(&mut self, generator: &mut Generator, resumed: generator_expressions::Resumed) -> R<bool> {
         use generator_expressions::Resumed;
         match resumed {
+            Resumed::Leaf(leaf, continuation) => {
+                let resumed = self.evaluate_generator_leaf(&mut generator.frame, &leaf, continuation)?;
+                self.apply_resumed_expression(generator, resumed)
+            }
             Resumed::Complete => Ok(false),
             Resumed::Return(value) => Ok(self.finish_generator_return(generator, value)),
             Resumed::Delegate(value, resume) => {

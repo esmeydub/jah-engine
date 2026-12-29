@@ -940,6 +940,11 @@ impl Request {
             self.emit_value(f, value)?;
             return Ok(V::Int(1));
         }
+        if (first.eq_ignore_ascii_case("exit") || first.eq_ignore_ascii_case("die"))
+            && (t.len() == 1 || t.len() == 2 && s(t, 1) == "(")
+        {
+            return self.terminate(f, &t[1..]).map(|_| V::Null);
+        }
         if first.eq_ignore_ascii_case("throw") {
             return self.throw_expression(f, &t[1..]);
         }

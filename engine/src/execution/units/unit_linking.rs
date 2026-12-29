@@ -47,7 +47,9 @@ impl Request {
                     "namespace" => context.in_namespace(spelling(&tail[1..end])),
                     _ => {
                         let statement = seek(tail, ";")?;
-                        context.import(&tail[1..statement])?;
+                        for (position, name) in context.import(&tail[1..statement])? {
+                            self.ineffective_import(&context, position, &name)?;
+                        }
                         index += statement + 1;
                         continue;
                     }

@@ -82,7 +82,7 @@ impl Request {
         match operation {
             "count" => Ok(V::Int(array.len() as i64)),
             "getarraycopy" => Ok(V::Array(array)),
-            "getiterator" => self.new_object("ArrayIterator", vec![V::Array(array)]),
+            "getiterator" => self.new_object("ArrayIterator", vec![value]),
             "exchangearray" => {
                 let new = args.first().ok_or("ArrayObject array")?;
                 if !matches!(new, V::Array(_) | V::Object(_)) {

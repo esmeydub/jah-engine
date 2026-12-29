@@ -1489,6 +1489,15 @@ pub(in crate::compiler::link) fn lower<'a>(
             let close = map[open];
             let body = &ts[open + 1..close];
             if has_yield(body) {
+                // Synthetic iterator methods have a different lexical and called
+                // class. These calls require the original declaration frame.
+                if body.windows(3).any(|call| {
+                    call[1].k == Lp && call[2].k == Rp
+                        && [b"get_class".as_slice(), b"get_called_class", b"get_parent_class"]
+                            .iter().any(|name| word(call[0].k, name))
+                }) {
+                    return Err(fail());
+                }
                 // A method returning a generator closure is not itself a generator.
                 let nested = body.iter().position(|t| t.k == Function);
                 if let Some(j) = nested {

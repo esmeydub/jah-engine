@@ -299,6 +299,9 @@ impl Request {
                             if let Some(item) = base.typed_constants.get(k) {
                                 c.typed_constants.insert(k.clone(), item.clone());
                             }
+                            if let Some(&visibility) = base.constant_access.get(k) {
+                                c.constant_access.insert(k.clone(), visibility);
+                            }
                         }
                         env.declared_constants.insert(k.clone(), v.share());
                     }
@@ -350,7 +353,9 @@ impl Request {
                         c.member_comments.remove(name);
                     }
                     if seek(head, "const").is_ok() {
-                        c.modifiers.insert(name.into(),super::contracts::Modifiers::read(head));
+                        let modifiers = super::contracts::Modifiers::read(head);
+                        c.constant_access.insert(name.into(), modifiers.visibility());
+                        c.modifiers.insert(name.into(), modifiers);
                         c.constant_attributes.remove(name);
                         if let Some(attrs) = super::reflection_attributes::Declaration::read(head, &env.ctx) {
                             c.constant_attributes.insert(name.into(), attrs);
@@ -636,6 +641,10 @@ impl Request {
         }
         if name.eq_ignore_ascii_case("WeakMap") || name.eq_ignore_ascii_case("SplObjectStorage") {
             self.object_maps.insert(obj, Map::new());
+            return Ok(V::Object(obj));
+        }
+        if name.eq_ignore_ascii_case("ArrayIterator") && matches!(args.first(), Some(V::Object(_))) {
+            self.init_object_iterator(obj, &args)?;
             return Ok(V::Object(obj));
         }
         if matches!(
@@ -1155,6 +1164,11 @@ impl Request {
                         .property(target, key.as_bytes())
                         .map_err(|_| "property read")?
                         .map_or(V::Null, V::share));
+                }
+            }
+            if self.has_object_iterator(*o) {
+                if let Some(result) = self.object_iterator_method(*o, name, &args, caller, line) {
+                    return result;
                 }
             }
             if class == "Generator" || self.iterators.contains_key(o) {

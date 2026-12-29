@@ -24,7 +24,8 @@ impl Context {
         self.imported_constants = Imports::default();
     }
 
-    pub(super) fn import(&mut self, tokens: &Tokens) -> R<()> {
+    pub(super) fn import(&mut self, tokens: &Tokens) -> R<Vec<(u32, String)>> {
+        let mut ineffective = Vec::new();
         let (default, body) = kind(tokens, Kind::Class);
         for item in parts(body) {
             if let Some(group) = item.last().filter(|token| token.s() == "{") {
@@ -32,20 +33,29 @@ impl Context {
                 let prefix = prefix.trim_matches('\\');
                 for entry in parts(group.body()) {
                     let (usage, name) = kind(entry, default);
-                    self.import_one(usage, prefix, name)?;
+                    self.import_one(usage, prefix, name, &mut ineffective)?;
                 }
             } else {
                 let (usage, name) = kind(item, default);
-                self.import_one(usage, "", name)?;
+                self.import_one(usage, "", name, &mut ineffective)?;
             }
         }
-        Ok(())
+        Ok(ineffective)
     }
 
-    fn import_one(&mut self, kind: Kind, prefix: &str, tokens: &Tokens) -> R<()> {
+    fn import_one(
+        &mut self, kind: Kind, prefix: &str, tokens: &Tokens, ineffective: &mut Vec<(u32, String)>,
+    ) -> R<()> {
         let split = seek(tokens, "as").unwrap_or(tokens.len());
         let source = spelling(&tokens[..split]);
         let target = qualify(prefix, &source);
+        if self.ns.is_empty() && prefix.is_empty() && split == tokens.len()
+            && !target.contains('\\')
+        {
+            if let Some(token) = tokens.first() {
+                ineffective.push((token.pos, target.clone()));
+            }
+        }
         let name = if split < tokens.len() {
             s(tokens, split + 1)
         } else {

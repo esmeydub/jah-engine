@@ -15,6 +15,7 @@ use std::{
     rc::Rc,
 };
 mod array_object;
+mod object_iterator;
 mod array_sort;
 mod multisort;
 mod array_predicates;
@@ -368,6 +369,7 @@ struct Class {
     statics: Vars,
     constants: Vars,
     constant_order: Vec<String>,
+    constant_access: Map<String, &'static str>,
     typed_constants: Map<String, class_constants::TypedConstant>,
     kind: String,
 }
@@ -1515,7 +1517,7 @@ impl Request {
                     f.locals.insert(name.into(), site);
                 }
                 "namespace" => f.ctx.in_namespace(spelling(body)),
-                "use" => f.ctx.import(body)?,
+                "use" => { f.ctx.import(body)?; }
                 "declare" if s(body, 0) == "(" && s(body[0].body(), 0) == "strict_types" => {
                     self.call_trace.set_strict(&f.ctx, s(body[0].body(), 2) == "1");
                 }

@@ -26,6 +26,18 @@ impl Request {
             .map(|_| ())
     }
 
+    pub(super) fn ineffective_import(&mut self, scope: &Context, position: u32, name: &str) -> R<()> {
+        if self.settings.displays(Settings::E_COMPILE_WARNING) {
+            let line = self.call_trace.line_at(scope, position).unwrap_or(1);
+            let message = format!("The use statement with non-compound name '{name}' has no effect");
+            super::super::diagnostics::render_at(
+                &mut self.output, OUTPUT_LIMIT, scope.file.as_os_str().as_encoded_bytes(),
+                line, b"\nWarning: ", &[message.as_bytes()],
+            ).map_err(|_| "compile warning limit")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn eval_suppressed(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
         let previous = self.settings.error_reporting;
         let suppressed = silenced_report(previous);

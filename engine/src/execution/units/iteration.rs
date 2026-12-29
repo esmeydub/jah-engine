@@ -138,14 +138,16 @@ impl Request {
             if !self.is_a(&class, "Traversable") {
                 return self.foreach_object_fields(frame, id);
             }
-            let cursor = self.cursor(V::Object(id), false)?;
-            if let generators::Cursor::Object(V::Object(id), ..) = &cursor {
+            let mut cursor = self.cursor(V::Object(id), false)?;
+            if let generators::Cursor::Object(V::Object(id), _, _, reference) = &mut cursor {
                 let class = self.object_class(&V::Object(*id))?;
                 if class.eq_ignore_ascii_case("Generator") {
                     if !self.generators.get(id).is_some_and(|generator| generator.yields_reference) {
                         return self.native_exception("Exception",
                             "You can only iterate a generator by-reference if it declared that it yields by-reference".into());
                     }
+                } else if self.has_object_iterator(*id) {
+                    *reference = true;
                 } else if class.eq_ignore_ascii_case("ArrayIterator") {
                     let Some((items, _)) = self.iterators.get_mut(id) else {
                         return Err("foreach ArrayIterator".into());
