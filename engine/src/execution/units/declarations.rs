@@ -43,6 +43,11 @@ fn implicit(p: &Tokens, i: usize) -> bool {
     typed
 }
 impl Request {
+    pub(super) fn private_final_method_warning(&mut self, context: &Context, line: u32) -> R<()> {
+        self.declaration_message(context, line, Settings::E_WARNING,
+            "Private methods cannot be final as they are never overridden by other classes".into())
+    }
+
     pub(super) fn declaration_message(&mut self, ctx: &Context, line: u32, level: i32, msg: String) -> R<()> {
         if self.settings.displays(level) {
             let prefix: &[u8] = if level == Settings::E_WARNING {

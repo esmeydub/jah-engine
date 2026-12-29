@@ -50,8 +50,10 @@ impl Request {
         let mut ctx = f.ctx.clone();
         ctx.declaration_line = t[..left].iter().find(|t| t.s() == "function").and_then(T::source_line);
         ctx.closing_line = self.call_trace.block_end(&f.ctx, t[body].pos).or(ctx.declaration_line);
+        ctx.alias_name = None;
         ctx.doc_comment = t[..left].iter().filter_map(|token| self.call_trace.doc_comment(&f.ctx, token.pos)).last();
         ctx.static_function = t[..left].iter().any(|token| token.s() == "static");
+        ctx.final_function = t[..left].iter().any(|token| token.s() == "final");
         ctx.method_closure = false;
         ctx.function_closure = false;
         ctx.returns_ref = t[..left].windows(2).any(|pair| pair[0].s()=="function" && pair[1].s()=="&");
@@ -79,6 +81,9 @@ impl Request {
         };
         self.validate_parent_hook_scope(&ctx, t[body].body(), None)?;
         if !closure {
+            if ctx.final_function && visibility == "private" && label != "__construct" {
+                self.private_final_method_warning(&ctx, ctx.declaration_line.unwrap_or(1))?;
+            }
             self.signature_notices(&ctx,&t[..left],t[left].body(),label)?;
         }
         ctx.deprecated = deprecation::declaration(&attributes,&ctx);
@@ -154,7 +159,11 @@ impl Request {
                 c.typed_constants.extend(base.typed_constants.clone());
             }
         }
+        // A declaration-time constant can use an earlier case without a
+        // published class. Materialize that enum while composing its members.
+        let immediate_cases = c.kind == "enum" && t.iter().any(|token| token.s() == "const");
         let mut declared_methods = HashSet::new();
+        let mut trait_adaptations = Vec::new();
         let mut i = 0;
         while i < t.len() {
             let a = &t[i..];
@@ -175,11 +184,14 @@ impl Request {
             let case_tokens = &member[attributes_end..];
             if c.kind == "enum" && s(case_tokens, 0) == "case" {
                 let name = at(case_tokens, 1)?.s();
+                if c.constants.contains_key(name) {
+                    return Err("duplicate case".into());
+                }
                 if let Some(attrs) = super::reflection_attributes::Declaration::read(&member[..attributes_end], &env.ctx) {
                     c.constant_attributes.insert(name.into(), attrs);
                 }
                 let member = case_tokens;
-                let mut fields = vec![("name", text(name)?)];
+                let mut backing = V::Null;
                 if s(h, 2) == ":" {
                     if s(member, 2) != "=" {
                         return Err("missing enum backing value".into());
@@ -191,17 +203,16 @@ impl Request {
                     ) {
                         return Err("enum backing type".into());
                     }
-                    fields.push(("value", value));
+                    backing = value;
                 } else if member.len() != 2 {
                     return Err("unexpected enum value".into());
                 }
-                let case = V::Object(self.reflect(&c.declared, &fields)?);
-                c.cases.push(name.into());
-                c.constant_order.push(name.into());
-                env.declared_constants.insert(name.into(), case.share());
-                if c.constants.insert(name.into(), case).is_some() {
-                    return Err("duplicate case".into());
+                if immediate_cases {
+                    let case = self.allocate_enum_case(&c.declared, name, &backing)?;
+                    env.declared_constants.insert(name.into(), case.share());
+                    c.constants.insert(name.into(), case);
                 }
+                c.register_enum_case(name, backing);
             } else if let Ok(j) = seek(&member[..seek(member, "=").unwrap_or(n)], "function") {
                 let name =
                     s(member, j + 1 + usize::from(s(member, j + 1) == "&")).to_ascii_lowercase();
@@ -223,6 +234,9 @@ impl Request {
                         .insert(name, self.function(&env, &a[..=n], false)?);
                 }
             } else if s(member, 0) == "use" {
+                if a[n].s() == "{" {
+                    trait_adaptations.extend(trait_methods::adaptations(&env.ctx, a[n].body())?);
+                }
                 for name in parts(&member[1..]) {
                     let name = env.ctx.resolve(&spelling(name));
                     self.ensure(&name)?;
@@ -231,33 +245,6 @@ impl Request {
                         .classes
                         .get(&name.to_ascii_lowercase())
                         .ok_or("trait")?;
-                    for key in &base.method_order {
-                        let Some(fun) = base.methods.get(key) else { continue };
-                        if declared_methods.contains(key) {
-                            continue;
-                        }
-                        if !c.method_order.contains(key) {
-                            c.method_order.push(key.clone());
-                        }
-                        let mut ctx = fun.ctx.clone();
-                        ctx.class = env.ctx.class.clone();
-                        ctx.called = ctx.class.clone();
-                        composition.methods.push(key.clone());
-                        let bound = Function {
-                            contract: fun.contract.clone(),
-                            ctx,
-                            attributes: fun.attributes.clone(),
-                            typed: fun.typed,
-                            result_contract: fun.result_contract.clone(),
-                            params: fun.params.clone(),
-                            body: fun.body.clone(),
-                            captures: Vars::new(),
-                            visibility: fun.visibility.clone(),
-                        };
-                        if c.methods.insert(key.clone(), Rc::new(bound)).is_some() {
-                            return Err(format!("unresolved trait conflict {key}"));
-                        }
-                    }
                     c.constant_attributes.extend(base.constant_attributes.clone());
                     for (name, comment) in &base.member_comments {
                         c.member_comments.entry(name.clone()).or_insert_with(|| comment.clone());
@@ -365,6 +352,7 @@ impl Request {
             }
             i += n + 1;
         }
+        self.compose_trait_methods(&mut c, &env.ctx, &mut composition, &trait_adaptations, &h[0])?;
         self.compose_trait_properties(&mut c, &env.ctx, &composition.traits, &h[0])?;
         if c.kind != "trait"
             && (c.methods.contains_key("__tostring") || c.signatures.contains_key("__tostring"))
@@ -697,7 +685,7 @@ impl Request {
                         .cloned()
                 })
                 .ok_or("unknown reflected method")?;
-            for (k, v) in [("name", &fun.ctx.function), ("class", &fun.ctx.class)] {
+            for (k, v) in [("name", fun.ctx.exposed_function_name()), ("class", &fun.ctx.class)] {
                 self.heap
                     .set_property(obj, &bytes(k)?, &text(v)?)
                     .map_err(|_| "reflection method")?;
@@ -847,6 +835,7 @@ impl Request {
         let slots = fun.params.slots();
         let capacity = fun.captures.len() + slots.len() + usize::from(obj.is_some());
         let mut f = Frame::for_call(fun.ctx.clone(), args, capture_return_reference, capacity);
+        f.parameters = Some(fun.params.clone());
         if !class.is_empty() && f.ctx.called != class {
             f.ctx.called = class.into()
         }
@@ -992,35 +981,9 @@ impl Request {
         let declared = class_id.as_ref().and_then(|id| self.classes.get(id));
         let ordinary = declared.is_some_and(|c| c.kind == "class");
         let known_decl = declared.is_some();
-        if let Some(c) = declared.filter(|c| c.kind == "enum") {
-            if name.eq_ignore_ascii_case("cases") {
-                return self.list(
-                    &c.cases
-                        .iter()
-                        .map(|n| c.constants[n].share())
-                        .collect::<Vec<_>>(),
-                );
-            }
-            if name.eq_ignore_ascii_case("from") || name.eq_ignore_ascii_case("tryfrom") {
-                let value = args.first().ok_or("missing enum value")?;
-                for key in &c.cases {
-                    let V::Object(id) = c.constants[key] else {
-                        return Err("enum case".into());
-                    };
-                    let v = self
-                        .heap
-                        .property(id, b"value")
-                        .map_err(|_| "enum property")?
-                        .ok_or("unbacked enum")?;
-                    if yes(&expr::binary("===", value, v)?)? {
-                        return Ok(V::Object(id));
-                    }
-                }
-                return if name.eq_ignore_ascii_case("tryfrom") {
-                    Ok(V::Null)
-                } else {
-                    Err("unknown enum value".into())
-                };
+        if declared.is_some_and(|c| c.kind == "enum") {
+            if let Some(method) = self.enum_method_name(class, name) {
+                return self.call_enum_native(caller, class, method, &args);
             }
         }
         if class.eq_ignore_ascii_case("WeakReference") {
@@ -1193,19 +1156,8 @@ impl Request {
                         self.raise_error(format!("Cannot instantiate enum {subject}"))
                     }
                     "getConstants" if self.is_a(subject, "UnitEnum") => {
-                        let decl = self
-                            .classes
-                            .get(&subject.to_ascii_lowercase())
-                            .ok_or("reflected enum")?;
-                        if decl.cases.len() != decl.constants.len() {
-                            return Err("mixed constant order".into());
-                        }
-                        let mut out = self.array();
-                        for key in &decl.cases {
-                            out.set(Key::bytes(key.as_bytes()), decl.constants[key].share())
-                                .map_err(|_| "constant list")?;
-                        }
-                        Ok(V::Array(out))
+                        let subject = subject.clone();
+                        self.enum_constants(&subject)
                     }
                     "__toString" => {
                         let subject = subject.clone();
@@ -1214,6 +1166,16 @@ impl Request {
                     "getInterfaceNames" | "getInterfaces" => {
                         let subject = subject.clone();
                         self.reflected_interfaces(&subject, name == "getInterfaces")
+                    }
+                    "getTraitAliases" => {
+                        let mut aliases = self.array();
+                        if let Some(class) = self.lookup_declared_type(subject) {
+                            for (alias, origin) in &class.trait_aliases {
+                                aliases.set(Key::bytes(alias.as_bytes()), text(origin)?)
+                                    .map_err(|_| "trait alias list")?;
+                            }
+                        }
+                        Ok(V::Array(aliases))
                     }
                     "getDefaultProperties" => self.reflected_default_properties(subject),
                     "getDocComment" => super::reflection::reflected_comment(
@@ -1342,10 +1304,14 @@ impl Request {
                     return Ok(V::Bool(fun.ctx.function.ends_with("{closure}")));
                 }
                 match name {
+                    "isFinal" if class == "ReflectionMethod" => return Ok(V::Bool(fun.ctx.final_function)),
+                    "isPublic" if class == "ReflectionMethod" => return Ok(V::Bool(fun.visibility == "public")),
+                    "isProtected" if class == "ReflectionMethod" => return Ok(V::Bool(fun.visibility == "protected")),
+                    "isPrivate" if class == "ReflectionMethod" => return Ok(V::Bool(fun.visibility == "private")),
                     "getName" if class == "ReflectionFunction" => {
                         return text(&super::closure_debug::reflection_function_name(&fun.ctx));
                     }
-                    "getName" => return text(&fun.ctx.function),
+                    "getName" => return text(fun.ctx.exposed_function_name()),
                     "getShortName" if class == "ReflectionFunction" => {
                         if fun.ctx.function.ends_with("{closure}") {
                             return text(&super::closure_debug::closure_name(&fun.ctx));

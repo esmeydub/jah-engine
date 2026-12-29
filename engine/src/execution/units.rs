@@ -112,6 +112,7 @@ mod hook_variance;
 mod promoted_properties;
 mod property_types;
 mod field_defaults;
+mod frame_arguments;
 mod property_references;
 mod property_access;
 mod property_iteration;
@@ -124,6 +125,7 @@ mod user_streams;
 mod static_links;
 mod tipos;
 mod trait_properties;
+mod trait_methods;
 mod tokens;
 mod utc;
 type R<A> = Result<A, String>;
@@ -275,6 +277,7 @@ struct Scope {
     capture_order: Vec<String>,
     deprecated: Option<Code>,
     static_function: bool,
+    final_function: bool,
     method_closure: bool,
     function_closure: bool,
     file: Rc<PathBuf>,
@@ -287,9 +290,14 @@ struct Scope {
     called: String,
     method: String,
     function: String,
+    alias_name: Option<String>,
     property: String,
 }
 impl Context {
+    fn exposed_function_name(&self) -> &str {
+        self.alias_name.as_deref().unwrap_or(&self.function)
+    }
+
     fn resolve(&self, n: &str) -> String {
         if n.eq_ignore_ascii_case("self") {
             return self.class.clone();
@@ -314,6 +322,7 @@ struct Frame {
     ctx: Context,
     vars: symbols::Symbols,
     args: Rc<[V]>,
+    parameters: Option<parametros::Parameters>,
     locals: Map<String, (Rc<PathBuf>, usize)>,
 }
 impl Frame {
@@ -326,6 +335,7 @@ impl Frame {
             ctx,
             vars: symbols::Symbols::with_capacity(capacity),
             args,
+            parameters: None,
             locals: Map::new(),
         }
     }
@@ -376,6 +386,8 @@ struct Class {
     modifiers: Map<String,contracts::Modifiers>,
     cases: Vec<String>,
     enum_backing: Option<String>,
+    enum_values: Vars,
+    enum_validated: bool,
     signatures: Map<String, Rc<Function>>,
     is_abstract: bool,
     attributes: Option<reflection_attributes::Declaration>,
@@ -388,6 +400,7 @@ struct Class {
     hook_contract: property_hooks::Contracts,
     methods: Map<String, Rc<Function>>,
     method_order: Vec<String>,
+    trait_aliases: Vec<(String, String)>,
     base: String,
     interfaces: Vec<String>,
     fields: Vars,

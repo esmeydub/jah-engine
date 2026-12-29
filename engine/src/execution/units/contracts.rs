@@ -91,6 +91,27 @@ impl Request {
         self.exit_status = Some(255);
         Err("class composition failed".into())
     }
+    fn check_final_method_overrides(
+        &mut self, context: &Context, class: &Class, own_methods: &[String], line: u32,
+    ) -> R<()> {
+        for name in own_methods {
+            let mut base = class.base.as_str();
+            while let Some(owner) = self.classes.get(&base.to_ascii_lowercase()) {
+                self.work = self.work.checked_sub(1).ok_or("final method override work limit")?;
+                if let Some(method) = owner.methods.get(name).filter(|method| method.visibility != "private" || name == "__construct") {
+                    if method.ctx.final_function {
+                        let message = format!("Cannot override final method {}::{}()", owner.declared, method.ctx.function);
+                        let line = class.methods.get(name).and_then(|method| method.ctx.declaration_line).unwrap_or(line);
+                        return self.composition_error(context, line, message);
+                    }
+                    break;
+                }
+                base = &owner.base;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_composition(
         &mut self,
         ctx: &Context,
@@ -102,6 +123,7 @@ impl Request {
             return Ok(());
         };
         self.check_native_overrides(ctx, c, line)?;
+        self.check_final_method_overrides(ctx, c, &plan.methods, line)?;
         let parent = self.classes.get(&c.base.to_ascii_lowercase());
         if let Some(base) = parent {
             for k in c.modifiers.keys() {

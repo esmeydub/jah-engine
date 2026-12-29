@@ -272,7 +272,7 @@ impl Decoder<'_> {
                         format!("Undefined constant {class}::{name}")
                     });
                 }
-                decl.constants.get(name).ok_or("enum case")?.share()
+                request.class_constant_value(class, name)?
             }
             Item::Link { index, alias } => {
                 let value = self.value(request, index)?;

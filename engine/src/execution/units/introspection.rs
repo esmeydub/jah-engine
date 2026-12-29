@@ -279,7 +279,7 @@ impl Request {
                     _ => true,
                 };
                 if permitted {
-                    methods.append(text(&method.ctx.function)?).map_err(|_| "method table size")?;
+                    methods.append(text(method.ctx.exposed_function_name())?).map_err(|_| "method table size")?;
                 }
             }
             class = declaration.base.clone();

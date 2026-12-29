@@ -1447,8 +1447,9 @@ impl Request {
                     Ok(V::Bool(false))
                 }
             }
-            "func_get_args" => self.list(&f.args),
-            "func_num_args" => Ok(V::Int(f.args.len() as i64)),
+            "func_get_arg" | "func_get_args" | "func_num_args" => {
+                self.frame_arguments(f, name, args)
+            }
             "get_included_files" | "get_required_files" => self.list(
                 &self
                     .files

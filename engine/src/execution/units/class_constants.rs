@@ -72,6 +72,10 @@ impl Request {
     pub(super) fn class_constant_value(&mut self, owner: &str, key: &str) -> R<V> {
         let id = owner.to_ascii_lowercase();
         let class = self.classes.get(&id).ok_or("class constant owner")?;
+        if class.enum_values.contains_key(key) {
+            self.validate_backed_enum(&id)?;
+            return self.realize_enum_case(&id, key);
+        }
         if let Some(value) = class.constants.get(key).filter(|value| !matches!(value, V::Undefined)) {
             return Ok(value.share());
         }

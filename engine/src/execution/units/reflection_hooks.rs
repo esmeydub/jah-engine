@@ -14,10 +14,10 @@ impl Request {
         };
         super::enums::declare_metadata(&mut class, Some("string"))?;
         for (name, value) in [("Get", "get"), ("Set", "set")] {
-            let object = self.reflect(&class.declared, &[("name", text(name)?), ("value", text(value)?)])?;
-            class.cases.push(name.into());
-            class.constant_order.push(name.into());
-            class.constants.insert(name.into(), V::Object(object));
+            let value = text(value)?;
+            let object = self.allocate_enum_case(&class.declared, name, &value)?;
+            class.register_enum_case(name, value);
+            class.constants.insert(name.into(), object);
         }
         self.classes.insert(KIND.into(), class);
         Ok(())
