@@ -419,8 +419,8 @@ impl Request {
         }
         self.raise_error("Class name must be a valid object or a string".into())
     }
-    fn static_field_name(&mut self, frame: &Frame, name: &str) -> R<String> {
-        let name = self.var_name(frame, name)?;
+    fn static_field_name(&mut self, frame: &mut Frame, field: &T) -> R<String> {
+        let name = self.variable_name(frame, field, false)?;
         name.strip_prefix('$').map(str::to_owned).ok_or("static field".into())
     }
     fn target(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
@@ -443,22 +443,15 @@ impl Request {
     fn field_name(&mut self, f: &mut Frame, x: &T) -> R<String> {
         if x.s() == "{" {
             string(&self.eval(f, x.body())?)
+        } else if variable_names::indirect(x.s()) {
+            let name = self.variable_name(f, x, false)?;
+            let value = self.read_variable(f, &name)?;
+            self.variable_key(f, value)
         } else if x.s().starts_with('$') {
             string(&f.vars.snapshot(x.s()))
         } else {
             Ok(x.s().into())
         }
-    }
-    fn var_name(&mut self, f: &Frame, name: &str) -> R<String> {
-        if let Some(indirect) = name.strip_prefix("$$") {
-            let v = string(&self.read_variable(f, &format!("${}", indirect))?)?;
-            if v=="this" {return self.raise_error("Cannot re-assign $this".into())}
-            if v=="GLOBALS" {
-                return Err("protected variable".into());
-            }
-            return Ok(format!("${}", v));
-        }
-        Ok(name.into())
     }
     pub(super) fn assign(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<()> {
         if destructuring::pattern(t).is_some() {
@@ -469,7 +462,7 @@ impl Request {
             end -= 1
         }
         let p = if end == 1 && s(t, 0).starts_with('$') {
-            Place::Var(self.var_name(f, s(t, 0))?)
+            Place::Var(self.variable_name(f, &t[0], true)?)
         } else if end >= 3 && s(t, end - 2) == "->" {
             let V::Object(id) = self.eval(f, &t[..end - 2])? else {
                 return Err("property assignment".into());
@@ -477,7 +470,7 @@ impl Request {
             Place::Property(id, self.field_name(f, &t[end - 1])?)
         } else if end >= 3 && s(t, end - 2) == "::" {
             let target = self.target(f, &t[..end - 2])?;
-            let key = self.static_field_name(f, t[end - 1].s())?;
+            let key = self.static_field_name(f, &t[end - 1])?;
             let class = self.static_class(&target)?;
             Place::Static(self.static_owner(f, &class, &key, false)?, key)
         } else {
@@ -688,7 +681,7 @@ impl Request {
         &mut self, frame: &mut Frame, target: &Tokens, reference: crate::ReferenceId,
     ) -> R<()> {
         if target.len() == 1 && s(target, 0).starts_with('$') {
-            let name = self.var_name(frame, s(target, 0))?;
+            let name = self.variable_name(frame, &target[0], true)?;
             if name == "$this" {
                 return self.raise_error("Cannot re-assign $this".into());
             }
@@ -723,7 +716,7 @@ impl Request {
             return Ok(V::Reference(cell));
         }
         if t.len() == 1 && s(t, 0).starts_with('$') && s(t, 0) != "$this" {
-            let k = self.var_name(f, s(t, 0))?;
+            let k = self.variable_name(f, &t[0], true)?;
             let vars = if global(&k) {
                 &mut self.globals
             } else {
@@ -738,7 +731,7 @@ impl Request {
         }
         if t.len()>=3 && s(t,t.len()-2)=="::" {
             let receiver=self.target(f,&t[..t.len()-2])?;
-            let name = self.static_field_name(f, t[t.len() - 1].s())?;
+            let name = self.static_field_name(f, &t[t.len() - 1])?;
             let class = self.static_class(&receiver)?;
             let owner = self.static_owner(f, &class, &name, false)?;
             return self.bind_static(&owner, &name);
@@ -784,7 +777,7 @@ impl Request {
         if t.len() > 1 && s(t, t.len() - 1) == "[" {
             let base = &t[..t.len() - 1];
             let input = if base.len() == 1 && s(base, 0).starts_with('$') {
-                let name = self.var_name(f, s(base, 0))?;
+                let name = self.variable_name(f, &base[0], true)?;
                 self.read_variable_mode(f, &name, Access::Coalesce)?
             } else {
                 self.eval(f, base)?
@@ -909,7 +902,7 @@ impl Request {
         self.enter(t.len() + 1)?;
         let previous = t.first().and_then(|token| self.call_trace.location(f, token));
         let r = match t {
-            [x] if x.s().starts_with('$') && !x.s().starts_with("$$") => {
+            [x] if x.s().starts_with('$') && !variable_names::indirect(x.s()) => {
                 self.read_variable_mode(f, x.s(), how)
             }
             [x] if x.s().starts_with('\'') && x.binary().is_none() => literal(&x.s()[1..]),
@@ -1110,12 +1103,13 @@ impl Request {
                     .dereference(&reference)
                     .map_err(|_| "reference")?
                     .share();
-                let vars = if global(first) {
+                let name = self.variable_name(f, &a[0], true)?;
+                let vars = if global(&name) {
                     &mut self.globals
                 } else {
                     &mut f.vars
                 };
-                vars.insert(first.into(), reference);
+                vars.insert(name, reference);
                 return Ok(result);
             }
             if op == "=" && a.len() >= 3 && s(a, a.len() - 2) == "->" {
@@ -1238,8 +1232,9 @@ impl Request {
         if t.len() == 6 && first.eq_ignore_ascii_case("parent") && s(t, 1) == "::"
             && s(t, 2).starts_with('$') && s(t, 3) == "::" && s(t, 5) == "("
         {
+            let property = self.static_field_name(f, &t[2])?;
             let args = self.bind_arguments(f, t[5].body(), None, true)?;
-            return self.parent_property_hook(f, &s(t, 2)[1..], s(t, 4), args);
+            return self.parent_property_hook(f, &property, s(t, 4), args);
         }
         let mut i = 1;
         let class_start = if first == "new" {
@@ -1357,12 +1352,8 @@ impl Request {
         } else if let Some(raw) = first.strip_prefix('"') {
             self.interpolate(f, raw)?
         } else if first.starts_with('$') {
-            if let Some(indirect)=first.strip_prefix("$$") {
-                let name=string(&self.read_variable(f, &format!("${indirect}"))?)?;
-                self.read_variable_mode(f,&format!("${name}"),how)?
-            } else {
-                self.read_variable_mode(f, first, how)?
-            }
+            let name = self.variable_name(f, &t[0], false)?;
+            self.read_variable_mode(f, &name, how)?
         } else if first.starts_with("0b") || first.starts_with("0B") {
             V::Int(i64::from_str_radix(&first[2..], 2).map_err(|_| "binary literal")?)
         } else if first.starts_with("0o") || first.starts_with("0O") {
@@ -1983,6 +1974,13 @@ impl Request {
                     }
                     let x = at(t, i + 1)?;
                     i += 2;
+                    if stat && x.s() == "{" && s(t, i) != "(" {
+                        let class = self.static_class(&v)?;
+                        self.ensure(&class)?;
+                        let name = self.eval(f, x.body())?;
+                        v = self.dynamic_class_constant(f, &class, name)?;
+                        continue;
+                    }
                     let dynamic;
                     let name = if (stat && s(t, i) != "(")
                         || (x.s() != "{" && !x.s().starts_with('$'))
@@ -1993,7 +1991,8 @@ impl Request {
                             let value = if x.s() == "{" {
                                 self.eval(f, x.body())?
                             } else {
-                                self.read_variable(f, x.s())?
+                                let variable = self.variable_name(f, x, false)?;
+                                self.read_variable(f, &variable)?
                             };
                             if !matches!(value, V::Bytes(_)) {
                                 return self.raise_error("Method name must be a string".into());
@@ -2053,12 +2052,15 @@ impl Request {
                         } else if name == "class" {
                             text(&c)?
                         } else if name.starts_with('$') {
-                            let key = self.static_field_name(f, name)?;
+                            let key = self.static_field_name(f, x)?;
                             match self.static_owner(f, &c, &key, false) {
                                 Ok(id) => self.read(f, &Place::Static(id, key))?,
                                 Err(error) if how != Access::Read
                                     && (matches!(error.as_str(), "private static field" | "protected static field")
                                         || error.starts_with("unknown static ")) => V::Null,
+                                Err(error) if error.starts_with("unknown static ") && variable_names::indirect(name) => {
+                                    return self.raise_error(format!("Access to undeclared static property {c}::${key}"));
+                                }
                                 Err(error) => return Err(error),
                             }
                         } else if c.eq_ignore_ascii_case(&f.ctx.class)

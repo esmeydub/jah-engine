@@ -101,7 +101,7 @@ impl Program {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum K<'a> { Eof, Cast(CastKind), BoolCast, Silence, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), FoldedName(&'a [u8]), AliasConflict(&'a [u8],bool,usize), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
+enum K<'a> { Eof, Cast(CastKind), BoolCast, Silence, Dollar, Function, Fn, Class, Namespace, Use, ConstKeyword, NamespaceBoundary, Extends, Implements, Interface, Abstract, Final, Readonly, Private, Protected, InstanceOf, Public, Static, Scope, New, Array, List, Match, Default, Isset, Empty, Amp, Ellipsis, Member, NullsafeMember, Name(&'a [u8]), NameLiteral(&'a [u8]), FoldedName(&'a [u8]), AliasConflict(&'a [u8],bool,usize), ConstantName(&'a [u8], Option<&'a [u8]>), Var(&'a [u8]), InlineText(&'a [u8]), Interpolated(&'a [u8], usize, LiteralKind), Num(&'a [u8]), Str(&'a [u8], LiteralKind), Document(usize), True, False, Null,
     Try, Catch, Finally, Throw, NamespaceSeparator, If, Else, ElseIf, EndIf, EndWhile, EndFor, EndForeach, EndSwitch, Switch, Case, WordAnd, WordOr, WordXor, While, Do, For, Foreach, As, Unset, Break, Continue, Return, Echo, Print, Count, Lp, Rp, Lb, Rb, Ls, Rs, Arrow, Semi, Comma, Question, Coalesce, CoalesceAssign, Colon, Assign, Inc, Dec, Update(Op), Add, Sub, Mul, Pow, Div, Mod, Dot, Less, LessEq, Greater, GreaterEq, Eq, Ne, LooseEq, LooseNe, Spaceship, Not, BitNot, BitOr, BitXor, ShiftLeft, ShiftRight, And, Or }
 #[derive(Clone, Copy)]
 struct Token<'a> { k: K<'a>, pos: usize }
@@ -260,12 +260,11 @@ fn lex_units<'a, const UNITS: bool>(
         }
         let k = if (inspect||linking) && tail.starts_with(b"#["){i+=2;K::Ls} else if c == b'(' {
             if let Some((k,end))=cast_token(s,i) {i=end;k} else {i+=1;K::Lp}
-        } else if linking && tail.starts_with(b"${") {
+        } else if linking && !UNITS && tail.starts_with(b"${") {
             let end=tail.iter().position(|&c|c==b'}').ok_or_else(||err(pos,"unterminated variable"))?;
             let key=&tail[2..end];
             let name=if key.eq_ignore_ascii_case(b"true"){b"1".as_slice()}
                 else if key.eq_ignore_ascii_case(b"false")||key.eq_ignore_ascii_case(b"null"){b"".as_slice()}
-                else if UNITS && key.len()>1 && key[0]==b'$' && ident(key[1]) && key[2..].iter().copied().all(ident_more){key}
                 else if decimal_variable(key){key}
                 else if key.len()>=2 && matches!(key[0],39|34) && key[0]==key[key.len()-1] && key[1..key.len()-1].iter().copied().all(ident_more){
                     &key[1..key.len()-1]
@@ -273,9 +272,12 @@ fn lex_units<'a, const UNITS: bool>(
             if special_variable(name){return Err(err(pos,"special variable unsupported"))}
             i+=end+1;
             K::Var(name)
+        } else if UNITS && c == b'$' && s[i + 1..].iter().copied().find(|&next| !space(next)) == Some(b'{') {
+            i += 1;
+            K::Dollar
         } else if c == b'$' {
             i += 1; let start = i;
-            if UNITS && s.get(i)==Some(&b'$'){i+=1;}
+            while UNITS && s.get(i) == Some(&b'$') { i += 1; }
             if !s.get(i).is_some_and(|&b| ident(b)) { return Err(err(pos,"unsupported variable name")); }
             i += 1; while s.get(i).is_some_and(|&b| ident_more(b)) { i += 1; }
             let name = &s[start..i];

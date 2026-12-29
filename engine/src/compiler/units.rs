@@ -15,6 +15,7 @@ pub(crate) enum Spelling {
     Round(Code),
     Square(Code),
     Brace(Code),
+    Variable(Code),
     Span {
         text: Rc<String>,
         start: u32,
@@ -75,6 +76,7 @@ impl Spelling {
             Self::Round(_) => "(",
             Self::Square(_) => "[",
             Self::Brace(_) => "{",
+            Self::Variable(_) => "${",
             Self::Span { text, start, end } => &text[*start as usize..*end as usize],
             Self::Symbol(s) => s,
             Self::Text(s) => s,
@@ -170,7 +172,7 @@ const _: () = assert!(std::mem::size_of::<Item>() <= 32);
 impl Item {
     fn children(&self) -> Option<&Code> {
         match &self.spelling {
-            Spelling::Round(c) | Spelling::Square(c) | Spelling::Brace(c) => Some(c),
+            Spelling::Round(c) | Spelling::Square(c) | Spelling::Brace(c) | Spelling::Variable(c) => Some(c),
             _ => None,
         }
     }
@@ -238,6 +240,7 @@ fn punctuation(kind: K<'_>, tail: &[u8]) -> Result<Spelling, String> {
         K::Mod => "%",
         K::Update(Op::Mod) => "%=",
         K::Silence => "@",
+        K::Dollar => "$",
         K::Comma => ",",
         K::Question => "?",
         K::Colon => ":",
@@ -397,8 +400,15 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                 } else {
                     active.drain(offset..).collect::<Code>()
                 };
+                let variable = end == b'}' && active.last().is_some_and(|prefix| prefix.s() == "$");
+                let pos = if variable {
+                    active.pop().ok_or("variable prefix")?.pos
+                } else {
+                    pos
+                };
                 active.push(Item {
                     spelling: match end {
+                        b'}' if variable => Spelling::Variable(body),
                         b')' => Spelling::Round(body),
                         b']' => Spelling::Square(body),
                         _ => Spelling::Brace(body),
@@ -408,11 +418,6 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                 });
                 continue;
             }
-            K::Var(v) if tail.starts_with(b"${") => format!(
-                "${}",
-                std::str::from_utf8(v).map_err(|_| "variable encoding")?
-            )
-            .into(),
             K::Eof => break,
             K::Semi => ";".into(),
             K::Str(raw, literal) | K::Interpolated(raw, _, literal) => {
@@ -510,11 +515,6 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                 }
             }
             K::Var(v) => {
-                if tail.starts_with(b"${") {
-                    let name=std::str::from_utf8(v).map_err(|_| "encoding")?;
-                    active.push(Item {spelling:Spelling::text(&format!("${name}")), pos:t.pos as u32,plan:Cell::default()});
-                    continue;
-                }
                 let size = v.len()+1;
                 if let Some(text) = owner {
                     span(text, t.pos, size)?

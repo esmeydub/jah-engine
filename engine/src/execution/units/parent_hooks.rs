@@ -10,10 +10,20 @@ fn call(tokens: &Tokens) -> Option<(&str, &str)> {
     {
         return None;
     }
-    let property = s(tokens, 2).strip_prefix('$')?;
+    let property = &tokens[2];
+    let name = if property.s() == "${" {
+        match property.body() {
+            [number] if number.s().len() == 1 && number.s().as_bytes()[0].is_ascii_digit() => number.s(),
+            _ => return None,
+        }
+    } else if variable_names::indirect(property.s()) {
+        return None;
+    } else {
+        property.s().strip_prefix('$')?
+    };
     let method = s(tokens, 4);
     (method.eq_ignore_ascii_case("get") || method.eq_ignore_ascii_case("set"))
-        .then_some((property, method))
+        .then_some((name, method))
 }
 
 fn invalid_scope(

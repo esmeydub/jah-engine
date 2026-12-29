@@ -98,6 +98,8 @@ mod property_types;
 mod property_references;
 mod property_access;
 mod property_iteration;
+mod variable_names;
+mod dynamic_constants;
 mod unit_comparison;
 mod spl;
 mod streams;
@@ -1543,7 +1545,7 @@ impl Request {
                     }
                 }
                 "throw" => return self.throw_expression(f, body),
-                name if stmt.len() == 1 && name.starts_with('$') && !name.starts_with("$$") => {}
+                name if stmt.len() == 1 && name.starts_with('$') && !variable_names::indirect(name) => {}
                 _ => {
                     self.eval(f, stmt)?;
                 }
