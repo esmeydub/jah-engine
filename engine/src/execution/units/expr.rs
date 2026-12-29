@@ -925,7 +925,9 @@ impl Request {
             let closure_call = class.eq_ignore_ascii_case("Closure") && name.eq_ignore_ascii_case("call")
                 || name.eq_ignore_ascii_case("__invoke")
                     && matches!(target, V::Object(id) if self.trampolines.contains_key(id));
-            if reflection || closure_call || self.method(&class, magic).is_some() {
+            let native_constructor = name.eq_ignore_ascii_case("__construct")
+                && (self.is_a(&class, "Throwable") || self.is_a(&class, "MultipleIterator"));
+            if reflection || closure_call || native_constructor || self.method(&class, magic).is_some() {
                 return self.bind_arguments(f, t, None, true);
             }
         }
@@ -2138,6 +2140,8 @@ impl Request {
                         v = if let Some(n) = self.spl_constant(&c, name) {
                             V::Int(n)
                         } else if let Some(flag) = super::contracts::native_date_constant(&c, name) {
+                            V::Int(flag)
+                        } else if let Some(flag) = multiple_iterator::flag(&c, name) {
                             V::Int(flag)
                         } else if let Some(flag) = super::reflection_attributes::class_flag(&c, name) {
                             V::Int(flag)

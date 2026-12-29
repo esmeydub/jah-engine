@@ -42,6 +42,24 @@ impl Contract {
         Some(Self { groups })
     }
 
+    pub(super) fn normalized_type(&self, scope: &Context, class: &str, parent: &str) -> Vec<Vec<String>> {
+        let mut groups: Vec<_> = self.groups.iter().map(|group| {
+            let mut atoms: Vec<_> = group.iter().map(|ty| {
+                let lower = ty.to_ascii_lowercase();
+                match lower.as_str() {
+                    "self" => class.to_ascii_lowercase(),
+                    "parent" => parent.to_ascii_lowercase(),
+                    _ if scalar(&lower) => lower,
+                    _ => scope.resolve(ty).to_ascii_lowercase(),
+                }
+            }).collect();
+            atoms.sort_unstable();
+            atoms
+        }).collect();
+        groups.sort_unstable();
+        groups
+    }
+
     fn permits(&self, ty: &str) -> bool {
         self.groups
             .iter()

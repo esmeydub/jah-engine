@@ -16,6 +16,7 @@ enum Signature {
     Fixed(&'static [(&'static str, DefaultValue)]),
     PositionalOnly,
     Callback,
+    Assertion,
 }
 
 fn signature(name: &str) -> Option<Signature> {
@@ -27,6 +28,7 @@ fn signature(name: &str) -> Option<Signature> {
         "strlen" => Signature::Fixed(&[("string", Required)]),
         "array_merge" | "array_diff_key" | "array_intersect_key" | "array_replace" => Signature::PositionalOnly,
         "call_user_func" => Signature::Callback,
+        "assert" => Signature::Assertion,
         _ => return None,
     })
 }
@@ -41,6 +43,51 @@ impl Request {
             && string(callable).is_ok_and(|name| {
                 self.function_at(&Context::default(), &name).is_none() && has_signature(&name)
             })
+    }
+
+    pub(super) fn bind_assert_arguments(&mut self, args: Arguments) -> R<Vec<V>> {
+        self.bind_fixed_native_arguments("assert", args, &[("assertion", Required), ("description", Null)])
+    }
+
+    fn bind_fixed_native_arguments(
+        &mut self, name: &str, mut args: Arguments,
+        parameters: &[(&str, DefaultValue)],
+    ) -> R<Vec<V>> {
+        for (key, value) in args.named {
+            let Some(index) = parameters.iter().position(|(parameter, _)| *parameter == key) else {
+                return self.raise_error(format!("Unknown named parameter ${key}"));
+            };
+            if args.values.len() <= index {
+                args.values.resize_with(index + 1, || V::Undefined);
+            }
+            if !matches!(args.values[index], V::Undefined) {
+                return self.raise_error(format!("Named parameter ${key} overwrites previous argument"));
+            }
+            args.values[index] = value;
+        }
+        for (index, value) in args.values.iter_mut().enumerate() {
+            if !matches!(value, V::Undefined) {
+                continue;
+            }
+            let (parameter, default) = &parameters[index];
+            *value = match default {
+                Required | Explicit => {
+                    let detail = if matches!(default, Required) {
+                        "not passed"
+                    } else {
+                        "must be passed explicitly, because the default value is not known"
+                    };
+                    return self.native_exception("ArgumentCountError", format!(
+                        "{name}(): Argument #{} (${parameter}) {detail}", index + 1,
+                    ));
+                }
+                Null => V::Null,
+                Bool(value) => V::Bool(*value),
+                Int(value) => V::Int(*value),
+                Text(value) => text(value)?,
+            };
+        }
+        Ok(args.values)
     }
 
     pub(super) fn invoke_named_native(
@@ -70,42 +117,10 @@ impl Request {
                 let args = self.bind_forwarded_values(&callable, args)?;
                 self.callback_invoke(caller, &callable, args, line, &name)
             }
+            Some(Signature::Assertion) => self.assert_named(caller, args, None),
             Some(Signature::Fixed(parameters)) => {
-                for (key, value) in args.named {
-                    let Some(index) = parameters.iter().position(|(parameter, _)| *parameter == key) else {
-                        return self.raise_error(format!("Unknown named parameter ${key}"));
-                    };
-                    if args.values.len() <= index {
-                        args.values.resize_with(index + 1, || V::Undefined);
-                    }
-                    if !matches!(args.values[index], V::Undefined) {
-                        return self.raise_error(format!("Named parameter ${key} overwrites previous argument"));
-                    }
-                    args.values[index] = value;
-                }
-                for (index, value) in args.values.iter_mut().enumerate() {
-                    if !matches!(value, V::Undefined) {
-                        continue;
-                    }
-                    let (parameter, default) = &parameters[index];
-                    *value = match default {
-                        Required | Explicit => {
-                            let detail = if matches!(default, Required) {
-                                "not passed"
-                            } else {
-                                "must be passed explicitly, because the default value is not known"
-                            };
-                            return self.native_exception("ArgumentCountError", format!(
-                                "{name}(): Argument #{} (${parameter}) {detail}", index + 1,
-                            ));
-                        }
-                        Null => V::Null,
-                        Bool(value) => V::Bool(*value),
-                        Int(value) => V::Int(*value),
-                        Text(value) => text(value)?,
-                    };
-                }
-                self.named_at(caller, &name, args.values, line, false)
+                let values = self.bind_fixed_native_arguments(&name, args, parameters)?;
+                self.named_at(caller, &name, values, line, false)
             }
             Some(Signature::PositionalOnly) => self.native_exception(
                 "ArgumentCountError",

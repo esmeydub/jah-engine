@@ -2,7 +2,7 @@
 //! the declaration so inheritance, references and writes consult one owner.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Setter {
     Public,
     Protected,

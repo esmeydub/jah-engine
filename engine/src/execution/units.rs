@@ -27,6 +27,7 @@ mod coalesce_locations;
 mod array_sort;
 mod array_unique;
 mod multisort;
+mod multiple_iterator;
 mod array_predicates;
 mod arithmetic;
 mod builtins;
@@ -122,6 +123,7 @@ mod streams;
 mod user_streams;
 mod static_links;
 mod tipos;
+mod trait_properties;
 mod tokens;
 mod utc;
 type R<A> = Result<A, String>;
@@ -491,6 +493,8 @@ struct Request {
     units: Units,
     class_links: unit_linking::Classes,
     spl: Map<ObjectId, spl::State>,
+    multiple_iterators: Map<ObjectId, multiple_iterator::State>,
+    active_multiple_iterators: HashSet<ObjectId>,
     thrown: Option<V>,
     zones: Map<ObjectId, String>,
     dates: Map<ObjectId, (i64, u32)>,
@@ -693,6 +697,8 @@ fn execute_request(
         units,
         class_links: Default::default(),
         spl: Map::new(),
+        multiple_iterators: Map::new(),
+        active_multiple_iterators: HashSet::new(),
         thrown: None,
         zones: Map::new(),
         dates: Map::new(),
@@ -1001,6 +1007,9 @@ impl Request {
                     }
                 }
             }
+            for (&owner, state) in &self.multiple_iterators {
+                entries.extend(state.iterators().map(|value| (owner, owner, value)));
+            }
             for holder in self.spl.values() {
                 roots.extend(&holder.inner)
             }
@@ -1073,6 +1082,7 @@ impl Request {
             self.heap.is_live(*id)
         });
         self.spl.retain(|id, _| self.heap.is_live(*id));
+        self.multiple_iterators.retain(|id, _| self.heap.is_live(*id));
         self.close_generators(false)?;
         self.prune_property_references();
         self.fibers.retain(|id, _| self.heap.is_live(*id));

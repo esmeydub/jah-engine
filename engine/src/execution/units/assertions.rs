@@ -7,17 +7,33 @@ impl Request {
         if self.settings.assertions <= 0 {
             return Ok(V::Bool(true));
         }
-        let mut args = self.arguments_for(frame, tokens, None)?;
-        if !args.named.is_empty() {
-            return Err("named arguments in assert() are unsupported".into());
+        let mut arguments = parts(tokens);
+        let first = arguments.next();
+        let only = first.filter(|_| arguments.next().is_none());
+        let args = self.bind_arguments(frame, tokens, None, true)?;
+        if only.is_some() && args.values.is_empty() && args.named.len() == 1
+            && args.named[0].0 == "description"
+        {
+            return self.raise_error("Named parameter $description overwrites previous argument".into());
         }
-        if args.values.len() == 1 && !yes(&args.values[0])? {
-            if let Some(expr) = parts(tokens).next() {
-                args.values
-                    .push(text(&format!("assert({})", expression_label(expr, 0)?))?);
+        self.assert_named(frame, args, only)
+    }
+
+    pub(super) fn assert_named(
+        &mut self, frame: &Frame, args: call_arguments::Arguments, expression: Option<&Tokens>,
+    ) -> R<V> {
+        let mut values = if args.named.is_empty() { args.values } else { self.bind_assert_arguments(args)? };
+        if let Some(expression) = expression {
+            if values.len() == 1 && !yes(&values[0])? {
+                let label = if s(expression, 1) == ":" {
+                    format!("{}: {}", s(expression, 0), expression_label(&expression[2..], 0)?)
+                } else {
+                    expression_label(expression, 0)?
+                };
+                values.push(text(&format!("assert({label})"))?);
             }
         }
-        self.assert_result(frame, args.values)
+        self.assert_result(frame, values)
     }
 
     pub(super) fn assert_result(&mut self, frame: &Frame, args: Vec<V>) -> R<V> {

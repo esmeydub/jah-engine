@@ -37,6 +37,7 @@ const CLASSES: &[&str] = &[
     "ArrayObject",
     "EmptyIterator",
     "IteratorIterator",
+    "MultipleIterator",
     "FilterIterator",
     "RecursiveDirectoryIterator",
     "RecursiveIteratorIterator",
@@ -81,7 +82,7 @@ pub(super) fn builtin_parents(name: &str) -> &'static [&'static str] {
         "jsonexception" => &["Exception"],
         "recursivedirectoryiterator" => &["Iterator", "RecursiveIterator"],
         "recursiveiterator" | "filteriterator" | "recursiveiteratoriterator" | "iteratoriterator"
-        | "generator" | "arrayiterator" | "emptyiterator" => &["Iterator"],
+        | "generator" | "arrayiterator" | "emptyiterator" | "multipleiterator" => &["Iterator"],
         "iterator" | "iteratoraggregate" => &["Traversable"],
         _ => &[],
     }

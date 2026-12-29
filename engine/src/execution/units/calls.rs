@@ -258,25 +258,6 @@ impl Request {
                             return Err(format!("unresolved trait conflict {key}"));
                         }
                     }
-                    c.hook_contract.import_trait(&base.hook_contract, &env.ctx.class);
-                    for ((key, write), a) in &base.hooks {
-                        let mut ctx = a.ctx.clone();
-                        ctx.class = env.ctx.class.clone();
-                        ctx.called = ctx.class.clone();
-                        c.hooks.insert(
-                            (key.clone(), *write),
-                            Rc::new(Accessor {
-                                ctx,
-                                attributes: a.attributes.clone(),
-                                body: a.body.clone(),
-                                parameter: a.parameter.clone(),
-                                parameter_contract: a.parameter_contract.clone(),
-                                sensitive_parameter: a.sensitive_parameter,
-                                result_contract: a.result_contract.clone(),
-                                short: a.short,
-                            }),
-                        );
-                    }
                     c.constant_attributes.extend(base.constant_attributes.clone());
                     for (name, comment) in &base.member_comments {
                         c.member_comments.entry(name.clone()).or_insert_with(|| comment.clone());
@@ -295,39 +276,6 @@ impl Request {
                             }
                         }
                         env.declared_constants.insert(k.clone(), v.share());
-                    }
-                    for k in &base.static_order {
-                        let v = &base.statics[k];
-                        c.static_order.push(k.clone());
-                        c.statics.insert(k.clone(), v.share());
-                        if let Some(contract) = base.static_contracts.get(k) {
-                            c.static_contracts.insert(k.clone(), contract.rebind(&env.ctx.class));
-                        }
-                    }
-                    for (k, v) in &base.visibility {
-                        c.visibility.insert(k.clone(), v.clone());
-                    }
-                    c.property_attributes.extend(base.property_attributes.clone());
-                    c.set_visibility.extend(base.set_visibility.clone());
-                    c.property_order.extend(base.property_order.iter().cloned());
-                    c.field_types.extend(base.field_types.clone());
-                    c.field_contracts.extend(base.field_contracts.iter().map(|(name, (contract, scope))| {
-                        let mut scope = scope.clone();
-                        scope.class = env.ctx.class.clone();
-                        scope.called = env.ctx.called.clone();
-                        (name.clone(), (contract.clone(), scope))
-                    }));
-                    c.field_defaults.extend(base.field_defaults.iter().map(|(name, value)| {
-                        (name.clone(), value.rebind(&env.ctx))
-                    }));
-                    c.no_field_default.extend(base.no_field_default.iter().cloned());
-                    for k in &base.field_order {
-                        let v = &base.fields[k];
-                        c.fields.insert(k.clone(), v.share());
-                        c.field_order.push(k.clone());
-                        if let Some(vis) = base.visibility.get(k) {
-                            c.visibility.insert(k.clone(), vis.clone());
-                        }
                     }
                 }
             } else {
@@ -417,6 +365,7 @@ impl Request {
             }
             i += n + 1;
         }
+        self.compose_trait_properties(&mut c, &env.ctx, &composition.traits, &h[0])?;
         if c.kind != "trait"
             && (c.methods.contains_key("__tostring") || c.signatures.contains_key("__tostring"))
             && !c.interfaces.iter().any(|name| self.is_a(name, "Stringable"))
@@ -828,6 +777,8 @@ impl Request {
             self.zone_call(obj, "__construct", &args)?;
         } else if self.is_a(name, "DateTimeInterface") {
             self.date_call(obj, "__construct", &args)?;
+        } else if self.is_a(name, "MultipleIterator") {
+            self.construct_multiple_iterator(obj, call_arguments::Arguments { values: args, named })?;
         } else if let Some(base) = self.spl_base(name) {
             self.spl_construct(obj, base, args)?;
         }
@@ -1024,6 +975,11 @@ impl Request {
                 let actual = self.object_class(&V::Object(id))?;
                 self.throwable_init(id, &actual, call_arguments::Arguments { values: args, named })?;
                 return Ok(V::Null);
+            }
+        }
+        if let V::Object(id) = target {
+            if self.multiple_iterators.contains_key(id) && self.method(class, name).is_none() {
+                return self.multiple_iterator_call(caller, *id, name, args);
             }
         }
         if class.eq_ignore_ascii_case("Fiber") && !self.classes.contains_key("fiber") {

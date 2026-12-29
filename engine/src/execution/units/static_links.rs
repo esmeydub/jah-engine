@@ -16,6 +16,10 @@ impl StaticContract {
         Self { ty: self.ty.clone(), scope }
     }
 
+    pub(super) fn normalized_type(&self, class: &str, parent: &str) -> Vec<Vec<String>> {
+        self.ty.normalized_type(&self.scope, class, parent)
+    }
+
     pub(super) fn label(&self) -> String {
         super::reflection_types::ReflectedType::for_contract(&self.ty, &self.scope).render()
     }
