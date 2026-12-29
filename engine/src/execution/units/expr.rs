@@ -192,6 +192,56 @@ impl Request {
         self.unit_warning(f, None, &format!("Undefined property: {class}::${k}"))?;
         Ok(V::Null)
     }
+    pub(super) fn read_iterated_property(
+        &mut self, frame: &Frame, object: ObjectId, name: &str, by_reference: bool,
+    ) -> R<Option<V>> {
+        let class = self.object_class(&V::Object(object))?;
+        let accessor = self.reflected_property_owner(&class, name);
+        let has_field = self.heap.property(object, name.as_bytes())
+            .map_err(|_| "iteration field")?.is_some_and(|value| !matches!(value, V::Undefined));
+        let has_getter = {
+            let mut owner = class.as_str();
+            let mut found = false;
+            while let Some(declaration) = self.lookup_declared_type(owner) {
+                if declaration.hooks.contains_key(&(name.to_owned(), false)) {
+                    found = true;
+                    break;
+                }
+                owner = &declaration.base;
+            }
+            found
+        };
+        if !has_field && !has_getter {
+            return Ok(None);
+        }
+        if !by_reference {
+            if has_getter {
+                return self.property(frame, object, name, Access::Read, true).map(Some);
+            }
+            return Ok(self.heap.property(object, name.as_bytes())
+                .map_err(|_| "iteration field")?.map(V::share));
+        }
+        if accessor.is_some_and(|owner| owner.hook_contract.readonly.contains(name)) {
+            return self.raise_error(format!("Cannot acquire reference to readonly property {class}::${name}"));
+        }
+        if let Some(value) = self.check_field_reference(frame, &class, object, name)? {
+            return Ok(Some(value));
+        }
+        if let Some(getter) = self.accessor(frame, object, name, false)? {
+            if !getter.ctx.returns_ref {
+                return self.raise_error(format!("Cannot create reference to property {class}::${name}"));
+            }
+            return self.run_accessor_result(object, &getter, None, true).map(Some);
+        }
+        if !has_field {
+            return Ok(None);
+        }
+        let reference = self.heap.reference_property_at(object, &bytes(name)?, None)
+            .map_err(|_| "iterator property reference")?;
+        self.note_property_reference(object, name, reference);
+        Ok(Some(V::Reference(reference)))
+    }
+
     pub(super) fn json_read_hooks(&mut self, object: ObjectId, fields: &mut PhpArray) -> R<()> {
         let frame = Frame::default();
         let class = self.objects.get(&object).ok_or("JSON hook class")?;

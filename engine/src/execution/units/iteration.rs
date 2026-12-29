@@ -120,7 +120,17 @@ impl Request {
             return self.cursor(V::Array(self.array()), false);
         }
         let target = seek(destination, "=>").map_or(destination, |index| &destination[index + 1..]);
-        if s(target, 0) != "&" && !super::destructuring::references(target) {
+        let by_reference = s(target, 0) == "&" || super::destructuring::references(target);
+        if let V::Object(object) = &value {
+            if self.has_iteration_hooks(*object) {
+                let class = self.object_class(&value)?;
+                if !self.is_a(&class, "Traversable") {
+                    return self.property_cursor(frame, *object, by_reference)
+                        .map(|cursor| generators::Cursor::Properties(Box::new(cursor)));
+                }
+            }
+        }
+        if !by_reference {
             return self.cursor(value, false);
         }
         if let V::Object(id) = value {

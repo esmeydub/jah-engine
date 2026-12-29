@@ -96,6 +96,7 @@ mod promoted_properties;
 mod property_types;
 mod property_references;
 mod property_access;
+mod property_iteration;
 mod unit_comparison;
 mod spl;
 mod streams;

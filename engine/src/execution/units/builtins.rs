@@ -1738,7 +1738,11 @@ impl Request {
             "unserialize" => self.unserialize_value(f, &args, line),
             "get_object_vars" | "get_mangled_object_vars" => {
                 let V::Object(id) = get(0)? else { return Err("expected object".into()); };
-                self.mangled_object_vars(f, *id, name == "get_mangled_object_vars")
+                if name == "get_mangled_object_vars" {
+                    self.mangled_object_vars(f, *id, true)
+                } else {
+                    self.get_object_properties(f, *id)
+                }
             }
             "array_map" if args.len() > 2 => {
                 let lists = args[1..].iter().map(values).collect::<R<Vec<_>>>()?;

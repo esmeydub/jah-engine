@@ -36,6 +36,7 @@ type Pair = (V, V);
 pub(super) enum Cursor {
     Array(std::vec::IntoIter<Pair>),
     Object(V, bool, bool),
+    Properties(Box<property_iteration::PropertyCursor>),
 }
 impl Cursor {
     fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
@@ -47,6 +48,7 @@ impl Cursor {
                 }
             }
             Self::Object(o, ..) => r.push(o),
+            Self::Properties(cursor) => cursor.roots(r),
         }
     }
 }
@@ -173,6 +175,7 @@ impl Request {
         self.work = self.work.checked_sub(1).ok_or("iterator work limit")?;
         match cursor {
             Cursor::Array(it) => Ok(it.next()),
+            Cursor::Properties(cursor) => self.pull_property(cursor),
             Cursor::Object(obj, started, delegate) => {
                 let f = Frame::default();
                 let generator = matches!(obj,V::Object(id) if self.generators.contains_key(id));
