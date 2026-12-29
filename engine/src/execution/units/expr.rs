@@ -1238,7 +1238,7 @@ impl Request {
         if t.len() == 6 && first.eq_ignore_ascii_case("parent") && s(t, 1) == "::"
             && s(t, 2).starts_with('$') && s(t, 3) == "::" && s(t, 5) == "("
         {
-            let args = self.arguments(f, t[5].body())?;
+            let args = self.bind_arguments(f, t[5].body(), None, true)?;
             return self.parent_property_hook(f, &s(t, 2)[1..], s(t, 4), args);
         }
         let mut i = 1;

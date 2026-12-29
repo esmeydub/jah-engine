@@ -92,6 +92,7 @@ mod reflection_attributes;
 mod property_metadata;
 mod parent_hooks;
 mod property_hooks;
+mod hook_variance;
 mod promoted_properties;
 mod property_types;
 mod property_references;
@@ -316,6 +317,7 @@ struct Accessor {
     attributes: Code,
     body: Body,
     parameter: String,
+    parameter_contract: Option<call_types::Contract>,
     short: bool,
 }
 struct Function {

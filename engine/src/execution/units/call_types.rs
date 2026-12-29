@@ -122,7 +122,7 @@ fn scalar(name: &str) -> bool {
 }
 
 impl Request {
-    fn scoped_type(&self, scope: &Context, ty: &str) -> String {
+    pub(super) fn scoped_type(&self, scope: &Context, ty: &str) -> String {
         if scalar(ty) {
             ty.to_ascii_lowercase()
         } else if ty.eq_ignore_ascii_case("parent") {

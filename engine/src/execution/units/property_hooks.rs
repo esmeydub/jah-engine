@@ -32,6 +32,35 @@ impl Contracts {
     }
 }
 
+fn uses_backing_value(tokens: &Tokens, name: &str) -> bool {
+    let mut at = 0;
+    while at < tokens.len() {
+        let tail = &tokens[at..];
+        let word = s(tail, 0);
+        if !matches!(s(tokens, at.wrapping_sub(1)), "::" | "->" | "?->") {
+            if matches!(word, "function" | "class") {
+                if let Ok(end) = seek(tail, "{") {
+                    at += end + 1;
+                    continue;
+                }
+            }
+            if word == "fn" {
+                let end = tail.iter().position(|token| matches!(token.s(), ";" | ","))
+                    .unwrap_or(tail.len());
+                at += end + usize::from(end < tail.len());
+                continue;
+            }
+        }
+        if word == "$this" && s(tail, 1) == "->" && s(tail, 2) == name
+            || uses_backing_value(tail[0].body(), name)
+        {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
 fn label(setter: bool) -> &'static str {
     if setter {
         "set"
@@ -85,15 +114,18 @@ impl Request {
             };
             code = &code[1..];
             let mut parameter = "$value".to_owned();
-            if setter && s(code, 0) == "(" {
-                parameter = code[0]
-                    .body()
-                    .iter()
-                    .map(T::s)
-                    .find(|n| n.starts_with('$'))
-                    .ok_or("hook parameter")?
-                    .to_owned();
-                code = &code[1..];
+            let mut parameter_contract = None;
+            if setter {
+                if s(code, 0) == "(" {
+                    let signature = code[0].body();
+                    let position = signature.iter().position(|item| item.s().starts_with('$'))
+                        .ok_or("hook parameter")?;
+                    parameter = signature[position].s().to_owned();
+                    parameter_contract = call_types::Contract::read(&signature[..position], false);
+                    code = &code[1..];
+                } else {
+                    parameter_contract = decl.field_contracts.get(name).map(|(ty, _)| ty.clone());
+                }
             }
             let key = (name.to_owned(), setter);
             if s(code, 0) == ";" {
@@ -127,12 +159,7 @@ impl Request {
             } else {
                 return Err("hook body".into());
             };
-            fn references(t: &Tokens, name: &str) -> bool {
-                t.windows(3)
-                    .any(|w| s(w, 0) == "$this" && s(w, 1) == "->" && s(w, 2) == name)
-                    || t.iter().any(|v| references(v.body(), name))
-            }
-            backed |= setter && short || references(&body, name);
+            backed |= setter && short || uses_backing_value(&body, name);
             self.validate_parent_hook_scope(ctx, &body, Some((name, setter)))?;
             let mut ctx = ctx.clone();
             ctx.returns_ref = returns_ref && !setter;
@@ -150,6 +177,7 @@ impl Request {
                         body: Body::new(body),
                         short,
                         parameter,
+                        parameter_contract,
                     }),
                 )
                 .is_some()
@@ -251,6 +279,19 @@ impl Request {
                     label(key.1)
                 );
                 return self.composition_error(ctx, line, message);
+            }
+        }
+        for name in &decl.property_order {
+            for setter in [false, true] {
+                let key = (name.clone(), setter);
+                let Some(accessor) = decl.hooks.get(&key) else { continue };
+                if let Some(base) = self.parent_hook(&decl.base, &key, false) {
+                    if let Some(prototype) = base.hooks.get(&key) {
+                        if let Some(error) = self.accessor_variance_error(decl, base, name, setter, accessor, prototype) {
+                            return self.composition_error(ctx, accessor.ctx.declaration_line.unwrap_or(line), error);
+                        }
+                    }
+                }
             }
         }
         for (key, source_line) in &decl.hook_contract.overrides {

@@ -83,12 +83,28 @@ impl Request {
         Ok(())
     }
 
+    pub(super) fn bind_hook_arguments(
+        &mut self, arguments: call_arguments::Arguments, parameter: Option<&str>,
+    ) -> R<Vec<V>> {
+        let call_arguments::Arguments { mut values, named } = arguments;
+        for (name, value) in named {
+            if parameter != Some(name.as_str()) {
+                return self.raise_error(format!("Unknown named parameter ${name}"));
+            }
+            if !values.is_empty() {
+                return self.raise_error(format!("Named parameter ${name} overwrites previous argument"));
+            }
+            values.push(value);
+        }
+        Ok(values)
+    }
+
     pub(super) fn parent_property_hook(
         &mut self,
         frame: &Frame,
         name: &str,
         method: &str,
-        args: Vec<V>,
+        args: call_arguments::Arguments,
     ) -> R<V> {
         let write = method.eq_ignore_ascii_case("set");
         let hook = (!frame.ctx.property.is_empty()).then(|| {
@@ -123,7 +139,14 @@ impl Request {
         {
             return self.raise_error(format!("Cannot access private property {owner}::${name}"));
         }
-        if let Some(hook) = decl.hooks.get(&(name.into(), write)).cloned() {
+        let accessor = decl.hooks.get(&(name.into(), write)).cloned();
+        let backed = decl.fields.contains_key(name);
+        let typed = decl.field_types.contains_key(name);
+        let parameter = write.then(|| accessor.as_ref().map_or("value", |hook| {
+            hook.parameter.trim_start_matches('$')
+        }));
+        let args = self.bind_hook_arguments(args, parameter)?;
+        if let Some(hook) = accessor {
             return self.run_accessor_arguments(object, &hook, args, false);
         }
         let expected = usize::from(write);
@@ -137,11 +160,10 @@ impl Request {
                 ),
             );
         }
-        if !decl.fields.contains_key(name) {
+        if !backed {
             let mode = if write { "read-only" } else { "write-only" };
             return self.raise_error(format!("Property {owner}::${name} is {mode}"));
         }
-        let typed = decl.field_types.contains_key(name);
         if let Some(value) = args.into_iter().next() {
             if let Some(cell) = self.property_reference_id(object, name) {
                 self.assign_tracked_reference(cell, &value)?;
@@ -159,7 +181,9 @@ impl Request {
             .map_or(V::Undefined, V::share);
         if matches!(value, V::Undefined) {
             if typed {
-                let class = &frame.ctx.class;
+                let actual = self.object_class(&V::Object(object))?;
+                let class = self.reflected_property_owner(&actual, name)
+                    .map_or_else(|| actual.clone(), |owner| owner.declared.clone());
                 return self.raise_error(format!(
                     "Typed property {class}::${name} must not be accessed before initialization"
                 ));

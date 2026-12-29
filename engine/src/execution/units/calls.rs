@@ -281,6 +281,7 @@ impl Request {
                                 attributes: a.attributes.clone(),
                                 body: a.body.clone(),
                                 parameter: a.parameter.clone(),
+                                parameter_contract: a.parameter_contract.clone(),
                                 short: a.short,
                             }),
                         );
@@ -374,6 +375,9 @@ impl Request {
                         if c.readonly_class || seek(head, "readonly").is_ok() {
                             c.hook_contract.readonly.insert(k.into());
                         }
+                        if seek(head, "static").is_err() {
+                            super::declarations::record_field_type(&mut c, &env.ctx, head, k, eq < n);
+                        }
                         if a[member_end].s() == "{"
                             && !self.declare_hooks(&mut c, &env.ctx, k, a[member_end].body(), eq < n)?
                         {
@@ -384,7 +388,6 @@ impl Request {
                             &mut c.statics
                         } else {
                             c.field_order.push(k.into());
-                            super::declarations::record_field_type(&mut c, &env.ctx, head, k, eq < n);
                             &mut c.fields
                         };
                         let value=super::declarations::default_value(head,value);
