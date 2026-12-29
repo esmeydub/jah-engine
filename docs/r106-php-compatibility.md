@@ -1,18 +1,18 @@
 # R106 · Compatibility checkpoints / Avances de compatibilidad
 
-Base R105 `1df7a98` · R106 `e5a3fb2`
+Base R105 `1df7a98` · R106 `16b5ded`
 
 ## English
 
-**3,481 of 4,920 PHPT pass (70.75%).** R106 adds 35 cases so far. All 3,446 R105 passes were retained by identity and array mode. The 80% goal requires 3,936 passes. 455 remain.
+**3,506 of 4,920 PHPT pass (71.26%).** R106 adds 60 cases so far. All 3,446 R105 passes were retained by identity and array mode. The 80% goal requires 3,936 passes. 430 remain.
 
-Hooks run when iteration or get_object_vars reads a property. The iteration cursor also preserves property references. Inherited hooks check type variance and parent hook calls bind named arguments. Indirect variable access resolves computed names in the active frame. Computed class constant names follow class and expression evaluation order. Object-backed ArrayIterator preserves live typed property references. Compound generator expressions resume in order and preserve method scope. Ineffective global imports report their compile-time warning. R106 still passes all 72 framework observations. The Release Rust suite passed 2781 tests.
+Hooks run when iteration or get_object_vars reads a property. The iteration cursor also preserves property references. Inherited hooks check type variance and parent hook calls bind named arguments. Indirect variable access resolves computed names in the active frame. Computed class constant names follow class and expression evaluation order. Object-backed ArrayIterator preserves live typed property references. Compound generator expressions resume in order and preserve method scope. Ineffective global imports report their compile-time warning. Static properties check initialization, typed writes and aliases. Array walking updates live object fields, and generator traces retain the foreach call site. R106 still passes all 72 framework observations. The Release Rust suite passed 2781 tests.
 
 ## Español
 
-**3481 de 4920 PHPT aprobados (70.75 %).** R106 suma 35 casos y conserva los 3446 de R105 por identidad y modo de arrays. Faltan 455 para los 3936 del 80 %.
+**3506 de 4920 PHPT aprobados (71.26 %).** R106 suma 60 casos y conserva los 3446 de R105 por identidad y modo de arrays. Faltan 430 para los 3936 del 80 %.
 
-Los hooks se ejecutan al leer propiedades con foreach y get_object_vars. El cursor conserva las referencias a propiedades. Los hooks heredados comprueban la varianza de tipos y las llamadas al padre enlazan argumentos nombrados. El acceso indirecto resuelve los nombres calculados en el ámbito activo. Las constantes de clase con nombre calculado respetan el orden de evaluación. ArrayIterator conserva las referencias vivas de propiedades tipadas al recorrer objetos. Las expresiones compuestas de generadores conservan el orden al reanudarse y el ámbito del método. Las importaciones globales redundantes emiten su aviso durante la compilación. Pasaron las 72 comprobaciones de frameworks y 2781 pruebas en Rust Release.
+Los hooks se ejecutan al leer propiedades con foreach y get_object_vars. El cursor conserva las referencias a propiedades. Los hooks heredados comprueban la varianza de tipos y las llamadas al padre enlazan argumentos nombrados. El acceso indirecto resuelve los nombres calculados en el ámbito activo. Las constantes de clase con nombre calculado respetan el orden de evaluación. ArrayIterator conserva las referencias vivas de propiedades tipadas al recorrer objetos. Las expresiones compuestas de generadores conservan el orden al reanudarse y el ámbito del método. Las importaciones globales redundantes emiten su aviso durante la compilación. Las propiedades estáticas comprueban su inicialización, sus asignaciones tipadas y sus referencias. array_walk modifica campos vivos de objetos y las trazas de generadores conservan la ubicación del foreach. Pasaron las 72 comprobaciones de frameworks y 2781 pruebas en Rust Release.
 
 ## Execution time / Tiempo de ejecución
 
@@ -22,48 +22,48 @@ La tabla muestra la mediana en milisegundos por proceso nuevo. Cada carga usa 48
 
 | CLI load / Carga | R105 | R106 | PHP 8.4.27 | R106 vs R105 | R106 vs PHP |
 |---|---:|---:|---:|---:|---:|
-| `control` | 2.018 | 2.006 | 5.802 | -0.60% | -65.42% |
-| `suma` | 6.122 | 6.332 | 7.389 | +3.43% | -14.30% |
-| `funcion` | 4.421 | 4.738 | 7.019 | +7.18% | -32.49% |
-| `propiedad` | 5.857 | 6.760 | 7.184 | +15.40% | -5.91% |
-| `array` | 6.593 | 6.706 | 7.058 | +1.70% | -4.99% |
-| `anidada` | 3.607 | 3.497 | 6.282 | -3.06% | -44.34% |
-| `compuesta` | 6.413 | 6.302 | 7.038 | -1.74% | -10.46% |
-| `referencia` | 3.530 | 3.687 | 6.801 | +4.45% | -45.78% |
-| `expresion_unidad` | 2.672 | 2.693 | 6.246 | +0.78% | -56.88% |
-| `metodo_unidad` | 5.062 | 5.099 | 6.489 | +0.75% | -21.41% |
-| `polimorfico` | 9.091 | 9.017 | 6.806 | -0.81% | +32.48% |
-| `clases` | 6.996 | 6.906 | 6.819 | -1.29% | +1.27% |
-| `alternancia` | 9.019 | 9.206 | 6.472 | +2.07% | +42.24% |
-| `inclusiones` | 9.636 | 9.725 | 9.576 | +0.92% | +1.55% |
-| `closure_directa` | 10.707 | 10.652 | 7.513 | -0.52% | +41.77% |
-| `packed_unidad` | 5.724 | 5.733 | 6.528 | +2.36% | -9.72% |
-| `mixed_unidad` | 5.939 | 6.673 | 6.495 | +12.35% | +1.99% |
+| `control` | 2.947 | 2.868 | 7.659 | -2.65% | -62.55% |
+| `suma` | 6.281 | 6.592 | 7.961 | +4.94% | -17.20% |
+| `funcion` | 5.328 | 5.298 | 8.970 | -0.57% | -40.94% |
+| `propiedad` | 5.556 | 5.842 | 8.111 | +5.15% | -27.97% |
+| `array` | 7.336 | 7.275 | 8.056 | -0.83% | -9.69% |
+| `anidada` | — | — | — | Inconclusive / Inconclusa | — |
+| `compuesta` | 6.668 | 6.673 | 7.321 | +0.07% | -8.86% |
+| `referencia` | 3.569 | 3.586 | 5.756 | +0.49% | -37.70% |
+| `expresion_unidad` | 2.822 | 2.811 | 5.493 | -0.39% | -48.82% |
+| `metodo_unidad` | 4.898 | 4.971 | 5.495 | +1.50% | -9.52% |
+| `polimorfico` | 8.594 | 8.803 | 5.920 | +2.43% | +48.70% |
+| `clases` | 6.240 | 6.345 | 5.532 | +1.69% | +14.69% |
+| `alternancia` | 8.838 | 8.871 | 6.267 | +0.37% | +41.56% |
+| `inclusiones` | 10.353 | 10.441 | 11.236 | +0.85% | -7.08% |
+| `closure_directa` | 10.009 | 10.115 | 6.155 | +1.05% | +64.34% |
+| `packed_unidad` | 5.292 | 5.186 | 5.720 | +1.12% | -7.87% |
+| `mixed_unidad` | 5.458 | 5.581 | 5.621 | +1.58% | -0.71% |
 
 ### 95th percentile / Percentil 95
 
 | CLI load / Carga | R105 (ms) | R106 (ms) | PHP 8.4.27 (ms) |
 |---|---:|---:|---:|
-| `control` | 3.319 | 3.372 | 7.823 |
-| `suma` | 7.131 | 7.187 | 9.281 |
-| `funcion` | 5.677 | 5.512 | 8.907 |
-| `propiedad` | 8.773 | 9.275 | 11.820 |
-| `array` | 7.567 | 7.842 | 8.675 |
-| `anidada` | 4.771 | 4.661 | 8.072 |
-| `compuesta` | 7.456 | 7.548 | 9.611 |
-| `referencia` | 4.815 | 4.746 | 9.500 |
-| `expresion_unidad` | 3.743 | 3.710 | 8.456 |
-| `metodo_unidad` | 6.087 | 6.109 | 8.707 |
-| `polimorfico` | 10.480 | 10.069 | 8.950 |
-| `clases` | 7.786 | 8.200 | 8.960 |
-| `alternancia` | 10.135 | 10.248 | 8.317 |
-| `inclusiones` | 11.188 | 10.979 | 12.302 |
-| `closure_directa` | 12.053 | 12.183 | 9.891 |
-| `packed_unidad` | 7.079 | 7.214 | 9.115 |
-| `mixed_unidad` | 7.095 | 7.885 | 8.895 |
+| `control` | 3.797 | 3.548 | 11.536 |
+| `suma` | 7.626 | 7.960 | 11.849 |
+| `funcion` | 6.459 | 6.805 | 13.700 |
+| `propiedad` | 6.612 | 7.856 | 11.121 |
+| `array` | 8.939 | 9.559 | 11.901 |
+| `anidada` | — | — | — |
+| `compuesta` | 7.587 | 7.795 | 8.485 |
+| `referencia` | 4.208 | 4.290 | 6.402 |
+| `expresion_unidad` | 3.543 | 3.476 | 6.348 |
+| `metodo_unidad` | 5.763 | 5.564 | 6.296 |
+| `polimorfico` | 9.357 | 9.545 | 6.909 |
+| `clases` | 6.758 | 7.141 | 6.213 |
+| `alternancia` | 11.351 | 11.456 | 8.068 |
+| `inclusiones` | 11.415 | 11.659 | 13.321 |
+| `closure_directa` | 11.389 | 11.795 | 8.795 |
+| `packed_unidad` | 6.124 | 6.080 | 6.615 |
+| `mixed_unidad` | 6.418 | 6.469 | 6.571 |
 
 In the lab, the benchmark evidence includes raw samples, A/A controls and peak RSS.
 
 La evidencia del laboratorio conserva muestras, controles A/A y picos de RSS.
 
-Release CLI SHA-256 / SHA-256 de la CLI Release `ca5d4f55b85ce4895abda5749dd36dc733e325d918ad16934ee2001c7ef0f0f2`.
+Release CLI SHA-256 / SHA-256 de la CLI Release `f1b03bc1847bfee67b04e9c76466407a79d29c17032969afa4f0882ae1144c0a`.
