@@ -4,6 +4,7 @@ use super::*;
 use crate::ReferenceId;
 mod input;
 mod legacy;
+mod object_storage;
 
 const NON_SERIALIZABLE: &[&str] = &[
     "Closure", "Generator", "WeakReference", "WeakMap", "Fiber", "SensitiveParameterValue",
@@ -106,7 +107,7 @@ impl Encoder {
             return self.number("r:", previous, b";");
         }
         let class = request.object_class(&V::Object(id))?;
-        if prohibited_serialized_class(&class).is_some() || class.starts_with("class@anonymous")
+        if prohibited_serialized_class(&class).is_some() || anonymous_classes::display(&class).is_some()
         {
             return request.native_exception(
                 "Exception",
@@ -152,6 +153,8 @@ impl Encoder {
                 );
             };
             fields
+        } else if class.eq_ignore_ascii_case("SplObjectStorage") {
+            object_storage::encode(request, id)?
         } else {
             let real = if request.lazy_serialize_skip(id) {
                 id

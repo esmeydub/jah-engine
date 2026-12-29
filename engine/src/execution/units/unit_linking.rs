@@ -9,14 +9,93 @@ struct Declaration {
     modifiers: Code,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Ancestors {
+    pub(super) base: String,
+    pub(super) interfaces: Vec<String>,
+}
+
+impl Ancestors {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.base.as_str())
+            .filter(|base| !base.is_empty())
+            .chain(self.interfaces.iter().map(String::as_str))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Classes {
     pending: Map<String, Declaration>,
+    composing: Map<String, Ancestors>,
     linked: HashSet<(usize, u32)>,
     linked_functions: HashSet<(usize, u32)>,
 }
 
 impl Request {
+    pub(super) fn composing_class(
+        &mut self, frame: &Frame, header: &Tokens, body: &T, modifiers: &Tokens,
+    ) -> R<()> {
+        let class = qualify(&frame.ctx.ns, at(header, 1)?.s());
+        if s(header, 1) == "_" { self.type_notice(&frame.ctx, &header[0])?; }
+        let key = class.to_ascii_lowercase();
+        if self.known(&class) || self.class_links.composing.contains_key(&key) {
+            return Err(format!("duplicate class {class}"));
+        }
+        let mut ancestors = Ancestors::default();
+        let implements = seek(header, "implements").unwrap_or(header.len());
+        if s(header, 2) == "extends" {
+            if implements <= 3 { return Err("missing parent".into()); }
+            for base in parts(&header[3..implements]) {
+                let base = frame.ctx.resolve(&spelling(base));
+                if s(header, 0) == "interface" {
+                    ancestors.interfaces.push(base);
+                } else {
+                    ancestors.base = base;
+                }
+            }
+        }
+        if implements < header.len() {
+            ancestors.interfaces.extend(parts(&header[implements + 1..])
+                .map(|item| frame.ctx.resolve(&spelling(item))));
+        }
+        self.class_links.composing.insert(key.clone(), ancestors.clone());
+        let result = (|| {
+            for ancestor in std::iter::once(&mut ancestors.base).chain(&mut ancestors.interfaces) {
+                if !ancestor.is_empty() {
+                    self.ensure(ancestor)?;
+                    if let Some(declared) = self.aliases.get(&ancestor.to_ascii_lowercase()) {
+                        ancestor.clone_from(declared);
+                    }
+                }
+            }
+            self.declare_linked_class(frame, header, body, modifiers, ancestors)
+        })();
+        self.class_links.composing.remove(&key);
+        result
+    }
+
+    pub(super) fn is_composing_class(&self, class: &str) -> bool {
+        !self.class_links.composing.is_empty()
+            && self.class_links.composing.contains_key(&class.to_ascii_lowercase())
+    }
+
+    pub(super) fn composing_subtype(&self, class: &str, expected: &str) -> bool {
+        if self.class_links.composing.is_empty() {
+            return false;
+        }
+        let mut queue = vec![class];
+        let mut visited = HashSet::new();
+        while let Some(class) = queue.pop() {
+            let key = class.to_ascii_lowercase();
+            if !visited.insert(key.clone()) { continue; }
+            if self.is_a(class, expected) { return true; }
+            if let Some(ancestors) = self.class_links.composing.get(&key) {
+                queue.extend(ancestors.names());
+            }
+        }
+        false
+    }
+
     pub(super) fn index_functions(&mut self, context: &Context, tokens: &Tokens) -> R<()> {
         let mut context = context.clone();
         let mut index = 0;

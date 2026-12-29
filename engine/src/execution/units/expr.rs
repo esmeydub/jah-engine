@@ -802,6 +802,7 @@ impl Request {
                 && self.lazy_type(id, &name).is_some_and(|kind| !kind.starts_with('?') && !kind.split('|').any(|kind| kind == "null" || kind == "mixed"))
             {
                 let display = class.split_once("\\0").map_or(class.as_str(), |(name, _)| name);
+                let display = anonymous_classes::display(&display).unwrap_or(&display);
                 return self.raise_error(format!("Cannot access uninitialized non-nullable property {display}::${name} by reference"));
             }
             if !self.visible(id, &name, f) {
@@ -1319,10 +1320,9 @@ impl Request {
             if s(t, params) == "(" {
                 decl.remove(1);
             }
+            let name = self.anonymous_class_name(f, &decl)?;
             let mut label = decl[0].clone();
-            label.spelling =
-                format!("class@anonymous\\0{}:{}", f.ctx.file.display(), t[class_start].pos).into();
-            let name = qualify(&f.ctx.ns, label.s());
+            label.spelling = format!("\\{name}").into();
             decl.insert(1, label);
             if !self.known(&name) {
                 self.declare(f, &decl, &t[n], &t[1..class_start])?;

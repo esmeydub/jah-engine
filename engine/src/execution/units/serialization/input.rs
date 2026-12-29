@@ -350,13 +350,16 @@ impl Decoder<'_> {
             request.validate_serialized_class(class)?;
             request.autoload(class)?;
         }
+        let object_storage = self.allowed.allows(class) && class.eq_ignore_ascii_case("SplObjectStorage");
         let complete = self.allowed.allows(class)
-            && (class.eq_ignore_ascii_case("stdClass")
+            && (object_storage || class.eq_ignore_ascii_case("stdClass")
                 || request
                     .classes
                     .get(&class.to_ascii_lowercase())
                     .is_some_and(|decl| decl.kind == "class" && !decl.is_abstract));
-        let name = if complete {
+        let name = if object_storage {
+            "SplObjectStorage"
+        } else if complete {
             class
         } else {
             "__PHP_Incomplete_Class"
@@ -378,7 +381,7 @@ impl Decoder<'_> {
         let mut arguments = request.array();
         for Entry { key, value: item, offset } in pairs {
             let value = self.value(request, item)?;
-            if hydrate.is_some() {
+            if object_storage || hydrate.is_some() {
                 arguments
                     .set(key, value)
                     .map_err(|_| "deserialize arguments")?;
@@ -405,7 +408,9 @@ impl Decoder<'_> {
                 }
             }
         }
-        if let Some(callback) = hydrate {
+        if object_storage {
+            request.hydrate_object_storage(id, arguments)?;
+        } else if let Some(callback) = hydrate {
             self.callbacks
                 .push((id, class.into(), callback, vec![V::Array(arguments)]));
         } else if complete {

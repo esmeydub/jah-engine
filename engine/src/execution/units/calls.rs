@@ -101,9 +101,14 @@ impl Request {
         }))
     }
     pub(super) fn declare(&mut self, f: &Frame, h: &Tokens, body: &T, modifier_tokens: &Tokens) -> R<()> {
+        self.composing_class(f, h, body, modifier_tokens)
+    }
+    pub(super) fn declare_linked_class(
+        &mut self, f: &Frame, h: &Tokens, body: &T, modifier_tokens: &Tokens,
+        ancestors: super::unit_linking::Ancestors,
+    ) -> R<()> {
         let t = body.body();
         let class = qualify(&f.ctx.ns, at(h, 1)?.s());
-        if s(h,1)=="_" { self.type_notice(&f.ctx,&h[0])?; }
         if self.known(&class) {
             return Err(format!("duplicate class {class}"));
         }
@@ -135,28 +140,8 @@ impl Request {
         if c.kind == "enum" {
             super::enums::declare_metadata(&mut c, (s(h, 2) == ":").then(|| s(h, 3)))?;
         }
-        let start = seek(h, "implements").unwrap_or(h.len());
-        if s(h, 2) == "extends" {
-            if start <= 3 {
-                return Err("missing parent".into());
-            }
-            for base in parts(&h[3..start]) {
-                let parent = f.ctx.resolve(&spelling(base));
-                self.ensure(&parent)?;
-                if c.kind == "interface" {
-                    c.interfaces.push(parent)
-                } else {
-                    c.base = parent
-                }
-            }
-        }
-        if start < h.len() {
-            for item in parts(&h[start + 1..]) {
-                let name = f.ctx.resolve(&spelling(item));
-                self.ensure(&name)?;
-                c.interfaces.push(name)
-            }
-        }
+        c.base = ancestors.base;
+        c.interfaces.extend(ancestors.interfaces);
         for interface in &c.interfaces {
             if let Some(base) = self.classes.get(&interface.to_ascii_lowercase()) {
                 for name in &base.constant_order {
@@ -464,14 +449,15 @@ impl Request {
             return Ok(());
         }
         let calls: Vec<_> = self.stack.iter().map(V::share).collect();
-        for cb in calls {
-            self.invoke(&cb, vec![text(name)?])?;
-            if self.known(name) {
-                break;
+        let result = (|| {
+            for callback in calls {
+                self.invoke(&callback, vec![text(name)?])?;
+                if self.known(name) { break; }
             }
-        }
+            Ok(())
+        })();
         self.autoloading.remove(&id);
-        Ok(())
+        result
     }
     pub(super) fn ensure(&mut self, name: &str) -> R<()> {
         if name.eq_ignore_ascii_case("PropertyHookType") {
@@ -479,6 +465,9 @@ impl Request {
         }
         if self.known(name) {
             return Ok(());
+        }
+        if self.is_composing_class(name) {
+            return self.raise_error(format!("Class \"{name}\" not found"));
         }
         if self.link_pending_class(name)? {
             return Ok(());

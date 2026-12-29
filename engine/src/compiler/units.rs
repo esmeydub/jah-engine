@@ -272,6 +272,7 @@ pub(crate) struct Prepared {
     pub globals: bool,
     pub comments: DocComments,
     pub block_ends: Rc<[(u32, u32)]>,
+    pub anonymous_classes: Rc<[u32]>,
 }
 
 // Every lookup follows a fresh budgeted read. No paths, scopes, return
@@ -361,9 +362,18 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
     const _: () = assert!(SOURCE_LIMIT * 8 <= u32::MAX as usize);
     let mut stack: Vec<(usize, u32, u8, usize)> = Vec::new();
     let mut block_ends = Vec::new();
+    let mut anonymous_classes = Vec::new();
     let empty = Code::default();
     let (mut scanned, mut line) = (0, 1u32);
     for (index,t) in tokens.iter().enumerate() {
+        if matches!(t.k, K::Name(word) if word.eq_ignore_ascii_case(b"class"))
+            && index.checked_sub(1).and_then(|previous| tokens.get(previous)).is_some_and(|previous| {
+                previous.k == K::Rs || matches!(previous.k, K::Name(word)
+                    if word.eq_ignore_ascii_case(b"new") || word.eq_ignore_ascii_case(b"readonly"))
+            })
+        {
+            anonymous_classes.push(t.pos as u32);
+        }
         let tail = source.get(t.pos..).ok_or("bad token location")?;
         let kind = if let K::Document(i) = t.k {
             prepared[i].kind()
@@ -538,6 +548,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
         globals,
         comments,
         block_ends: block_ends.into(),
+        anonymous_classes: anonymous_classes.into(),
     })
 }
 pub(crate) fn decode(s: &str, double: bool) -> Result<String, String> {

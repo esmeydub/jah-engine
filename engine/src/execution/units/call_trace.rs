@@ -47,12 +47,15 @@ struct Source {
     strict: bool,
     comments: crate::compiler::units::DocComments,
     block_ends: Rc<[(u32, u32)]>,
+    anonymous_classes: Rc<[u32]>,
+    first_anonymous: usize,
 }
 
 #[derive(Default)]
 pub(super) struct CallTrace {
     pub(super) site: Option<Site>,
     sources: Vec<Source>,
+    next_anonymous: usize,
     calls: Vec<Call>,
     pub(super) raised: Map<ObjectId, Raised>,
 }
@@ -72,13 +75,25 @@ impl CallTrace {
             strict: false,
             comments: Default::default(),
             block_ends: Default::default(),
+            anonymous_classes: Default::default(),
+            first_anonymous: 0,
         });
         source
     }
 
     pub(super) fn register_declarations(&mut self, source: usize, unit: &crate::compiler::units::Prepared) {
         self.sources[source].comments = unit.comments.clone();
-        self.sources[source].block_ends = unit.block_ends.clone();
+        let origin = &mut self.sources[source];
+        origin.block_ends = unit.block_ends.clone();
+        origin.anonymous_classes = unit.anonymous_classes.clone();
+        origin.first_anonymous = self.next_anonymous;
+        self.next_anonymous += origin.anonymous_classes.len();
+    }
+
+    pub(super) fn anonymous_index(&self, context: &Context, position: u32) -> Option<usize> {
+        let origin = self.sources.get(context.source?)?;
+        let index = origin.anonymous_classes.binary_search(&position).ok()?;
+        Some(origin.first_anonymous + index)
     }
 
     pub(super) fn line_at(&self, context: &Context, position: u32) -> Option<u32> {
@@ -178,6 +193,9 @@ impl CallTrace {
         if let Some(prefix) = context.function.strip_suffix("{closure}") {
             let line = context.declaration_line.unwrap_or(1);
             format!("{prefix}{{closure:{}:{line}}}", context.file.display())
+        } else if let Some(class) = anonymous_classes::display(&context.class) {
+            context.method.strip_prefix(&context.class)
+                .map_or_else(|| context.method.clone(), |method| format!("{class}{method}"))
         } else {
             context.method.clone()
         }

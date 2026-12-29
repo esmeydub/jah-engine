@@ -18,6 +18,7 @@ mod array_object;
 mod object_iterator;
 mod object_walk;
 mod array_cursor;
+mod anonymous_classes;
 mod locale_settings;
 mod ticks;
 mod string_natives;
@@ -147,7 +148,23 @@ fn seek(t: &Tokens, target: &'static str) -> Result<usize, MissingToken> {
         .ok_or(MissingToken(target))
 }
 fn parts(t: &Tokens) -> impl Iterator<Item = &Tokens> {
-    t.split(|u| u.s() == ",").filter(|p| !p.is_empty())
+    let mut pending_new = false;
+    let mut class_header = false;
+    t.split(move |token| {
+        let word = token.s();
+        if class_header {
+            class_header = word != "{";
+            return false;
+        }
+        if pending_new && word.eq_ignore_ascii_case("class") {
+            class_header = true;
+            pending_new = false;
+            return false;
+        }
+        pending_new = word.eq_ignore_ascii_case("new")
+            || (pending_new && (word == "[" || word.eq_ignore_ascii_case("readonly")));
+        word == ","
+    }).filter(|part| !part.is_empty())
 }
 fn spelling(t: &Tokens) -> String {
     t.iter().map(T::s).collect()
@@ -443,8 +460,8 @@ impl super::var_dump::RuntimeNames for Names<'_> {
         if name.eq_ignore_ascii_case("stdClass") {
             return Some("stdClass");
         }
-        if name.contains("class@anonymous\\0") {
-            return Some("class@anonymous");
+        if let Some(display) = anonymous_classes::display(name) {
+            return Some(display);
         }
         Some(
             self.1

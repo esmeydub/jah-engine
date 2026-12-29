@@ -207,7 +207,7 @@ fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class)
                         return true;
                     }
                 }
-                if request.is_a(current, required) {
+                if request.is_a(current, required) || request.composing_subtype(current, required) {
                     return true;
                 }
                 if !request.known(required) || !request.known(current) && !current.eq_ignore_ascii_case(&new.declared) {

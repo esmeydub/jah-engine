@@ -1404,7 +1404,10 @@ impl Request {
                 let resource = self.resource(value);
                 let is_stream = resource.is_some();
                 if name == "get_debug_type" {
-                    if is_stream { text(if resource.is_some_and(|(_,open)|open) {"resource (stream)"} else {"resource (closed)"}) } else { text(&self.value_type(value)?) }
+                    if is_stream { text(if resource.is_some_and(|(_,open)|open) {"resource (stream)"} else {"resource (closed)"}) } else {
+                        let name = self.value_type(value)?;
+                        text(anonymous_classes::display(&name).unwrap_or(&name))
+                    }
                 } else if let Some((_,open)) = resource {
                     text(if open {"resource"} else {"resource (closed)"})
                 } else {

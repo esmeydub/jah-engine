@@ -192,7 +192,8 @@ impl Request {
                         if ty.eq_ignore_ascii_case("iterable") {
                             "Traversable|array".into()
                         } else {
-                            self.scoped_type(scope, ty)
+                            let name = self.scoped_type(scope, ty);
+                            match anonymous_classes::display(&name) { Some(display) => display.to_owned(), None => name }
                         }
                     })
                     .collect::<Vec<_>>()
@@ -367,7 +368,8 @@ impl Request {
         let suffix = call.map_or(String::new(), |(file, line)| {
             format!(", called in {file} on line {line}")
         });
-        let name_for_error = self.call_trace.callable_label(scope);
+        let name_for_error = anonymous_classes::display(&scope.class)
+            .map_or_else(|| self.call_trace.callable_label(scope), str::to_owned);
         let parameter = if name.is_empty() { String::new() } else { format!(" ({name})") };
         self.parameter_error(scope,"TypeError",format!(
             "{name_for_error}(): Argument #{}{parameter} must be of type {expected}, {actual} given{suffix}",

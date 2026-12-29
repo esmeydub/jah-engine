@@ -23,7 +23,8 @@ impl Request {
         let class = self.object_class(&V::Object(object))?;
         let owner = self.reflected_property_owner(&class, field).ok_or("property owner")?;
         let (contract, scope) = self.declared_field_contract(object, field).ok_or("property contract")?;
-        let name = format!("{}::${field}", owner.declared);
+        let owner = anonymous_classes::display(&owner.declared).unwrap_or(&owner.declared);
+        let name = format!("{owner}::${field}");
         let contract = super::reflection_types::ReflectedType::for_contract(contract, scope).render();
         Ok((name, contract))
     }
