@@ -117,12 +117,12 @@ impl Request {
                     method.owner, method.name, declaration.declared,
                 ));
             }
-            if child.accepts_parameters(&base, declaration, &native) == Some(false) {
+            if child.accepts_parameters(self, &base, declaration, &native) == Some(false) {
                 return self.composition_error(context, line, format!(
                     "Declaration of {} must be compatible with {}", child.render(false), base.render(false),
                 ));
             }
-            if child.accepts_result(&base, declaration, &native) == Some(false)
+            if child.accepts_result(self, &base, declaration, &native) == Some(false)
                 && !super::super::reflection_attributes::attributes(&function.attributes, &function.ctx)
                     .any(|(name, _)| name.eq_ignore_ascii_case("ReturnTypeWillChange"))
             {

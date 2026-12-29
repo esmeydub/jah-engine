@@ -1458,13 +1458,17 @@ impl Request {
                     p.metadata().is_ok_and(|m| !m.permissions().readonly())
                 })))
             }
-            "file_exists" | "is_file" | "is_dir" => Ok(V::Bool(
-                self.path(f, &strarg(0)?).is_ok_and(|p| match name {
-                    "is_file" => p.is_file(),
-                    "is_dir" => p.is_dir(),
+            "file_exists" | "is_file" | "is_dir" => {
+                let path = strarg(0)?;
+                if let Some(value) = self.virtual_file_kind(f, &path, name)? {
+                    return Ok(value);
+                }
+                Ok(V::Bool(self.path(f, &path).is_ok_and(|path| match name {
+                    "is_file" => path.is_file(),
+                    "is_dir" => path.is_dir(),
                     _ => true,
-                }),
-            )),
+                })))
+            }
             "error_reporting" if args.len() <= 1 => {
                 let prev = self.settings.error_reporting;
                 if !args.is_empty() {
@@ -1494,7 +1498,11 @@ impl Request {
             // The CLI has no HTTP entity body. php://stdin is a separate stream.
             "file_get_contents" if args.len() == 1 && strarg(0)? == "php://input" => text(""),
             "file_get_contents" if args.len() == 1 => {
-                let path = match self.path(f, &strarg(0)?) {
+                let name = strarg(0)?;
+                if let Some(value) = self.virtual_file_contents(f, &name)? {
+                    return Ok(value);
+                }
+                let path = match self.path(f, &name) {
                     Err(e) if f.suppression > 0 && e == "module not found" => {
                         return Ok(V::Bool(false))
                     }
@@ -1651,10 +1659,32 @@ impl Request {
                 }
                 text(p.to_str().ok_or("path")?)
             }
+            "register_tick_function" => self.register_tick(&args),
+            "unregister_tick_function" => self.unregister_tick(get(0)?),
+            "strtok" => self.strtok(f, &args, line),
+            "similar_text" => self.similar_text(f, &args),
+            "setlocale" => super::locale_settings::select(&args),
+            "chr" if args.len() == 1 => {
+                Ok(V::Bytes(ByteString::from_bytes(&[int(0)? as u8], 1).map_err(|_| "chr output")?))
+            }
+            "current" | "pos" | "key" => self.read_array_cursor(name, get(0)?),
+            "next" | "prev" | "end" | "reset" | "array_push" => self.call_array_cursor(name, args),
+            "putenv" if args.len() == 1 => {
+                let assignment = strarg(0)?;
+                let (key, value) = assignment.split_once('=').map_or((assignment.as_str(), None), |(key, value)| (key, Some(value)));
+                if key.is_empty() || assignment.contains('\0') || self.environment.len() >= 512 && !self.environment.contains_key(key) {
+                    return Ok(V::Bool(false));
+                }
+                self.environment.insert(key.into(), value.map(str::to_owned));
+                Ok(V::Bool(true))
+            }
             "getenv" if args.len() == 1 => {
                 let key = strarg(0)?;
                 if key.is_empty() || key.contains(['=', '\0']) {
                     return Ok(V::Bool(false));
+                }
+                if let Some(override_value) = self.environment.get(&key) {
+                    return override_value.as_ref().map_or(Ok(V::Bool(false)), |value| text(value));
                 }
                 match std::env::var(&key) {
                     Ok(v) => text(&v),
@@ -1672,6 +1702,8 @@ impl Request {
                     self.debug_frames(flags, limit)
                 }
             }
+            "stream_wrapper_register" | "stream_wrapper_unregister" | "stream_get_wrappers"
+            | "set_include_path" | "get_include_path" => self.wrapper_builtin(f, name, &args, line),
             "serialize" | "unserialize" => self.serialization_builtin(f, name, &args, line),
             "json_encode" => self.json_encode(&args),
             "json_decode" => self.json_decode(f, &args, line),

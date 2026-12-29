@@ -280,6 +280,13 @@ impl Request {
         let clone = self.heap.shallow_clone(real).map_err(|_| "clone heap")?;
         let real_class = self.object_class(&V::Object(real))?;
         self.objects.insert(clone, real_class.clone());
+        self.inherit_cloned_property_references(clone)?;
+        if let Some(function) = self.closures.get(&real).cloned() {
+            self.closures.insert(clone, function);
+        }
+        if let Some(callback) = self.named_callbacks.get(&real).cloned() {
+            self.named_callbacks.insert(clone, callback);
+        }
         if let Some(time) = self.dates.get(&real).copied() {
             self.dates.insert(clone, time);
         }

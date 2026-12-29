@@ -17,6 +17,10 @@ use std::{
 mod array_object;
 mod object_iterator;
 mod object_walk;
+mod array_cursor;
+mod locale_settings;
+mod ticks;
+mod string_natives;
 mod value_export;
 mod coalesce_locations;
 mod array_sort;
@@ -60,6 +64,10 @@ mod json_decode;
 mod lazy_objects;
 mod native_arguments;
 mod native_functions;
+
+pub(crate) fn is_mutable_array_function(name: &[u8]) -> bool {
+    std::str::from_utf8(name).is_ok_and(array_cursor::mutable_array_builtin)
+}
 
 pub(crate) fn is_request_function(name: &[u8]) -> bool {
     std::str::from_utf8(name).is_ok_and(native_functions::contains)
@@ -109,6 +117,7 @@ mod dynamic_constants;
 mod unit_comparison;
 mod spl;
 mod streams;
+mod user_streams;
 mod static_links;
 mod tipos;
 mod tokens;
@@ -237,6 +246,7 @@ impl std::ops::DerefMut for Context {
 // Share only lexical metadata. Any rebinding detaches the frame's scope.
 #[derive(Clone, Default)]
 struct Scope {
+    ticks: usize,
     returns_ref: bool,
     declaration_line: Option<u32>,
     closing_line: Option<u32>,
@@ -496,6 +506,9 @@ struct Request {
     mode: ArrayMode,
     declared: Vars,
     globals: symbols::Symbols,
+    environment: Map<String, Option<String>>,
+    ticks: ticks::Dispatcher,
+    tokenizer: string_natives::Tokenizer,
     constants: Registry,
     resolving_constants: Vec<(String, String)>,
     resolving_field_defaults: Vec<(String, String)>,
@@ -519,6 +532,8 @@ struct Request {
     in_buffer: bool,
     status: Option<i64>,
     streams: Map<ObjectId, streams::Stream>,
+    user_wrappers: Map<String, String>,
+    include_path: String,
     next_stream: i64,
     handlers: Map<String, Vec<V>>,
     error_masks: Vec<i32>,
@@ -693,6 +708,9 @@ fn execute_request(
         mode,
         declared: Map::new(),
         globals: symbols::Symbols::default(),
+        environment: Map::new(),
+        ticks: ticks::Dispatcher::default(),
+        tokenizer: string_natives::Tokenizer::default(),
         constants: Registry::new(),
         resolving_constants: Vec::new(),
         resolving_field_defaults: Vec::new(),
@@ -714,6 +732,8 @@ fn execute_request(
         in_buffer: false,
         status: None,
         streams: Map::new(),
+        user_wrappers: Map::new(),
+        include_path: ".:".into(),
         next_stream: 5,
         handlers: Map::new(),
         error_masks: Vec::new(),
@@ -927,6 +947,7 @@ impl Request {
                 .chain(self.locals.values())
                 .chain(self.stack.iter())
                 .collect();
+            self.ticks.roots(&mut roots);
             roots.extend(self.thrown.iter());
             roots.extend(&self.active_fibers);
             let mut entries = vec![];
@@ -1134,6 +1155,10 @@ impl Request {
             return Err("unit load limit".into());
         }
         let data = self.read_sized(&path, info.len())?;
+        self.run_loaded_unit(f, path, data)
+    }
+
+    fn run_loaded_unit(&mut self, f: &mut Frame, path: Rc<PathBuf>, data: Vec<u8>) -> R<V> {
         let origin = self.call_trace.source(path.clone(), &data);
         let unit = self
             .units
@@ -1149,15 +1174,17 @@ impl Request {
             })),
         );
         let level = self.collect_at;
-        if self.depth == level + 1 && f.ctx.function.is_empty() && self.autoloading.is_empty() {
-            if unit.globals {
-                self.bind_imports(f, &unit.code)?;
+        let result = (|| {
+            if self.depth == level + 1 && f.ctx.function.is_empty() && self.autoloading.is_empty() {
+                if unit.globals {
+                    self.bind_imports(f, &unit.code)?;
+                }
+                self.collect_at = self.depth + 1;
             }
-            self.collect_at = self.depth + 1;
-        }
-        let result = self.validate_unit_initializers(&f.ctx, &unit.code)
-            .and_then(|()| self.index_functions(&f.ctx, &unit.code))
-            .and_then(|()| self.block(f, &unit.code));
+            self.validate_unit_initializers(&f.ctx, &unit.code)?;
+            self.index_functions(&f.ctx, &unit.code)?;
+            self.block(f, &unit.code)
+        })();
         self.collect_at = level;
         f.ctx = old;
         match result? {
@@ -1225,6 +1252,15 @@ impl Request {
                     *i += 1;
                     continue;
                 }
+                "declare" if s(a, 1) == "(" && ticks::directive(a[1].body()).is_some() => {
+                    let rate = ticks::directive(a[1].body()).ok_or("tick directive")??;
+                    let (flow, consumed) = self.run_tick_declare(f, rate, &a[2..])?;
+                    *i += consumed + 2;
+                    if matches!(flow, Flow::Next) {
+                        continue;
+                    }
+                    return Ok(flow);
+                }
                 "namespace"
                     if a.iter()
                         .find(|t| matches!(t.s(), "{" | ";"))
@@ -1268,6 +1304,7 @@ impl Request {
                             .map(|attributes| attributes.in_class(&class.declared));
                     }
                     *i += b + 1;
+                    self.tick_statement(f)?;
                     continue;
                 }
                 word if word.eq_ignore_ascii_case("function") && s(a, 1) != "(" => {
@@ -1285,6 +1322,7 @@ impl Request {
                         }
                     }
                     *i += b + 1;
+                    self.tick_statement(f)?;
                     continue;
                 }
                 "try" if s(a, 1) == "{" => {
@@ -1459,6 +1497,7 @@ impl Request {
                         }
                     }
                     *i += 3;
+                    self.tick_statement(f)?;
                     continue;
                 }
                 "do" if s(a,1)=="{" && s(a,2)=="while" && s(a,3)=="(" && s(a,4)==";" => {
@@ -1482,6 +1521,7 @@ impl Request {
                         return Ok(flow);
                     }
                     *i += end;
+                    self.tick_statement(f)?;
                     continue;
                 }
                 _ => {}
@@ -1564,6 +1604,9 @@ impl Request {
                 }
             }
             *i += n + 1;
+            if !matches!(s(stmt, 0), "namespace" | "use" | "declare") {
+                self.tick_statement(f)?;
+            }
         }
         Ok(Flow::Next)
     }

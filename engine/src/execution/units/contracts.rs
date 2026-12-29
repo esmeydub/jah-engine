@@ -242,7 +242,7 @@ impl Request {
                         );
                     }
                 }
-                if a.compatible(&b, c, base) == Some(false) {
+                if a.compatible(self, &b, c, base) == Some(false) {
                     let line = new.contract.as_ref().map_or(line, |p| p.line);
                     return self.composition_error(
                         ctx,

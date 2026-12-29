@@ -63,6 +63,8 @@ const INTERFACES: &[&str] = &[
     "Stringable",
     "JsonSerializable",
     "Serializable",
+    "SplObserver",
+    "SplSubject",
 ];
 
 pub(super) fn builtin_parents(name: &str) -> &'static [&'static str] {

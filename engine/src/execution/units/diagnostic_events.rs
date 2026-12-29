@@ -176,12 +176,25 @@ impl Request {
     }
 
     pub(super) fn include_file(&mut self, frame: &mut Frame, operation: &str, name: &str) -> R<V> {
+        if self.uses_user_include(name) {
+            let mut native = Context::default();
+            native.function = operation.into();
+            let argument = text(name)?;
+            self.call_trace.enter(&native, None, vec![argument].into())?;
+            let result = self.include_user_source(frame, operation, name);
+            self.call_trace.leave();
+            return result;
+        }
         let reason = match self.load(frame, name, operation.ends_with("_once")) {
             Err(error) if error == "module not found" => "No such file or directory",
             Err(error) if error == "module permission denied" => "Permission denied",
             result => return result,
         };
-        let path = ".:";
+        self.include_failure(frame, operation, name, reason)
+    }
+
+    pub(super) fn include_failure(&mut self, frame: &Frame, operation: &str, name: &str, reason: &str) -> R<V> {
+        let path = self.include_path.clone();
         self.unit_warning(
             frame,
             None,

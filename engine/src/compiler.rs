@@ -980,6 +980,8 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     let chained_call = php_diagnostics && original.windows(2).any(|pair|
         matches!((pair[0].k, pair[1].k), (K::Rp, K::Lp)))
         && original.iter().any(|token| matches!(token.k, K::Str(name, _) if execution::units::is_request_function(name)));
+    let pointer_callback = original.windows(2).any(|pair| matches!((pair[0].k, pair[1].k), (K::Var(_), K::Lp)))
+        && original.iter().any(|token| matches!(token.k, K::Str(name, _) if execution::units::is_mutable_array_function(name)));
     let mut halt=None;
     if linking && original.len()>=5 {
         let n=original.len()-5;
@@ -1298,7 +1300,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         && std::iter::once(p.code.as_slice())
             .chain(functions.iter().map(|function| function.code.as_slice()))
             .any(|code| code.iter().any(|instruction| matches!(instruction, I::PropertyAlias { .. } | I::PropertyBind { .. })));
-    let callback_dispatch = chained_call || p.callback_dispatch
+    let callback_dispatch = chained_call || pointer_callback || p.callback_dispatch
         && (functions.iter().any(|function| function.ref_mask != 0)
             || authority.method_visibility.iter().any(|&visibility| visibility != Visibility::Public)
             || strict_types

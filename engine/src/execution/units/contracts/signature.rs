@@ -1,5 +1,5 @@
 //! Parse only the closed signatures needed for a method comparison.
-use super::super::{parts, s, spelling, Class, Context, Function, Tokens};
+use super::super::{parts, s, spelling, Class, Context, Function, Request, Tokens};
 
 struct Param {
     ty: String,
@@ -133,7 +133,7 @@ fn atoms(ty: &str) -> impl Iterator<Item = &str> {
     let bare = ty.strip_prefix('?').unwrap_or(ty);
     bare.split('|').chain(ty.starts_with('?').then_some("null"))
 }
-fn subtype(child: &str, base: &str, new: &Class, old: &Class) -> Option<bool> {
+fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class) -> Option<bool> {
     if base.is_empty() || child == "never" || child == base {
         return Some(true);
     }
@@ -180,24 +180,45 @@ fn subtype(child: &str, base: &str, new: &Class, old: &Class) -> Option<bool> {
             return Some(false);
         }
     }
-    for a in atoms(child) {
-        if atoms(base).any(|b| {
-            a.eq_ignore_ascii_case(b)
-                || b == "mixed" && a != "void"
-                || b == "bool" && matches!(a, "true" | "false")
-                || b == "iterable" && a == "array"
-                || b == "object" && !simple(a)
-        }) {
-            continue;
+    for current in atoms(child) {
+        let mut unresolved = false;
+        let compatible = atoms(base).any(|required| {
+            if current.eq_ignore_ascii_case(required)
+                || required == "mixed" && current != "void"
+                || required == "bool" && matches!(current, "true" | "false")
+                || required == "iterable" && current == "array"
+                || required == "object" && !simple(current)
+            {
+                return true;
+            }
+            if current == "static" {
+                unresolved = true;
+                return false;
+            }
+            if !simple(current) && (!simple(required) || required == "iterable") {
+                let required = if required == "iterable" { "Traversable" } else { required };
+                let current = current.trim_start_matches('\\');
+                let required = required.trim_start_matches('\\');
+                if current.eq_ignore_ascii_case(&new.declared) {
+                    if new.base.eq_ignore_ascii_case(required)
+                        || !new.base.is_empty() && request.is_a(&new.base, required)
+                        || new.interfaces.iter().any(|interface| request.is_a(interface, required))
+                    {
+                        return true;
+                    }
+                }
+                if request.is_a(current, required) {
+                    return true;
+                }
+                if !request.known(required) || !request.known(current) && !current.eq_ignore_ascii_case(&new.declared) {
+                    unresolved = true;
+                }
+            }
+            false
+        });
+        if !compatible {
+            return if unresolved { None } else { Some(false) };
         }
-        if !simple(a) && atoms(base).any(|b| !simple(b))
-            || a == "static"
-            || a.contains('\\')
-            || base.contains('\\')
-        {
-            return None;
-        }
-        return Some(false);
     }
     Some(true)
 }
@@ -252,13 +273,13 @@ impl<'a> Signature<'a> {
             result: normalize(&proto.result),
         })
     }
-    pub(super) fn compatible(&self, base: &Self, new: &Class, old: &Class) -> Option<bool> {
-        if !self.accepts_parameters(base, new, old)? {
+    pub(super) fn compatible(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
+        if !self.accepts_parameters(request, base, new, old)? {
             return Some(false);
         }
-        self.accepts_result(base, new, old)
+        self.accepts_result(request, base, new, old)
     }
-    pub(super) fn accepts_parameters(&self, base: &Self, new: &Class, old: &Class) -> Option<bool> {
+    pub(super) fn accepts_parameters(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
         let required = |p: &[Param]| {
             p.iter()
                 .rposition(|v| v.default.is_none() && !v.rest)
@@ -284,14 +305,14 @@ impl<'a> Signature<'a> {
             let Some(c) = self.params.get(i).or(rest) else {
                 return Some(false);
             };
-            if p.by_ref != c.by_ref || !subtype(&p.ty, &c.ty, new, old)? {
+            if p.by_ref != c.by_ref || !subtype(request, &p.ty, &c.ty, new, old)? {
                 return Some(false);
             }
         }
         Some(true)
     }
-    pub(super) fn accepts_result(&self, base: &Self, new: &Class, old: &Class) -> Option<bool> {
-        subtype(&self.result, &base.result, new, old)
+    pub(super) fn accepts_result(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
+        subtype(request, &self.result, &base.result, new, old)
     }
     pub(super) fn native(
         class: &'a str, name: &'a str, result: &str, params: &[(&str, &str, Option<&str>)],

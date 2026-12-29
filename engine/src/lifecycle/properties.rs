@@ -109,18 +109,16 @@ impl Heap {
         copy.try_reserve_exact(fields.len())
             .map_err(|_| HeapError::Allocation)?;
         for (key, value) in fields {
-            // Shared reference cells need link accounting on insertion.
-            if matches!(value, Value::Reference(_)) {
-                return Err(HeapError::WrongKind);
-            }
             copy.push((key.share(), value.share()));
         }
-        self.insert(Node::Object {
+        let (links, total) = self.prepare_property_clone(&copy)?;
+        let clone = self.insert(Node::Object {
             class: *class,
             fields: copy,
             unset_declared: *unset_declared,
-        })
-        .map(ObjectId)
+        })?;
+        self.commit_property_links(links, total)?;
+        Ok(ObjectId(clone))
     }
     /// Dynamic binary property names; no class hooks or typed property rules yet.
     pub fn set_property(

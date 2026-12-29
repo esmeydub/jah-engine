@@ -40,6 +40,20 @@ impl Request {
         self.note_reference(cell, Owner::Object { object, field: field.into() });
     }
 
+    pub(super) fn inherit_cloned_property_references(&mut self, clone: ObjectId) -> R<()> {
+        let (_, fields) = self.heap.comparison_fields(clone).map_err(|_| "cloned property slots")?;
+        self.work = self.work.checked_sub(fields.len()).ok_or("cloned property reference work")?;
+        let references: Vec<_> = fields.iter().filter_map(|(name, value)| match value {
+            V::Reference(cell) => Some((name.share(), *cell)),
+            _ => None,
+        }).collect();
+        for (field, cell) in references {
+            let field = std::str::from_utf8(field.as_bytes()).map_err(|_| "cloned field name")?;
+            self.note_property_reference(clone, field, cell);
+        }
+        Ok(())
+    }
+
     pub(super) fn note_static_reference(&mut self, class: &str, field: &str, cell: ReferenceId) {
         if self.static_contract(class, field).is_some() {
             self.note_reference(cell, Owner::Static { class: class.into(), field: field.into() });

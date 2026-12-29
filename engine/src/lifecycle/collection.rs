@@ -174,7 +174,7 @@ impl Heap {
     }
     fn sweep(&mut self, marked: Vec<bool>, visited: usize) -> Result<Collection, HeapError> {
         let (changes, total, visited) = self.prepare_property_release(&marked, visited)?;
-        self.commit_property_release(changes, total)?;
+        self.commit_property_links(changes, total)?;
         let mut result = Collection {
             objects: 0,
             references: 0,

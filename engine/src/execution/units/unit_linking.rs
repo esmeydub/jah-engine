@@ -57,6 +57,23 @@ impl Request {
                 index += end + 1;
                 continue;
             }
+            if keyword == "declare" && s(tail, 1) == "(" {
+                if let Some(rate) = super::ticks::directive(tail[1].body()) {
+                    let rate = rate?;
+                    if s(tail, 2) == ";" {
+                        context.ticks = rate;
+                        index += 3;
+                        continue;
+                    }
+                    if s(tail, 2) == "{" {
+                        let mut lexical = context.clone();
+                        lexical.ticks = rate;
+                        self.index_functions(&lexical, tail[2].body())?;
+                        index += 3;
+                        continue;
+                    }
+                }
+            }
             if keyword.eq_ignore_ascii_case("function") {
                 let lexical_name = s(tail, 1 + usize::from(s(tail, 1) == "&"));
                 if control::label(lexical_name) {

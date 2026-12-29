@@ -87,6 +87,24 @@ impl Heap {
         self.direct_property_links = property_total;
         Ok(())
     }
+    /// Count the aliases added by the copied property table before allocating
+    /// the clone. The source links stay unchanged if allocation fails.
+    pub(super) fn prepare_property_clone(&self, fields: &[(crate::ByteString, Value)]) -> Result<(HashMap<ReferenceId, DirectReferenceLinks>, usize), HeapError> {
+        let mut changes = HashMap::new();
+        let mut total = self.direct_property_links;
+        for (_, value) in fields {
+            let Some(id) = binding(value) else { continue };
+            if !changes.contains_key(&id) {
+                changes.try_reserve(1).map_err(|_| HeapError::Allocation)?;
+                changes.insert(id, self.direct_reference_links(id)?);
+            }
+            let links = changes.get_mut(&id).ok_or(HeapError::WrongKind)?;
+            links.properties = links.properties.checked_add(1).ok_or(HeapError::Limit)?;
+            total = total.checked_add(1).ok_or(HeapError::Limit)?;
+        }
+        Ok((changes, total))
+    }
+
     /// Preflight removals from doomed objects before retiring *any* cell.
     /// Retained, even unreachable objects keep their links until sweep commits.
     /// No extra scan when there are no direct property bindings.
@@ -116,7 +134,7 @@ impl Heap {
         work = work.checked_add(changes.len()).filter(|n| *n <= self.limits.work).ok_or(HeapError::WorkLimit)?;
         Ok((changes, total, work))
     }
-    pub(super) fn commit_property_release(&mut self, changes: HashMap<ReferenceId, DirectReferenceLinks>, total: usize) -> Result<(), HeapError> {
+    pub(super) fn commit_property_links(&mut self, changes: HashMap<ReferenceId, DirectReferenceLinks>, total: usize) -> Result<(), HeapError> {
         for (id, links) in changes { self.set_direct_links(id, links)?; }
         self.direct_property_links = total;
         Ok(())

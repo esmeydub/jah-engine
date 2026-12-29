@@ -1,7 +1,7 @@
 //! Per-frame positions. Mutations move all active loops over a local array.
 use super::super::{diagnostics, sequence, Sequence};
-use super::{bytes, control, generators, key, s, seek, string, values, yes, Flow, Frame, Request, Tokens, OUTPUT_LIMIT, R, T, V};
-use crate::{ini::Settings, ObjectId};
+use super::{control, generators, key, s, seek, values, yes, Flow, Frame, Request, Tokens, OUTPUT_LIMIT, R, T, V};
+use crate::ini::Settings;
 
 #[derive(Default)]
 pub(super) struct Positions(Vec<(String, usize)>);
@@ -122,22 +122,16 @@ impl Request {
         let target = seek(destination, "=>").map_or(destination, |index| &destination[index + 1..]);
         let by_reference = s(target, 0) == "&" || super::destructuring::references(target);
         if let V::Object(object) = &value {
-            if self.has_iteration_hooks(*object) {
-                let class = self.object_class(&value)?;
-                if !self.is_a(&class, "Traversable") {
-                    return self.property_cursor(frame, *object, by_reference)
-                        .map(|cursor| generators::Cursor::Properties(Box::new(cursor)));
-                }
+            let class = self.object_class(&value)?;
+            if !self.is_a(&class, "Traversable") {
+                return self.property_cursor(frame, *object, by_reference)
+                    .map(|cursor| generators::Cursor::Properties(Box::new(cursor)));
             }
         }
         if !by_reference {
             return self.cursor(value, false);
         }
         if let V::Object(id) = value {
-            let class = self.object_class(&V::Object(id))?;
-            if !self.is_a(&class, "Traversable") {
-                return self.foreach_object_fields(frame, id);
-            }
             let mut cursor = self.cursor(V::Object(id), false)?;
             if let generators::Cursor::Object(V::Object(id), _, _, reference) = &mut cursor {
                 let class = self.object_class(&V::Object(*id))?;
@@ -174,29 +168,6 @@ impl Request {
             self.assign(frame, source, bound.share())?;
         }
         self.cursor(bound, false)
-    }
-
-    fn foreach_object_fields(&mut self, frame: &Frame, object: ObjectId) -> R<generators::Cursor> {
-        let object = self.initialize_lazy(object)?;
-        let class = self.object_class(&V::Object(object))?;
-        let snapshot = self.mangled_object_vars(frame, object, false)?;
-        let mut entries = Vec::new();
-        for (key, _) in values(&snapshot)? {
-            let field = string(&key)?;
-            if self.reflected_property_owner(&class, &field)
-                .is_some_and(|owner| owner.hook_contract.readonly.contains(&field))
-            {
-                return self.raise_error(format!("Cannot acquire reference to readonly property {class}::${field}"));
-            }
-            if let Some(value) = self.check_field_reference(frame, &class, object, &field)? {
-                entries.push((key, value));
-                continue;
-            }
-            let cell = self.heap.reference_property_at(object, &bytes(&field)?, None).map_err(|_| "foreach property reference")?;
-            self.note_property_reference(object, &field, cell);
-            entries.push((key, V::Reference(cell)));
-        }
-        Ok(generators::Cursor::Array(entries.into_iter()))
     }
 
     fn live_loop(

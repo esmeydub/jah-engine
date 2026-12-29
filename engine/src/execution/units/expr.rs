@@ -1612,7 +1612,11 @@ impl Request {
                             V::Object(id)
                         }
                     }
-                    "end" | "reset" | "array_shift" | "array_pop" | "array_unshift"
+                    word if array_cursor::mutable_array_builtin(word) && self.function_at(&f.ctx, short).is_none() => {
+                        let args = self.mutable_array_arguments(f, arg)?;
+                        self.call_array_cursor(short, args.values)?
+                    }
+                    "array_shift" | "array_pop" | "array_unshift"
                     | "array_splice" => {
                         let target = parts(arg).next().ok_or("array argument")?;
                         if !s(target, 0).starts_with('$')
@@ -1643,6 +1647,9 @@ impl Request {
                             f.live.sequence(s(target, 0), op, &args)?;
                         }
                         value
+                    }
+                    "similar_text" if self.function_at(&f.ctx, short).is_none() => {
+                        self.similar_text_arguments(f, arg)?
                     }
                     "sscanf" => {
                         let p: Vec<_> = parts(arg).collect();
@@ -1894,6 +1901,13 @@ impl Request {
                 }
             } else {
                 match short {
+                    "LC_CTYPE" => V::Int(0),
+                    "LC_NUMERIC" => V::Int(1),
+                    "LC_TIME" => V::Int(2),
+                    "LC_COLLATE" => V::Int(3),
+                    "LC_MONETARY" => V::Int(4),
+                    "LC_MESSAGES" => V::Int(5),
+                    "LC_ALL" => V::Int(6),
                     "SORT_REGULAR" => V::Int(0),
                     "SORT_NUMERIC" => V::Int(1),
                     "SORT_STRING" => V::Int(2),
@@ -2035,7 +2049,11 @@ impl Request {
                             self.method_arguments(f, &v, "__invoke", t[i].body(), None)?
                         } else {
                             let function = self.callback_function(&v)?;
-                            self.arguments_for(f, t[i].body(), function.as_deref())?
+                            if function.is_none() && self.is_mutable_array_callable(&v) {
+                                self.mutable_array_arguments(f, t[i].body())?
+                            } else {
+                                self.arguments_for(f, t[i].body(), function.as_deref())?
+                            }
                         };
                         v = self.invoke_bound(&v, args, capture)?;
                     }

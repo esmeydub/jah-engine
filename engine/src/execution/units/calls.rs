@@ -432,9 +432,6 @@ impl Request {
             }
             i += n + 1;
         }
-        self.check_hooks(&env.ctx, &mut c, &h[0])?;
-        self.check_composition(&env.ctx,&mut c,composition,&h[0])?;
-        self.check_legacy_serializable(&env.ctx, &c, &h[0])?;
         if c.kind != "trait"
             && (c.methods.contains_key("__tostring") || c.signatures.contains_key("__tostring"))
             && !c.interfaces.iter().any(|name| self.is_a(name, "Stringable"))
@@ -442,6 +439,9 @@ impl Request {
         {
             c.interfaces.push("Stringable".into());
         }
+        self.check_hooks(&env.ctx, &mut c, &h[0])?;
+        self.check_composition(&env.ctx,&mut c,composition,&h[0])?;
+        self.check_legacy_serializable(&env.ctx, &c, &h[0])?;
         let name = c.declared.clone();
         let kind = c.kind.clone();
         if self.classes.insert(id, c).is_some() {
