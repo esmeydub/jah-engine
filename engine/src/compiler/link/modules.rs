@@ -491,6 +491,13 @@ pub(super) fn overload<'a>(ts: Vec<Token<'a>>, php_diagnostics: bool) -> Result<
         ts.windows(2)
             .any(|w| w[0].k == Function && word(w[1].k, id))
     };
+    // Asymmetric visibility requires the runtime scope and the unset bit.
+    if php_diagnostics && (has(b"__set") || has(b"__unset"))
+        && !has(b"__call") && !has(b"__toString") && !has(b"offsetGet")
+        && ts.windows(4).any(|w| matches!(w[0].k, Public|Protected|Private)
+            && w[1].k==Lp && word(w[2].k,b"set") && w[3].k==Rp) {
+        return Ok(ts);
+    }
     // The original pass composes string conversion and __call with property reads.
     if php_diagnostics && ts.iter().any(|t| t.k == Member) && (has(b"__get") || has(b"__isset")) && ![b"__set".as_slice(),b"__call",b"__toString",b"__unset",b"offsetGet"].iter().any(|name| has(name)) {
         return Ok(ts);

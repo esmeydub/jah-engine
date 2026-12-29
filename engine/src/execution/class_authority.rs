@@ -250,7 +250,7 @@ pub(super) fn write_error(source: super::trace::Source<'_>,field:Field,scope:Opt
     if set.permits(owner,scope,ancestors){return Ok(None)}
     let name=source.layout.classes.get(field.owner).ok_or(Error::InvalidProgram)?.as_bytes();
     let caller=scope.and_then(|s|source.layout.classes.get(s)).map_or(b"global scope".as_slice(),ByteString::as_bytes);
-    Ok(Some(ByteString::from_slices(&[b"Cannot ",operation,b" ",set.label(),b"(set) property ",name,b"::$",member,
+    Ok(Some(ByteString::from_slices(&[b"Cannot ",operation,b" ",set.label(),if field.readonly {b"(set) readonly property ".as_slice()}else{b"(set) property "},name,b"::$",member,
         if scope.is_some(){b" from scope "}else{b" from "},caller],limit,limit)?))
 }
 

@@ -88,7 +88,7 @@ impl Heap {
         Ok(self.scan_reference_topology(external, max_work)?.report)
     }
     fn scan_reference_topology<'a>(&'a self, external: &[&'a Value], max_work: usize) -> Result<Scan<'a>, HeapError> {
-        let budget = max_work.min(self.work_limit);
+        let budget = max_work.min(self.limits.work);
         let mut remaining = budget;
         let mut roots = HashSet::new();
         let mut tables = HashSet::new();
@@ -182,7 +182,7 @@ impl Heap {
                 entries.push((i, action));
             }
         }
-        Ok(Some(ReferenceCopyPreview { entries, work_used: max_work.min(self.work_limit) - scan.remaining }))
+        Ok(Some(ReferenceCopyPreview { entries, work_used: max_work.min(self.limits.work) - scan.remaining }))
     }
 }
 

@@ -21,6 +21,7 @@ pub(crate) struct Site {
 /// Compiler-owned lexical identity for closures and their diagnostics.
 #[derive(Debug)]
 pub(crate) struct ClosureIdentity {
+    pub(crate) source_offset: usize,
     pub(crate) root: Option<ByteString>,
     pub(crate) lines: Vec<u32>,
     pub(crate) lexical_class: Option<usize>,
@@ -179,19 +180,35 @@ impl Text {
 }
 
 fn write_closure_name(text: &mut Text, identity: &ClosureIdentity, source: Source<'_>, stack: bool) -> Result<(), Error> {
-    if let Some(class) = identity.lexical_class {
-        let owner = source.layout.classes.get(class).ok_or(Error::InvalidProgram)?;
-        text.bytes(owner.as_bytes())?;
+    let owner = identity.lexical_class.map(|class| {
+        source.layout.classes.get(class).map(ByteString::as_bytes).ok_or(Error::InvalidProgram)
+    }).transpose()?;
+    write_closure_name_parts(text, identity, source.file, owner, stack)
+}
+
+fn write_closure_name_parts(
+    text: &mut Text, identity: &ClosureIdentity, file: &[u8], owner: Option<&[u8]>, stack: bool,
+) -> Result<(), Error> {
+    if let Some(owner) = owner {
+        text.bytes(owner)?;
         text.bytes(if stack && identity.bound_this { b"->" } else { b"::" })?;
     }
     for _ in &identity.lines { text.bytes(b"{closure:")?; }
-    text.bytes(identity.root.as_ref().map_or(source.file, ByteString::as_bytes))?;
+    text.bytes(identity.root.as_ref().map_or(file, ByteString::as_bytes))?;
     for line in &identity.lines {
         text.bytes(b":")?;
         text.number(i64::from(*line))?;
         text.bytes(b"}")?;
     }
     Ok(())
+}
+
+pub(crate) fn generator_closure_label(
+    identity: &ClosureIdentity, file: &[u8], owner: Option<&[u8]>, limit: usize,
+) -> Result<ByteString, Error> {
+    let mut text = Text::new(TRACE_LIMIT.min(limit));
+    write_closure_name_parts(&mut text, identity, file, owner, false)?;
+    Ok(ByteString::from_bytes(&text.bytes, limit)?)
 }
 
 pub(super) fn closure_name(body: &Body, source: Source<'_>, limit: usize, work: &mut usize) -> Result<Option<ByteString>, Error> {
@@ -228,6 +245,10 @@ pub(super) fn capture_with_options(
         }
     }
     let limit = TRACE_LIMIT.min(*remaining);
+    let show_arguments = match print {
+        Some((ignore, _)) => !ignore,
+        None => !source.settings.is_some_and(crate::ini::Settings::ignores_exception_arguments),
+    };
     if stack.is_empty() && builtin.is_none() {
         // Keep both limits even though the root frame needs no owned bytes.
         crate::memory::checked_end(0, MAIN_FRAME.len(), limit)?;
@@ -240,9 +261,11 @@ pub(super) fn capture_with_options(
         text.frame(index, source.file, line)?;
         text.bytes(name)?;
         text.bytes(b"(")?;
-        for (position, argument) in args.iter().enumerate() {
-            if position != 0 { text.bytes(b", ")?; }
-            text.argument(argument, source.layout, heap)?;
+        if show_arguments {
+            for (position, argument) in args.iter().enumerate() {
+                if position != 0 { text.bytes(b", ")?; }
+                text.argument(argument, source.layout, heap)?;
+            }
         }
         text.bytes(b")\n")?;
         index += 1;
@@ -277,7 +300,7 @@ pub(super) fn capture_with_options(
             text.bytes(source.layout.display_name(body))?;
         }
         text.bytes(b"(")?;
-        if !print.is_some_and(|(ignore,_)|ignore){
+        if show_arguments {
         let first = usize::from(body.class.is_some() && !body.is_static);
         let fixed = body.params.checked_sub(first + usize::from(body.variadic)).ok_or(Error::InvalidProgram)?;
         // RequestCall reuses a fixed buffer across callbacks. Only its live

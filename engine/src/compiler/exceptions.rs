@@ -178,3 +178,18 @@ impl Parser<'_> {
         Ok(if namespaced { CatchTypes::default() } else { CatchTypes::for_class(name) })
     }
 }
+
+// Dynamic callback argument binding currently raises PHP throwables in the
+// request interpreter. Keep active handlers available before dispatch.
+pub(super) fn protects_array_callback(code: &[I]) -> bool {
+    let mut protected_end = 0;
+    for (pc, instruction) in code.iter().enumerate() {
+        match instruction {
+            I::TryRegion { protected_end: end, .. } => protected_end = protected_end.max(*end),
+            I::FinallyRegion { entry, .. } => protected_end = protected_end.max(*entry),
+            I::DynamicArrayCall { .. } if pc < protected_end => return true,
+            _ => {}
+        }
+    }
+    false
+}

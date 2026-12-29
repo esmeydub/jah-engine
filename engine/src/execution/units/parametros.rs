@@ -13,7 +13,10 @@ pub(super) struct Slot {
     pub name: Option<usize>,
     pub default: Option<Range<usize>>,
     pub variadic: bool,
+    pub widen_float: bool,
     pub promoted: bool,
+    pub attributes: Range<usize>,
+    pub contract: Option<super::call_types::Contract>,
     // Method binding and array_walk inspect any ampersand in R81.
     // Function binding requires one immediately before a variable.
     pub ampersand: bool,
@@ -49,8 +52,10 @@ impl Parameters {
                 .split(|t| t.s() == ",")
                 .filter_map(|param| {
                     let base = start;
+                    start = base + param.len() + 1;
+                    let hooked = param.last().is_some_and(|token| token.s() == "{");
+                    let param = &param[..param.len() - usize::from(hooked)];
                     let end = base + param.len();
-                    start = end + 1;
                     if param.is_empty() {
                         return None;
                     }
@@ -58,7 +63,10 @@ impl Parameters {
                         name: None,
                         default: None,
                         variadic: false,
-                        promoted: false,
+                        widen_float: false,
+                        promoted: hooked,
+                        contract: None,
+                        attributes: base..base + param.iter().take_while(|token| token.s() == "[").count(),
                         ampersand: false,
                         by_reference: false,
                     };
@@ -72,12 +80,26 @@ impl Parameters {
                             "=" if slot.default.is_none() => slot.default = Some(base + i + 1..end),
                             name if name.starts_with('$') => {
                                 slot.name.get_or_insert(base + i);
-                                slot.by_reference |= i > 0 && param[i - 1].s() == "&";
+                                let marker = i.saturating_sub(usize::from(i > 0 && param[i - 1].s() == "..."));
+                                slot.by_reference |= marker > 0 && param[marker - 1].s() == "&";
                             }
                             _ => {}
                         }
                     }
                     // A malformed name must fail only when its position is reached.
+                    if slot.default.is_some() {
+                        if let Some(index)=slot.name {
+                            slot.widen_float=super::declarations::float_only(&param[..index-base]);
+                        }
+                    }
+                    if let Some(index) = slot.name {
+                        let mut end = index - base;
+                        end -= usize::from(slot.variadic);
+                        end -= usize::from(slot.by_reference);
+                        let implicit_null = param.get(index - base + 2..)
+                            .is_some_and(|tokens| matches!(tokens, [token] if token.s().eq_ignore_ascii_case("null")));
+                        slot.contract = super::call_types::Contract::read(&param[..end], implicit_null);
+                    }
                     Some(slot)
                 })
                 .collect()

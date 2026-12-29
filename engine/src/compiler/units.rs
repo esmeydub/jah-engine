@@ -11,6 +11,7 @@ pub(crate) type Code = Rc<[Item]>;
 // static and share uncommon text across copies of methods and closures.
 #[derive(Clone, Debug)]
 pub(crate) enum Spelling {
+    Located(&'static str,u32),
     Round(Code),
     Square(Code),
     Brace(Code),
@@ -70,6 +71,7 @@ impl Spelling {
     }
     fn as_str(&self) -> &str {
         match self {
+            Self::Located(word,_) => word,
             Self::Round(_) => "(",
             Self::Square(_) => "[",
             Self::Brace(_) => "{",
@@ -90,11 +92,67 @@ impl From<String> for Spelling {
         Self::Text(s.into())
     }
 }
+/// Cache a syntax-only hint for the longest expression beginning at this
+/// token. One fixed-size word preserves the compact prepared token layout.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ExpressionPlan {
+    length: u16,
+    facts: u16,
+}
+
+impl ExpressionPlan {
+    const OPERATOR_READY: u16 = 1 << 15;
+    const YIELD_READY: u16 = 1 << 14;
+    const HAS_YIELD: u16 = 1 << 13;
+    const OPERATOR_INDEX: u16 = Self::HAS_YIELD - 1;
+
+    pub fn operator(self, length: usize) -> Option<Option<usize>> {
+        (usize::from(self.length) == length && self.facts & Self::OPERATOR_READY != 0)
+            .then(|| usize::from(self.facts & Self::OPERATOR_INDEX).checked_sub(1))
+    }
+
+    pub fn with_operator(mut self, length: usize, index: Option<usize>) -> Self {
+        let index = index.map_or(0, |index| index + 1);
+        if index > usize::from(Self::OPERATOR_INDEX) || !self.select(length) {
+            return self;
+        }
+        self.facts |= Self::OPERATOR_READY | index as u16;
+        self
+    }
+
+    pub fn yields(self, length: usize) -> Option<bool> {
+        (usize::from(self.length) == length && self.facts & Self::YIELD_READY != 0)
+            .then_some(self.facts & Self::HAS_YIELD != 0)
+    }
+
+    pub fn with_yield(mut self, length: usize, yields: bool) -> Self {
+        if self.select(length) {
+            self.facts |= Self::YIELD_READY;
+            if yields {
+                self.facts |= Self::HAS_YIELD;
+            }
+        }
+        self
+    }
+
+    fn select(&mut self, length: usize) -> bool {
+        let Ok(length) = u16::try_from(length) else { return false };
+        if length < self.length {
+            return false;
+        }
+        if length > self.length {
+            self.length = length;
+            self.facts = 0;
+        }
+        true
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Item {
     pub spelling: Spelling,
     pub pos: u32,
-    pub plan: Cell<(u16, u16)>,
+    pub plan: Cell<ExpressionPlan>,
 }
 impl Clone for Item {
     fn clone(&self) -> Self {
@@ -122,10 +180,9 @@ impl Item {
     pub fn body_code(&self) -> Code {
         self.children().cloned().unwrap_or_default()
     }
-    pub fn as_list(&mut self) {
-        self.spelling = Spelling::Square(self.body_code());
+    pub fn source_line(&self) -> Option<u32> {
+        if let Spelling::Located(_,line) = self.spelling { Some(line) } else { None }
     }
-
     pub fn s(&self) -> &str {
         self.spelling.as_str()
     }
@@ -138,8 +195,7 @@ impl Item {
     }
 }
 
-// Reuse the operator already recognized by the lexer. The interpreter
-// historically consumes the base operator for a subset of compound updates.
+// Preserve both the operator and its assignment form in the unit token.
 fn punctuation(kind: K<'_>, tail: &[u8]) -> Result<Spelling, String> {
     use super::Op;
     let symbol = match kind {
@@ -162,18 +218,25 @@ fn punctuation(kind: K<'_>, tail: &[u8]) -> Result<Spelling, String> {
         K::Ellipsis => "...",
         K::Inc => "++",
         K::Dec => "--",
-        K::ShiftLeft | K::Update(Op::ShiftLeft) => "<<",
-        K::ShiftRight | K::Update(Op::ShiftRight) => ">>",
-        K::Pow | K::Update(Op::Pow) => "**",
+        K::ShiftLeft => "<<",
+        K::Update(Op::ShiftLeft) => "<<=",
+        K::ShiftRight => ">>",
+        K::Update(Op::ShiftRight) => ">>=",
+        K::Pow => "**",
+        K::Update(Op::Pow) => "**=",
         K::Update(Op::Add) => "+=",
         K::Update(Op::Sub) => "-=",
         K::Update(Op::Mul) => "*=",
         K::Update(Op::Div) => "/=",
         K::Update(Op::Concat) => ".=",
-        K::Amp | K::Update(Op::BitAnd) => "&",
-        K::BitOr | K::Update(Op::BitOr) => "|",
-        K::BitXor | K::Update(Op::BitXor) => "^",
-        K::Mod | K::Update(Op::Mod) => "%",
+        K::Amp => "&",
+        K::Update(Op::BitAnd) => "&=",
+        K::BitOr => "|",
+        K::Update(Op::BitOr) => "|=",
+        K::BitXor => "^",
+        K::Update(Op::BitXor) => "^=",
+        K::Mod => "%",
+        K::Update(Op::Mod) => "%=",
         K::Silence => "@",
         K::Comma => ",",
         K::Question => "?",
@@ -184,7 +247,7 @@ fn punctuation(kind: K<'_>, tail: &[u8]) -> Result<Spelling, String> {
         K::Mul => "*",
         K::Div => "/",
         K::Dot => ".",
-        K::Less | K::Echo => "<",
+        K::Less => "<", K::Echo=>"echo",
         K::Greater => ">",
         K::Not => "!",
         K::BitNot => "~",
@@ -198,10 +261,14 @@ fn binary(raw: &[u8], literal: LiteralKind, pos: usize) -> Result<Spelling, Stri
     Ok(Spelling::Binary(Rc::from(decoded.as_bytes())))
 }
 
+pub(crate) type DocComments = Rc<[(u32, Rc<[u8]>)]>;
+
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub code: Code,
     pub globals: bool,
+    pub comments: DocComments,
+    pub block_ends: Rc<[(u32, u32)]>,
 }
 
 // Every lookup follows a fresh budgeted read. No paths, scopes, return
@@ -255,12 +322,20 @@ impl Units {
 }
 
 pub(crate) fn scan(source: &[u8]) -> Result<Code, String> {
-    Ok(prepare(source, None)?.code)
+    Ok(scan_prepared(source)?.code)
+}
+
+pub(crate) fn scan_prepared(source: &[u8]) -> Result<Prepared, String> {
+    prepare(source, None)
 }
 
 fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String> {
-    let (tokens, docs) = lex_units::<true>(source, true, true)
+    let mut comments = Vec::new();
+    let (tokens, docs) = lex_units::<true>(source, true, true, &mut comments)
         .map_err(|e| format!("byte {} {}", e.offset, e.message))?;
+    let comments = comments.into_iter().filter_map(|(index, start, end)|
+        tokens.get(index).map(|token| (token.pos as u32, Rc::from(&source[start..end])))
+    ).collect();
     // Avoid pinning large comments or payloads for just a few names.
     let owner = owner.filter(|_| source.len() <= tokens.len().saturating_mul(12));
     let span = |text: &Rc<String>, start: usize, len: usize| -> Result<Spelling, String> {
@@ -281,9 +356,11 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
     // The unit lexer rejects sources over eight times SOURCE_LIMIT. This
     // leaves room for a local plan without increasing the token's footprint.
     const _: () = assert!(SOURCE_LIMIT * 8 <= u32::MAX as usize);
-    let mut stack: Vec<(usize, u32, u8)> = Vec::new();
+    let mut stack: Vec<(usize, u32, u8, usize)> = Vec::new();
+    let mut block_ends = Vec::new();
     let empty = Code::default();
-    for t in tokens {
+    let (mut scanned, mut line) = (0, 1u32);
+    for (index,t) in tokens.iter().enumerate() {
         let tail = source.get(t.pos..).ok_or("bad token location")?;
         let kind = if let K::Document(i) = t.k {
             prepared[i].kind()
@@ -300,13 +377,20 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                     K::Ls => b']',
                     _ => b'}',
                 };
-                stack.push((active.len(), t.pos as u32, end));
+                let block = block_ends.len();
+                if end == b'}' {
+                    block_ends.push((t.pos as u32, 0));
+                }
+                stack.push((active.len(), t.pos as u32, end, block));
                 continue;
             }
             K::Rp | K::Rs | K::Rb => {
-                let (offset, pos, end) = stack.pop().ok_or("unmatched close")?;
+                let (offset, pos, end, block) = stack.pop().ok_or("unmatched close")?;
                 if tail.first() != Some(&end) {
                     return Err("unbalanced unit".into());
+                }
+                if end == b'}' {
+                    block_ends[block].1 = t.pos as u32;
                 }
                 let body = if offset == active.len() {
                     empty.clone()
@@ -379,6 +463,44 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                     .into()
             }
             K::Num(n) if n.contains(&b'_') => String::from_utf8_lossy(n).replace('_', "").into(),
+            K::Name(n) if n.eq_ignore_ascii_case(b"abstract") && tokens.get(index+1).is_some_and(|next|matches!(next.k,K::Name(name) if name.eq_ignore_ascii_case(b"class"))) => "abstract".into(),
+            K::Name(n) if n!=b"class" && n.eq_ignore_ascii_case(b"class") && tokens.get(index+1).is_some_and(|next|matches!(next.k,K::Name(_))) => "class".into(),
+            K::Name(n @ (b"foreach"|b"yield"|b"return"|b"eval"|b"function"|b"enum"|b"trait"|b"class"|b"interface"|b"bindTo"|b"bindto"|b"bind"|b"call"|b"call_user_func"|b"call_user_func_array"|b"unserialize")) => {
+                // Incremental source locations, including lone CR and CRLF.
+                for i in scanned..t.pos {
+                    if source[i] == b'\n' || (source[i] == b'\r' && source.get(i+1) != Some(&b'\n')) {
+                        line += 1;
+                    }
+                }
+                scanned = t.pos;
+                // Eval filenames use the first expression line, including a
+                // document literal's content offset. Do not advance the cursor.
+                let location=if n==b"eval" {
+                    let arg=tokens.get(index+2);
+                    let end=arg.map_or(t.pos,|a|a.pos);
+                    let extra=(t.pos..end).filter(|&i|source[i]==b'\n'||source[i]==b'\r'&&source.get(i+1)!=Some(&b'\n')).count() as u32;
+                    line+extra+u32::from(arg.is_some_and(|a|matches!(a.k,K::Document(_))))
+                }else{line};
+                let word = match n {
+                    b"foreach" => "foreach",
+                    b"yield" => "yield",
+                    b"eval" => "eval",
+                    b"function" => "function",
+                    b"enum" => "enum",
+                    b"trait" => "trait",
+                    b"class" => "class",
+                    b"interface" => "interface",
+                    b"bindTo" => "bindTo",
+                    b"bindto" => "bindto",
+                    b"bind" => "bind",
+                    b"call" => "call",
+                    b"call_user_func" => "call_user_func",
+                    b"call_user_func_array" => "call_user_func_array",
+                    b"unserialize" => "unserialize",
+                    _ => "return",
+                };
+                Spelling::Located(word, location)
+            }
             K::Name(n) | K::Num(n) => {
                 globals |= n == b"global";
                 if let Some(text) = owner {
@@ -388,8 +510,12 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                 }
             }
             K::Var(v) => {
-                // Preserve how the unit parser splits a leading double dollar.
-                let size = if v.starts_with(b"$") { 1 } else { v.len() + 1 };
+                if tail.starts_with(b"${") {
+                    let name=std::str::from_utf8(v).map_err(|_| "encoding")?;
+                    active.push(Item {spelling:Spelling::text(&format!("${name}")), pos:t.pos as u32,plan:Cell::default()});
+                    continue;
+                }
+                let size = v.len()+1;
                 if let Some(text) = owner {
                     span(text, t.pos, size)?
                 } else {
@@ -410,6 +536,8 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
     Ok(Prepared {
         code: active.into(),
         globals,
+        comments,
+        block_ends: block_ends.into(),
     })
 }
 pub(crate) fn decode(s: &str, double: bool) -> Result<String, String> {

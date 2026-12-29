@@ -1,73 +1,10 @@
 use super::*;
 impl Request {
-    fn accessors(decl: &mut Class, ctx: &Context, name: &str, mut code: &Tokens) -> R<bool> {
-        let mut backed = false;
-        if code.is_empty() {
-            return Err("missing hooks".into());
-        }
-        while !code.is_empty() {
-            let setter = match s(code, 0) {
-                "set" => true,
-                "get" => false,
-                _ => return Err("unsupported property hook".into()),
-            };
-            code = &code[1..];
-            let mut parameter = "$value".to_owned();
-            if setter && s(code, 0) == "(" {
-                parameter = code[0]
-                    .body()
-                    .iter()
-                    .map(T::s)
-                    .find(|n| n.starts_with('$'))
-                    .ok_or("hook parameter")?
-                    .to_owned();
-                code = &code[1..];
-            }
-            let short = s(code, 0) == "=>";
-            let body = if short {
-                let end = seek(code, ";")?;
-                let body: Code = Rc::from(&code[1..end]);
-                code = &code[end + 1..];
-                body
-            } else if s(code, 0) == "{" {
-                let body = code[0].body_code();
-                code = &code[1..];
-                body
-            } else {
-                return Err("hook body".into());
-            };
-            fn references(t: &Tokens, name: &str) -> bool {
-                t.windows(3)
-                    .any(|w| s(w, 0) == "$this" && s(w, 1) == "->" && s(w, 2) == name)
-                    || t.iter().any(|v| references(v.body(), name))
-            }
-            backed |= setter && short || references(&body, name);
-            let mut ctx = ctx.clone();
-            ctx.property = name.to_string();
-            ctx.function = format!("${}::{}", name, if setter { "set" } else { "get" });
-            ctx.method = format!("{}::{}", ctx.class, ctx.function);
-            if decl
-                .hooks
-                .insert(
-                    (name.into(), setter),
-                    Rc::new(Accessor {
-                        ctx,
-                        body: Body::new(body),
-                        short,
-                        parameter,
-                    }),
-                )
-                .is_some()
-            {
-                return Err("duplicate hook".into());
-            }
-        }
-        Ok(backed)
-    }
-    pub(super) fn function(&self, f: &Frame, t: &Tokens, closure: bool) -> R<Rc<Function>> {
+    pub(super) fn function(&mut self, f: &Frame, t: &Tokens, closure: bool) -> R<Rc<Function>> {
         let left = seek(t, "(")?;
         let body = seek(t, "{").or_else(|_| seek(t, ";"))?;
         let mut captures = Vars::new();
+        let mut capture_order = Vec::new();
         if left >= body {
             return Err("invalid function signature".into());
         }
@@ -76,35 +13,55 @@ impl Request {
                 for param in parts(at(t, i + 1)?.body()) {
                     if param.len() == 2 && s(param, 0) == "&" {
                         let n = s(param, 1);
-                        captures.insert(n.into(), lookup(&f.vars, n));
+                        captures.insert(n.into(), f.vars.snapshot(n));
+                        capture_order.push(n.into());
                         continue;
                     }
                     if param.len() != 1 {
                         return Err("reference capture".into());
                     }
                     let n = s(param, 0);
+                    capture_order.push(n.into());
                     captures.insert(
                         n.into(),
                         self.heap
-                            .dereference(&lookup(&f.vars, n))
+                            .dereference(&f.vars.snapshot(n))
                             .map_err(|_| "closure capture")?
                             .share(),
                     );
                 }
             }
-            if s(t, 0) != "static" {
+            if !t[..left].iter().any(|token|token.s()=="static") {
                 if let Some(v) = f.vars.get("$this") {
                     captures.insert("$this".into(), v.share());
                 }
             }
         }
-        let visibility = t[..left]
-            .iter()
-            .map(T::s)
-            .find(|n| matches!(*n, "private" | "protected"))
-            .unwrap_or("public")
-            .into();
+        let mut attributes = Vec::new();
+        let mut visibility = None;
+        for token in &t[..left] {
+            match token.s() {
+                "[" => attributes.push(token.clone()),
+                v @ ("private" | "protected") if visibility.is_none() => visibility = Some(v),
+                _ => {}
+            }
+        }
+        let visibility = visibility.unwrap_or("public").into();
         let mut ctx = f.ctx.clone();
+        ctx.declaration_line = t[..left].iter().find(|t| t.s() == "function").and_then(T::source_line);
+        ctx.closing_line = self.call_trace.block_end(&f.ctx, t[body].pos).or(ctx.declaration_line);
+        ctx.doc_comment = t[..left].iter().filter_map(|token| self.call_trace.doc_comment(&f.ctx, token.pos)).last();
+        ctx.static_function = t[..left].iter().any(|token| token.s() == "static");
+        ctx.method_closure = false;
+        ctx.function_closure = false;
+        ctx.returns_ref = t[..left].windows(2).any(|pair| pair[0].s()=="function" && pair[1].s()=="&");
+        if closure {
+            ctx.property.clear();
+            ctx.closure_container = super::closure_debug::lexical_owner(&f.ctx);
+        } else {
+            ctx.closure_container.clear();
+        }
+        ctx.capture_order = capture_order;
         let label = if closure {
             "{closure}"
         } else {
@@ -120,46 +77,63 @@ impl Request {
         } else {
             format!("{}::{label}", ctx.class)
         };
+        self.validate_parent_hook_scope(&ctx, t[body].body(), None)?;
+        if !closure {
+            self.signature_notices(&ctx,&t[..left],t[left].body(),label)?;
+        }
+        ctx.deprecated = deprecation::declaration(&attributes,&ctx);
+        let result_contract = call_types::ResultContract::read(&t[left + 1..body]);
+        if let Some(contract @ (call_types::ResultContract::Void | call_types::ResultContract::Never)) = &result_contract {
+            if let Some((line, message)) = call_types::invalid_return(contract, t[body].body()) {
+                self.composition_error(&ctx, line, message.into())?;
+            }
+        }
         Ok(Rc::new(Function {
+            contract: super::contracts::Prototype::read(t, left, body, closure || ctx.class.is_empty() || !ctx.ns.is_empty()),
             ctx,
-            attributes: t[..left]
-                .iter()
-                .filter(|v| v.s() == "[")
-                .cloned()
-                .collect::<Vec<_>>()
-                .into(),
+            attributes: attributes.into(),
             typed: seek(&t[left + 1..body], ":").is_ok(),
+            result_contract: result_contract.map(Rc::new),
             params: t[left].body_code().into(),
             body: Body::new(t[body].body_code()),
             captures,
             visibility,
         }))
     }
-    pub(super) fn declare(&mut self, f: &Frame, h: &Tokens, t: &Tokens) -> R<()> {
+    pub(super) fn declare(&mut self, f: &Frame, h: &Tokens, body: &T, modifier_tokens: &Tokens) -> R<()> {
+        let t = body.body();
         let class = qualify(&f.ctx.ns, at(h, 1)?.s());
+        if s(h,1)=="_" { self.type_notice(&f.ctx,&h[0])?; }
         if self.known(&class) {
             return Err(format!("duplicate class {class}"));
         }
         let id = class.to_ascii_lowercase();
+        let mut composition=super::contracts::Composition::default();
         if self.classes.contains_key(&id) {
             return Err(format!("duplicate class {class}"));
         }
         let mut c = Class {
             kind: s(h, 0).into(),
             declared: class.clone(),
+            is_abstract: seek(modifier_tokens, "abstract").is_ok(),
+            readonly_class: seek(modifier_tokens, "readonly").is_ok(),
+            allow_dynamic: property_access::allows_dynamic(modifier_tokens,&f.ctx),
+            origin: h[0].source_line().zip(self.call_trace.block_end(&f.ctx, body.pos))
+                .map(|(start, end)| (f.ctx.file.clone(), start, end)),
+            doc_comment: modifier_tokens.iter().chain(h.first()).filter_map(|token|
+                self.call_trace.doc_comment(&f.ctx, token.pos)).last(),
             ..Default::default()
         };
         let mut env = Frame {
             ctx: f.ctx.clone(),
             ..Default::default()
         };
+        env.ctx.method.clear();
+        env.ctx.function.clear();
         env.ctx.class = class.clone();
         env.ctx.called = class;
         if c.kind == "enum" {
-            c.interfaces.push("UnitEnum".into());
-            if s(h, 2) == ":" {
-                c.interfaces.push("BackedEnum".into())
-            }
+            super::enums::declare_metadata(&mut c, (s(h, 2) == ":").then(|| s(h, 3)))?;
         }
         let start = seek(h, "implements").unwrap_or(h.len());
         if s(h, 2) == "extends" {
@@ -185,10 +159,14 @@ impl Request {
         }
         for interface in &c.interfaces {
             if let Some(base) = self.classes.get(&interface.to_ascii_lowercase()) {
-                for (name, value) in &base.constants {
+                for name in &base.constant_order {
+                    let value = &base.constants[name];
                     env.declared_constants.insert(name.clone(), value.share());
-                    c.constants.insert(name.clone(), value.share());
+                    if c.constants.insert(name.clone(), value.share()).is_none() {
+                        c.constant_order.push(name.clone());
+                    }
                 }
+                c.typed_constants.extend(base.typed_constants.clone());
             }
         }
         let mut declared_methods = HashSet::new();
@@ -204,8 +182,14 @@ impl Request {
                 .position(|v| matches!(v.s(), ";" | "{"))
                 .ok_or("unterminated class member")?;
             let member = &a[..n];
-            if c.kind == "enum" && s(member, 0) == "case" {
-                let name = at(member, 1)?.s();
+            let attributes_end = member.iter().take_while(|token| token.s() == "[").count();
+            let case_tokens = &member[attributes_end..];
+            if c.kind == "enum" && s(case_tokens, 0) == "case" {
+                let name = at(case_tokens, 1)?.s();
+                if let Some(attrs) = super::reflection_attributes::Declaration::read(&member[..attributes_end], &env.ctx) {
+                    c.constant_attributes.insert(name.into(), attrs);
+                }
+                let member = case_tokens;
                 let mut fields = vec![("name", text(name)?)];
                 if s(h, 2) == ":" {
                     if s(member, 2) != "=" {
@@ -224,6 +208,7 @@ impl Request {
                 }
                 let case = V::Object(self.reflect(&c.declared, &fields)?);
                 c.cases.push(name.into());
+                c.constant_order.push(name.into());
                 env.declared_constants.insert(name.into(), case.share());
                 if c.constants.insert(name.into(), case).is_some() {
                     return Err("duplicate case".into());
@@ -231,26 +216,14 @@ impl Request {
             } else if let Ok(j) = seek(&member[..seek(member, "=").unwrap_or(n)], "function") {
                 let name =
                     s(member, j + 1 + usize::from(s(member, j + 1) == "&")).to_ascii_lowercase();
+                if !c.method_order.contains(&name) {
+                    c.method_order.push(name.clone());
+                }
                 if a[n].s() == "{" {
                     let fun = self.function(&env, &a[..=n], false)?;
+                    composition.methods.push(name.clone());
                     if name == "__construct" {
-                        for arg in parts(&fun.params) {
-                            if let Some(vis) = arg
-                                .iter()
-                                .map(T::s)
-                                .find(|v| matches!(*v, "public" | "protected" | "private"))
-                            {
-                                let key = arg
-                                    .iter()
-                                    .find_map(|v| v.s().strip_prefix('$'))
-                                    .ok_or("promotion")?;
-                                if c.fields.insert(key.into(), V::Null).is_some() {
-                                    return Err("duplicate promoted property".into());
-                                }
-                                c.field_order.push(key.into());
-                                c.visibility.insert(key.into(), vis.into());
-                            }
-                        }
+                        self.declare_promoted_properties(&mut c, &env.ctx, &fun.params)?;
                     }
                     if !declared_methods.insert(name.clone()) {
                         return Err("duplicate method".into());
@@ -264,21 +237,29 @@ impl Request {
                 for name in parts(&member[1..]) {
                     let name = env.ctx.resolve(&spelling(name));
                     self.ensure(&name)?;
+                    composition.traits.push(name.to_ascii_lowercase());
                     let base = self
                         .classes
                         .get(&name.to_ascii_lowercase())
                         .ok_or("trait")?;
-                    for (key, fun) in &base.methods {
+                    for key in &base.method_order {
+                        let Some(fun) = base.methods.get(key) else { continue };
                         if declared_methods.contains(key) {
                             continue;
+                        }
+                        if !c.method_order.contains(key) {
+                            c.method_order.push(key.clone());
                         }
                         let mut ctx = fun.ctx.clone();
                         ctx.class = env.ctx.class.clone();
                         ctx.called = ctx.class.clone();
+                        composition.methods.push(key.clone());
                         let bound = Function {
+                            contract: fun.contract.clone(),
                             ctx,
                             attributes: fun.attributes.clone(),
                             typed: fun.typed,
+                            result_contract: fun.result_contract.clone(),
                             params: fun.params.clone(),
                             body: fun.body.clone(),
                             captures: Vars::new(),
@@ -288,6 +269,7 @@ impl Request {
                             return Err(format!("unresolved trait conflict {key}"));
                         }
                     }
+                    c.hook_contract.import_trait(&base.hook_contract, &env.ctx.class);
                     for ((key, write), a) in &base.hooks {
                         let mut ctx = a.ctx.clone();
                         ctx.class = env.ctx.class.clone();
@@ -296,14 +278,27 @@ impl Request {
                             (key.clone(), *write),
                             Rc::new(Accessor {
                                 ctx,
+                                attributes: a.attributes.clone(),
                                 body: a.body.clone(),
                                 parameter: a.parameter.clone(),
                                 short: a.short,
                             }),
                         );
                     }
-                    for (k, v) in &base.constants {
-                        c.constants.insert(k.clone(), v.share());
+                    c.constant_attributes.extend(base.constant_attributes.clone());
+                    for (name, comment) in &base.member_comments {
+                        c.member_comments.entry(name.clone()).or_insert_with(|| comment.clone());
+                    }
+                    for k in &base.constant_order {
+                        let v = &base.constants[k];
+                        if !c.modifiers.contains_key(k) {
+                            if c.constants.insert(k.clone(), v.share()).is_none() {
+                                c.constant_order.push(k.clone());
+                            }
+                            if let Some(item) = base.typed_constants.get(k) {
+                                c.typed_constants.insert(k.clone(), item.clone());
+                            }
+                        }
                         env.declared_constants.insert(k.clone(), v.share());
                     }
                     for k in &base.static_order {
@@ -314,6 +309,12 @@ impl Request {
                     for (k, v) in &base.visibility {
                         c.visibility.insert(k.clone(), v.clone());
                     }
+                    c.property_attributes.extend(base.property_attributes.clone());
+                    c.set_visibility.extend(base.set_visibility.clone());
+                    c.property_order.extend(base.property_order.iter().cloned());
+                    c.field_types.extend(base.field_types.clone());
+                    c.field_contracts.extend(base.field_contracts.clone());
+                    c.no_field_default.extend(base.no_field_default.iter().cloned());
                     for k in &base.field_order {
                         let v = &base.fields[k];
                         c.fields.insert(k.clone(), v.share());
@@ -326,27 +327,55 @@ impl Request {
             } else {
                 let head = &member[..seek(member, "=").unwrap_or(n)];
                 let member_end = n;
+                let doc_comment = head.iter().filter_map(|token|
+                    self.call_trace.doc_comment(&env.ctx, token.pos)).last();
                 for member in parts(member) {
                     let n = member.len();
                     let eq = seek(member, "=").unwrap_or(n);
-                    let value = if eq < n {
-                        self.eval(&mut env, &member[eq + 1..])?
-                    } else {
-                        V::Null
-                    };
                     let name = at(member, eq.checked_sub(1).ok_or("field")?)?.s();
+                    let value = match seek(head, "const") {
+                        Ok(index) if index + 2 < head.len() => {
+                            if eq == n { return Err("missing typed class constant initializer".into()); }
+                            self.typed_constant_value(
+                                &mut env, &mut c, name, &head[index + 1..head.len() - 1], &member[eq + 1..]
+                            )?
+                        }
+                        _ if eq < n => self.eval(&mut env, &member[eq + 1..])?,
+                        _ => V::Null,
+                    };
+                    if let Some(comment) = &doc_comment {
+                        c.member_comments.insert(name.to_owned(), comment.clone());
+                    } else {
+                        c.member_comments.remove(name);
+                    }
                     if seek(head, "const").is_ok() {
-                        env.declared_constants.insert(name.into(), value.share());
-                        c.constants.insert(name.into(), value);
+                        c.modifiers.insert(name.into(),super::contracts::Modifiers::read(head));
+                        c.constant_attributes.remove(name);
+                        if let Some(attrs) = super::reflection_attributes::Declaration::read(head, &env.ctx) {
+                            c.constant_attributes.insert(name.into(), attrs);
+                        }
+                        if !matches!(value, V::Undefined) {
+                            env.declared_constants.insert(name.into(), value.share());
+                        }
+                        if c.constants.insert(name.into(), value).is_none() {
+                            c.constant_order.push(name.into());
+                        }
                     } else if let Some(k) = name.strip_prefix('$') {
-                        let vis = head
-                            .iter()
-                            .map(T::s)
-                            .find(|v| matches!(*v, "private" | "protected"))
-                            .unwrap_or("public");
+                        let vis = property_access::read_visibility(head).unwrap_or("public");
+                        if let Some(setter) = property_access::explicit_setter(head) {
+                            c.set_visibility.insert(k.into(), setter);
+                        }
                         c.visibility.insert(k.into(), vis.into());
+                        c.property_order.push(k.into());
+                        c.property_attributes.remove(k);
+                        if let Some(attrs) = super::reflection_attributes::Declaration::read(head, &env.ctx) {
+                            c.property_attributes.insert(k.into(), attrs);
+                        }
+                        if c.readonly_class || seek(head, "readonly").is_ok() {
+                            c.hook_contract.readonly.insert(k.into());
+                        }
                         if a[member_end].s() == "{"
-                            && !Self::accessors(&mut c, &env.ctx, k, a[member_end].body())?
+                            && !self.declare_hooks(&mut c, &env.ctx, k, a[member_end].body(), eq < n)?
                         {
                             continue;
                         }
@@ -355,8 +384,10 @@ impl Request {
                             &mut c.statics
                         } else {
                             c.field_order.push(k.into());
+                            super::declarations::record_field_type(&mut c, &env.ctx, head, k, eq < n);
                             &mut c.fields
                         };
+                        let value=super::declarations::default_value(head,value);
                         if fields.insert(k.into(), value).is_some() {
                             return Err("duplicate field".into());
                         }
@@ -367,9 +398,22 @@ impl Request {
             }
             i += n + 1;
         }
+        self.check_hooks(&env.ctx, &mut c, &h[0])?;
+        self.check_composition(&env.ctx,&mut c,composition,&h[0])?;
+        self.check_legacy_serializable(&env.ctx, &c, &h[0])?;
+        if c.kind != "trait"
+            && (c.methods.contains_key("__tostring") || c.signatures.contains_key("__tostring"))
+            && !c.interfaces.iter().any(|name| self.is_a(name, "Stringable"))
+            && (c.base.is_empty() || !self.is_a(&c.base, "Stringable"))
+        {
+            c.interfaces.push("Stringable".into());
+        }
+        let name = c.declared.clone();
+        let kind = c.kind.clone();
         if self.classes.insert(id, c).is_some() {
             return Err("recursive class declaration".into());
         }
+        self.declared_types.push((name, kind));
         Ok(())
     }
     pub(super) fn known(&self, name: &str) -> bool {
@@ -378,54 +422,7 @@ impl Request {
     fn known_id(&self, id: &str) -> bool {
         self.aliases.contains_key(id)
             || self.classes.contains_key(id)
-            || matches!(
-                id,
-                "closure"
-                    | "reflectionfunction"
-                    | "reflectionproperty"
-                    | "reflectionclass"
-                    | "reflectionmethod"
-                    | "reflectionparameter"
-                    | "reflectionnamedtype"
-                    | "reflectionattribute"
-                    | "locale"
-                    | "datetime"
-                    | "datetimeimmutable"
-                    | "datetimeinterface"
-                    | "datetimezone"
-                    | "dateperiod"
-                    | "dateinterval"
-                    | "unitenum"
-                    | "backedenum"
-                    | "weakreference"
-                    | "stdclass"
-                    | "exception"
-                    | "runtimeexception"
-                    | "logicexception"
-                    | "error"
-                    | "invalidargumentexception"
-                    | "throwable"
-                    | "weakmap"
-                    | "splobjectstorage"
-                    | "splfixedarray"
-                    | "arrayaccess"
-                    | "filteriterator"
-                    | "recursiveiterator"
-                    | "recursivedirectoryiterator"
-                    | "recursiveiteratoriterator"
-                    | "iteratoriterator"
-                    | "splfileinfo"
-                    | "outeriterator"
-                    | "generator"
-                    | "arrayiterator"
-                    | "emptyiterator"
-                    | "iteratoraggregate"
-                    | "countable"
-                    | "stringable"
-                    | "traversable"
-                    | "jsonserializable"
-                    | "iterator"
-            )
+            || super::introspection::builtin_class_kind(id).is_some()
     }
     pub(super) fn autoload(&mut self, name: &str) -> R<()> {
         let id = name.to_ascii_lowercase();
@@ -443,12 +440,18 @@ impl Request {
         Ok(())
     }
     pub(super) fn ensure(&mut self, name: &str) -> R<()> {
+        if name.eq_ignore_ascii_case("PropertyHookType") {
+            return self.ensure_property_hook_enum();
+        }
         if self.known(name) {
+            return Ok(());
+        }
+        if self.link_pending_class(name)? {
             return Ok(());
         }
         self.autoload(name)?;
         if !self.known(name) {
-            return Err(format!("class unavailable {name}"));
+            return self.raise_error(format!("Class \"{name}\" not found"));
         }
         Ok(())
     }
@@ -475,38 +478,10 @@ impl Request {
                     return true;
                 }
                 let key = x.to_ascii_lowercase();
-                match key.as_str() {
-                    "weakmap" | "splobjectstorage" | "splfixedarray" => {
-                        queue.extend(["ArrayAccess", "Countable"])
-                    }
-                    "datetime" | "datetimeimmutable" => queue.push("DateTimeInterface"),
-                    "exception" | "error" => queue.push("Throwable"),
-                    "runtimeexception" | "logicexception" => queue.push("Exception"),
-                    "invalidargumentexception" => queue.push("LogicException"),
-                    _ => {}
+                if let Some(throwable) = super::super::exceptions::ThrowableClass::named(key.as_bytes()) {
+                    queue.push(throwable.parent().map_or("Throwable", super::super::exceptions::ThrowableClass::name));
                 }
-                if matches!(
-                    key.as_str(),
-                    "recursiveiterator"
-                        | "recursivedirectoryiterator"
-                        | "filteriterator"
-                        | "recursiveiteratoriterator"
-                        | "iteratoriterator"
-                ) {
-                    queue.push("Iterator")
-                }
-                if key == "recursivedirectoryiterator" {
-                    queue.push("RecursiveIterator")
-                }
-                if matches!(
-                    key.as_str(),
-                    "generator" | "arrayiterator" | "emptyiterator"
-                ) {
-                    queue.push("Iterator");
-                }
-                if matches!(key.as_str(), "iterator" | "iteratoraggregate") {
-                    queue.push("Traversable");
-                }
+                queue.extend(super::introspection::builtin_parents(&key).iter().copied());
                 let decl = self.classes.get(&key);
                 if !visited.insert(key) {
                     continue;
@@ -526,6 +501,19 @@ impl Request {
             walk()
         }
     }
+    pub(super) fn lexical_private_method(&self, context: &Context, class: &str, name: &str) -> Option<Rc<Function>> {
+        if context.class.is_empty() || class.eq_ignore_ascii_case(&context.class) {
+            return None;
+        }
+        let owner = self.classes.get(&context.class.to_ascii_lowercase())?;
+        let function = owner.methods.get(&name.to_ascii_lowercase())?;
+        if function.visibility == "private" && !function.ctx.static_function && self.is_a(class, &owner.declared) {
+            Some(function.clone())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn method(&self, name: &str, method: &str) -> Option<Rc<Function>> {
         self.method_by_id(&name.to_ascii_lowercase(), method)
     }
@@ -576,7 +564,7 @@ impl Request {
             None
         }
     }
-    fn init_fields(&mut self, obj: ObjectId, name: &str) -> R<()> {
+    pub(super) fn init_fields(&mut self, obj: ObjectId, name: &str) -> R<()> {
         let mut chain = vec![];
         let mut id = name.to_ascii_lowercase();
         while let Some(c) = self.classes.get(&id) {
@@ -588,7 +576,11 @@ impl Request {
         }
         for c in chain.into_iter().rev() {
             for k in &c.field_order {
-                let v = &c.fields[k];
+                let v = if c.no_field_default.contains(k) && c.field_types.contains_key(k) {
+                    &V::Undefined
+                } else {
+                    &c.fields[k]
+                };
                 self.heap
                     .set_property(obj, &bytes(k)?, v)
                     .map_err(|_| "field limit")?
@@ -596,23 +588,22 @@ impl Request {
         }
         Ok(())
     }
-    pub(super) fn initialize_ghost(&mut self, o: ObjectId) -> R<()> {
-        if let Some(callback) = self.ghosts.remove(&o) {
-            match self.invoke(&callback, vec![V::Object(o)]) {
-                Ok(V::Null) => {}
-                Ok(_) => return Err("ghost initializer must return null".into()),
-                Err(e) => {
-                    self.ghosts.insert(o, callback);
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
-    }
     pub(super) fn new_object(&mut self, name: &str, args: Vec<V>) -> R<V> {
+        self.new_object_bound(name,args.into())
+    }
+    pub(super) fn new_object_bound(&mut self, name: &str, arguments: call_arguments::Arguments) -> R<V> {
+        let call_arguments::Arguments { values: args, named } = arguments;
         self.ensure(name)?;
+        if name.eq_ignore_ascii_case("Deprecated") {
+            let (frame,_) = self.call_trace.diagnostic_origin();
+            let values = args.into_iter().map(|value| (None, value))
+                .chain(named.into_iter().map(|(name, value)| (Some(name), value))).collect();
+            return self.deprecated_object(values,&frame.ctx);
+        }
         let alias = self.aliases.get(&name.to_ascii_lowercase()).cloned();
         let name = alias.as_deref().unwrap_or(name);
+        let name = super::introspection::builtin_class_spelling(name).unwrap_or(name);
+        self.initialize_class_constants(name)?;
         if matches!(
             name.to_ascii_lowercase().as_str(),
             "datetimeinterface" | "dateperiod" | "dateinterval"
@@ -621,6 +612,12 @@ impl Request {
         }
         let obj = self.heap.object().map_err(|_| "object limit")?;
         self.objects.insert(obj, name.into());
+        if name.eq_ignore_ascii_case("Fiber") {
+            return self.fiber_object(obj, &args);
+        }
+        if name.eq_ignore_ascii_case("SensitiveParameterValue") {
+            return self.wrap_sensitive(obj, args.first().ok_or("sensitive parameter value is required")?);
+        }
         if name.eq_ignore_ascii_case("WeakReference") {
             return Err("weak references require create".into());
         }
@@ -650,18 +647,34 @@ impl Request {
             self.iterators.insert(obj, (items, 0));
             return Ok(V::Object(obj));
         }
+        if name.eq_ignore_ascii_case("ReflectionClassConstant") {
+            return self.reflect_class_constant(obj, &args);
+        }
+        if name.eq_ignore_ascii_case("Attribute") {
+            return self.construct_attribute_marker(obj, &args);
+        }
         if name.eq_ignore_ascii_case("ReflectionProperty") {
-            let class = self.object_class(args.first().ok_or("class name")?)?;
+            let subject = args.first().ok_or("class name")?;
+            let class = self.object_class(subject)?;
             self.ensure(&class)?;
             let key = string(args.get(1).ok_or("property name")?)?;
             let mut owner = class.clone();
             while let Some(decl) = self.classes.get(&owner.to_ascii_lowercase()) {
-                if decl.fields.contains_key(&key) || decl.statics.contains_key(&key) {
+                if decl.property_order.contains(&key) {
                     break;
                 }
                 owner = decl.base.clone()
             }
+            if owner.is_empty() || !self.classes.contains_key(&owner.to_ascii_lowercase()) {
+                if let V::Object(subject) = subject {
+                    let subject = self.lazy_instance(*subject);
+                    if self.heap.property(subject, key.as_bytes()).map_err(|_| "reflection dynamic property")?.is_some() {
+                        owner = class;
+                    }
+                }
+            }
             if !self.classes.contains_key(&owner.to_ascii_lowercase())
+                && !(matches!(subject, V::Object(id) if self.heap.property(self.lazy_instance(*id), key.as_bytes()).is_ok_and(|value| value.is_some())))
                 && !(self.is_a(&owner, "Throwable")
                     && matches!(
                         key.as_str(),
@@ -678,9 +691,25 @@ impl Request {
             return Ok(V::Object(obj));
         }
         if name.eq_ignore_ascii_case("ReflectionMethod") {
-            let class = self.object_class(args.first().ok_or("method class")?)?;
+            let member = args.first().ok_or("method class")?;
+            let class = self.object_class(member)?;
             self.ensure(&class)?;
             let key = string(args.get(1).ok_or("method name")?)?;
+            if let V::Object(id) = member {
+                if key.eq_ignore_ascii_case("__invoke") {
+                    if let Some((_, function)) = self.named_callbacks.get(id).cloned() {
+                        return self.reflect_native(obj, function, Some(("Closure", "__invoke")));
+                    }
+                }
+            }
+            if class.eq_ignore_ascii_case("DateTime") && key.eq_ignore_ascii_case("__construct")
+                && self.lookup_declared_type(&class).is_none()
+            {
+                return self.reflect_native(obj, "__construct".into(), Some(("DateTime", "__construct")));
+            }
+            if let Some(canonical) = self.enum_method_name(&class, &key) {
+                return self.reflect_enum_method(obj, &class, canonical);
+            }
             let fun = self
                 .method(&class, &key)
                 .or_else(|| {
@@ -699,9 +728,12 @@ impl Request {
             self.reflections.insert(obj, fun);
             return Ok(V::Object(obj));
         }
-        if name.eq_ignore_ascii_case("ReflectionClass") {
+        if ["ReflectionClass", "ReflectionObject", "ReflectionEnum"].iter().any(|kind| name.eq_ignore_ascii_case(kind)) {
             let subject = self.object_class(args.first().ok_or("reflection argument")?)?;
             self.ensure(&subject)?;
+            if name.eq_ignore_ascii_case("ReflectionEnum") && !self.is_a(&subject, "UnitEnum") {
+                return self.native_exception("ReflectionException", format!("Class {subject} is not an enum"));
+            }
             self.heap
                 .set_property(obj, &bytes("name")?, &text(&subject)?)
                 .map_err(|_| "reflection name")?;
@@ -714,31 +746,53 @@ impl Request {
             return Ok(V::Object(obj));
         }
         if name.eq_ignore_ascii_case("ReflectionFunction") {
-            let Some(V::Object(o)) = args.first() else {
-                return Err("reflection needs closure".into());
+            let fun = match args.first() {
+                Some(V::Object(o)) => {
+                    if let Some((_, function)) = self.named_callbacks.get(o).cloned() {
+                        return self.reflect_native(obj, function, None);
+                    }
+                    self.closures.get(o).ok_or("not a closure")?.clone()
+                }
+                Some(value) => {
+                    let name = string(value)?;
+                    let key = name.trim_start_matches('\\').to_ascii_lowercase();
+                    if let Some(function) = self.functions.get(&key) {
+                        function.clone()
+                    } else if self.has_function(&key) {
+                        return self.reflect_native(obj, key, None);
+                    } else {
+                        return self.native_exception("ReflectionException", format!("Function {name}() does not exist"));
+                    }
+                }
+                None => return Err("reflection needs closure or function name".into()),
             };
-            let fun = self.closures.get(o).ok_or("not a closure")?;
             self.heap
-                .set_property(obj, &bytes("name")?, &text(&fun.ctx.function)?)
+                .set_property(obj, &bytes("name")?, &text(&super::closure_debug::reflection_function_name(&fun.ctx))?)
                 .map_err(|_| "reflection name")?;
-            self.reflections
-                .insert(obj, self.closures.get(o).ok_or("not a closure")?.clone());
+            self.reflections.insert(obj, fun);
             return Ok(V::Object(obj));
         }
-        self.construct_instance(obj, name, args)
+        self.construct_bound_instance(obj, name, call_arguments::Arguments { values: args, named })
     }
 
     pub(super) fn construct_instance(&mut self, obj: ObjectId, name: &str, args: Vec<V>) -> R<V> {
+        self.construct_bound_instance(obj,name,args.into())
+    }
+    fn construct_bound_instance(&mut self, obj: ObjectId, name: &str, arguments: call_arguments::Arguments) -> R<V> {
+        let call_arguments::Arguments { values: args, named } = arguments;
         self.init_fields(obj, name)?;
-        if self.is_a(name, "Throwable") {
-            if let Some(v) = args.first() {
-                self.heap
-                    .set_property(obj, &bytes("message")?, v)
-                    .map_err(|_| "exception message")?;
+        if self.is_a(name, "ArrayObject") {
+            if self.method(name, "__construct").is_none() {
+                self.init_array_object(obj, &args)?;
+                return Ok(V::Object(obj));
             }
+            self.init_array_object(obj, &[])?;
+        }
+        if self.is_a(name, "Throwable") {
+            self.throwable_init(obj, name, &args)?;
         }
         if let Some(fun) = self.method(name, "__construct") {
-            self.call(fun, name, Some(obj), args)?;
+            self.call_bound(fun, name, Some(obj), call_arguments::Arguments { values: args, named }, false)?;
         } else if self.is_a(name, "DateTimeZone") {
             self.zone_call(obj, "__construct", &args)?;
         } else if self.is_a(name, "DateTimeInterface") {
@@ -755,11 +809,62 @@ impl Request {
         obj: Option<ObjectId>,
         args: Vec<V>,
     ) -> R<V> {
-        let mut f = Frame {
-            ctx: fun.ctx.clone(),
-            args,
-            ..Default::default()
+        self.call_result(fun, class, obj, args, false)
+    }
+    pub(super) fn call_result(
+        &mut self,
+        fun: Rc<Function>,
+        class: &str,
+        obj: Option<ObjectId>,
+        args: Vec<V>,
+        capture_return_reference: bool,
+    ) -> R<V> {
+        self.call_bound(fun,class,obj,args.into(),capture_return_reference)
+    }
+
+    pub(super) fn call_bound(
+        &mut self, fun: Rc<Function>, class: &str, obj: Option<ObjectId>,
+        arguments: call_arguments::Arguments, capture_return_reference: bool,
+    ) -> R<V> {
+        self.deprecate_callable(&fun.ctx,None)?;
+        let args: Rc<[V]> = arguments.values.into();
+        let trace_args = self.trace_arguments(&fun, &args)?;
+        let named_trace = self.trace_named_arguments(&fun,&arguments.named)?;
+        self.call_trace.enter_named(&fun.ctx, obj, trace_args,named_trace)?;
+        let caller_site = self.call_trace.site;
+        let result = self.call_frame(fun, class, obj, args, &arguments.named, capture_return_reference);
+        self.call_trace.site = caller_site;
+        self.call_trace.leave();
+        result
+    }
+
+    fn call_frame(
+        &mut self, fun: Rc<Function>, class: &str, obj: Option<ObjectId>,
+        args: Rc<[V]>, named: &[(String,V)], capture_return_reference: bool,
+    ) -> R<V> {
+        let mut f = self.prepare_call_frame(&fun, class, obj, args, named, capture_return_reference)?;
+        let returned = if fun.body.is_generator() {
+            return self.generator(f, fun.body.code.clone());
+        } else {
+            match self.block(&mut f, &fun.body.code)? {
+                Flow::Next => None,
+                Flow::Return(value) => Some(value),
+                _ => return Err("function flow".into()),
+            }
         };
+        if let Some(contract) = fun.result_contract.as_deref() {
+            self.check_result(&f.ctx,contract,returned)
+        } else {
+            Ok(returned.unwrap_or(V::Null))
+        }
+    }
+    pub(super) fn prepare_call_frame(
+        &mut self, fun: &Function, class: &str, obj: Option<ObjectId>,
+        args: Rc<[V]>, named: &[(String,V)], capture_return_reference: bool,
+    ) -> R<Frame> {
+        let slots = fun.params.slots();
+        let capacity = fun.captures.len() + slots.len() + usize::from(obj.is_some());
+        let mut f = Frame::for_call(fun.ctx.clone(), args, capture_return_reference, capacity);
         if !class.is_empty() && f.ctx.called != class {
             f.ctx.called = class.into()
         }
@@ -769,33 +874,64 @@ impl Request {
         if let Some(o) = obj {
             f.vars.insert("$this".into(), V::Object(o));
         }
-        for (i, slot) in fun.params.slots().iter().enumerate() {
+        let strict = self.call_trace.caller_strict();
+        for (i, slot) in slots.iter().enumerate() {
             let n = fun.params[slot.name.ok_or("parameter name")?].s();
+            let checked = |request: &mut Self, value: V, index| {
+                if let Some(contract) = &slot.contract {
+                    request.check_parameter(&f.ctx, contract, n, index, value, strict)
+                } else {
+                    Ok(value)
+                }
+            };
             let v = if slot.variadic {
-                self.list(f.args.get(i..).unwrap_or(&[]))?
+                let mut rest = self.array();
+                for (index, value) in f.args.iter().enumerate().skip(i) {
+                    rest.append(checked(self, value.share(), index)?).map_err(|_| "variadic parameter limit")?;
+                }
+                for (offset, (name,value)) in named.iter().enumerate() {
+                    let index = f.args.len().max(i) + offset;
+                    let value = checked(self,value.share(),index)?;
+                    rest.set(Key::bytes(name.as_bytes()),value).map_err(|_| "named variadic parameter limit")?;
+                }
+                V::Array(rest)
             } else if let Some(v) = f.args.get(i).filter(|v| !matches!(v, V::Undefined)) {
-                v.share()
+                let value = if !slot.by_reference && matches!(v, V::Reference(_)) {
+                    self.heap.dereference(v).map_err(|_| "argument reference")?.share()
+                } else {
+                    v.share()
+                };
+                checked(self, value, i)?
             } else if let Some(default) = &slot.default {
-                self.eval(&mut f, &fun.params[default.clone()])?
+                let value = self.eval(&mut f, &fun.params[default.clone()])?;
+                if slot.widen_float { super::declarations::widen(value) } else { value }
             } else {
-                return Err(format!("required parameter {n}"));
+                if matches!(f.args.get(i), Some(V::Undefined)) {
+                    let callable = self.call_trace.callable_display_name(&f.ctx);
+                    return self.native_exception("ArgumentCountError", format!("{callable}(): Argument #{} ({n}) not passed", i + 1));
+                }
+                let required = slots.iter().rposition(|slot| !slot.variadic && slot.default.is_none()).map_or(0, |index| index + 1);
+                return self.missing_parameter(&f.ctx, f.args.len(), required, slots.len());
             };
             if slot.promoted {
-                let o = obj.ok_or("promoted parameter without instance")?;
-                self.heap
-                    .set_property(o, &bytes(n.trim_start_matches('$'))?, &v)
-                    .map_err(|_| "parameter promotion")?;
+                let object = obj.ok_or("promoted parameter without instance")?;
+                self.initialize_promoted_property(&f, object, n.trim_start_matches('$'), &v)?;
             }
             f.vars.insert(n.into(), v);
         }
-        if fun.body.is_generator() {
-            return self.generator(f, fun.body.code.clone());
+        if f.args.iter().any(|value| matches!(value,V::Undefined)) {
+            let mut supplied = Vec::with_capacity(f.args.len());
+            for (index,value) in f.args.iter().enumerate() {
+                if matches!(value,V::Undefined) {
+                    let name = slots.get(index).and_then(|slot|slot.name).map_or("",|name|fun.params[name].s());
+                    supplied.push(f.vars.snapshot(name));
+                } else {
+                    supplied.push(value.share());
+                }
+            }
+            f.args = supplied.into();
         }
-        match self.block(&mut f, &fun.body.code)? {
-            Flow::Next => Ok(V::Null),
-            Flow::Return(v) => Ok(v),
-            _ => Err("function flow".into()),
-        }
+        Ok(f)
     }
     pub(super) fn dispatch(
         &mut self,
@@ -804,7 +940,7 @@ impl Request {
         name: &str,
         args: Vec<V>,
     ) -> R<V> {
-        self.dispatch_scope(caller, target, name, args, false, None, None)
+        self.dispatch_scope(caller, target, name, args, false, None, None, None, false)
     }
     pub(super) fn dispatch_scope(
         &mut self,
@@ -815,7 +951,17 @@ impl Request {
         forward_scope: bool,
         site: Option<u32>,
         predicted: Option<Rc<predictor::Target>>,
+        line: Option<u32>,
+        capture_return_reference: bool,
     ) -> R<V> {
+        self.dispatch_bound(caller,target,name,args.into(),forward_scope,site,predicted,line,capture_return_reference)
+    }
+    pub(super) fn dispatch_bound(
+        &mut self, caller: &Frame, target: &V, name: &str, arguments: call_arguments::Arguments,
+        forward_scope: bool, site: Option<u32>, predicted: Option<Rc<predictor::Target>>,
+        line: Option<u32>, capture_return_reference: bool,
+    ) -> R<V> {
+        let call_arguments::Arguments { values: args, named } = arguments;
         // Keep native dispatch, scope and visibility checks on every call.
         // A positive prediction can only come from a published ordinary class.
         let predicted = predicted.as_deref().filter(|p| {
@@ -825,11 +971,31 @@ impl Request {
         let class = if let Some(hit) = predicted {
             &hit.class
         } else {
+            if !matches!(target, V::Object(_) | V::Bytes(_)) {
+                let kind = self.value_type(target)?;
+                return self.raise_error(format!("Call to a member function {name}() on {kind}"));
+            }
             fallback = self.object_class(target)?;
             &fallback
         };
+        if name.eq_ignore_ascii_case("__construct") && self.is_a(&class, "Throwable") {
+            if let Some(V::Object(id)) = caller.vars.get("$this") {
+                if self.is_a(&caller.ctx.class, &class) && self.method(&class, name).is_none() {
+                    self.throwable_init(*id, &class, &args)?;
+                    return Ok(V::Null);
+                }
+            }
+        }
+        if class.eq_ignore_ascii_case("Fiber") && !self.classes.contains_key("fiber") {
+            match target {
+                V::Object(id) if !matches!(name.to_ascii_lowercase().as_str(), "getcurrent" | "suspend") => return self.fiber_method(*id, name, args),
+                _ => return self.fiber_static(name),
+            }
+        }
         let class_id = predicted.is_none().then(|| class.to_ascii_lowercase());
         let declared = class_id.as_ref().and_then(|id| self.classes.get(id));
+        let ordinary = declared.is_some_and(|c| c.kind == "class");
+        let known_decl = declared.is_some();
         if let Some(c) = declared.filter(|c| c.kind == "enum") {
             if name.eq_ignore_ascii_case("cases") {
                 return self.list(
@@ -885,6 +1051,9 @@ impl Request {
             }
         }
         if let V::Object(o) = target {
+            if class.eq_ignore_ascii_case("SensitiveParameterValue") {
+                return self.sensitive_method(*o, name);
+            }
             if let Some(map) = self.object_maps.get_mut(o) {
                 if name == "count" {
                     return Ok(V::Int(map.len() as i64));
@@ -911,11 +1080,24 @@ impl Request {
                     _ => Err("weak map method".into()),
                 };
             }
+            if matches!(name, "getTrace" | "getTraceAsString" | "getLine" | "getFile" | "getCode" | "getPrevious" | "getSeverity" | "__toString")
+                && self.is_a(&class, "Throwable") && self.method(&class, name).is_none()
+            {
+                if let Some(result) = self.throwable_detail(*o, name) {
+                    return result;
+                }
+            }
             if name == "getMessage" && self.is_a(&class, "Throwable") {
                 return match self.heap.property(*o, b"message").map_err(|_| "message")? {
                     Some(v) => Ok(v.share()),
                     None => text(""),
                 };
+            }
+            if class == "ReflectionClassConstant" {
+                return self.reflected_class_constant(*o, name, &args);
+            }
+            if class == "ReflectionAttribute" {
+                return self.reflected_attribute(*o, name, &args);
             }
             if class == "ReflectionProperty" {
                 let key = string(
@@ -927,23 +1109,47 @@ impl Request {
                 if name == "getName" {
                     return text(&key);
                 }
+                if name == "getDocComment" {
+                    let owner = string(self.heap.property(*o, b"class").map_err(|_| "property owner")?
+                        .ok_or("reflection property owner")?)?;
+                    return self.reflected_member_comment(&owner, &format!("${key}"));
+                }
+                if name == "getAttributes" {
+                    let owner = string(self.heap.property(*o, b"class").map_err(|_| "property owner")?
+                        .ok_or("reflection property owner")?)?;
+                    let attrs = self.classes.get(&owner.to_ascii_lowercase())
+                        .and_then(|decl| decl.property_attributes.get(&key)).cloned();
+                    return self.declaration_attributes(attrs.as_ref(), &args, super::reflection_attributes::PROPERTY);
+                }
+                if matches!(name, "getType" | "hasType") {
+                    return self.reflection_property_type(*o, &key, name == "hasType");
+                }
+                if matches!(name, "getHook" | "hasHook" | "getHooks") {
+                    return self.reflect_property_hooks(*o, &key, name, &args);
+                }
+                if let Some(result) = self.property_metadata(*o, &key, name) {
+                    return result;
+                }
                 let Some(V::Object(receiver)) = args.first() else {
                     return Err("object for property".into());
                 };
+                let owner = string(self.heap.property(*o, b"class").map_err(|_| "reflection property owner")?.ok_or("reflection property owner")?)?;
+                if let Some(result) = self.lazy_property_method(*receiver, &owner, &key, name, &args) {
+                    return result;
+                }
                 if name == "setValue" {
+                    let target = self.lazy_property_access(*receiver, &key)?;
+                    let value = self.checked_field_value(target, &key, args.get(1).ok_or("property value")?.share())?;
                     self.heap
-                        .set_property(
-                            *receiver,
-                            &bytes(&key)?,
-                            args.get(1).ok_or("property value")?,
-                        )
+                        .set_property(target, &bytes(&key)?, &value)
                         .map_err(|_| "property write")?;
                     return Ok(V::Null);
                 }
                 if name == "getValue" {
+                    let target = self.lazy_property_access(*receiver, &key)?;
                     return Ok(self
                         .heap
-                        .property(*receiver, key.as_bytes())
+                        .property(target, key.as_bytes())
                         .map_err(|_| "property read")?
                         .map_or(V::Null, V::share));
                 }
@@ -951,23 +1157,33 @@ impl Request {
             if class == "Generator" || self.iterators.contains_key(o) {
                 return self.iterator_method(*o, name, args);
             }
-            if let Some((fun, i)) = self.parameters.get(o).cloned() {
-                return self.parameter(fun, i, name, &args);
+            if let Some(parameter) = self.native_parameters.get(o).copied() {
+                return self.reflected_native_parameter(caller, parameter, name, line);
             }
-            if class == "ReflectionNamedType"
-                && matches!(name, "getName" | "isBuiltin" | "allowsNull")
-            {
-                let key = match name {
-                    "getName" => "name",
-                    "isBuiltin" => "builtin",
-                    _ => "nullable",
-                };
-                return Ok(self
-                    .heap
-                    .property(*o, key.as_bytes())
-                    .map_err(|_| "reflection type")?
-                    .ok_or("uninitialized type")?
-                    .share());
+            if let Some(info) = self.reflected_native.get(o).cloned() {
+                return self.reflected_native_method(caller, info, name, args, named, line);
+            }
+            if let Some((fun, i)) = self.parameters.get(o).cloned() {
+                return self.parameter(fun, i, name, &args, caller, line);
+            }
+            if let Some(hook) = self.reflected_hooks.get(o).cloned() {
+                return self.reflected_hook_method(hook, name, args);
+            }
+            if class == "ReflectionMethod" && !self.reflections.contains_key(o) {
+                if let Some(result) = self.reflected_enum_method(*o, name) {
+                    return result;
+                }
+            }
+            if self.reflected_types.contains_key(o) {
+                return self.reflected_type_method(*o, name);
+            }
+            if let Some(subject) = self.reflected_classes.get(o) {
+                if matches!(name, "newLazyGhost" | "newLazyProxy" | "resetAsLazyGhost" | "resetAsLazyProxy" | "initializeLazyObject" | "isUninitializedLazyObject" | "markLazyObjectAsInitialized" | "getLazyInitializer" | "newInstanceWithoutConstructor") {
+                    let subject = subject.clone();
+                    if let Some(result) = self.lazy_class_method(&subject, name, &args) {
+                        return result;
+                    }
+                }
             }
             if let Some(subject) = self.reflected_classes.get(o) {
                 let (ns, short) = subject.rsplit_once('\\').unwrap_or(("", subject.as_str()));
@@ -990,25 +1206,37 @@ impl Request {
                         }
                         Ok(V::Array(out))
                     }
-                    "isEnum" => Ok(V::Bool(self.is_a(subject, "UnitEnum"))),
-                    "newLazyGhost" if args.len() == 1 => {
-                        let class = subject.clone();
-                        if !self
-                            .classes
-                            .get(&class.to_ascii_lowercase())
-                            .is_some_and(|c| c.kind == "class" && !c.is_abstract)
-                            || !self.callable(&args[0])
-                        {
-                            return Err("invalid lazy ghost".into());
-                        }
-                        let id = self.reflect(&class, &[])?;
-                        self.init_fields(id, &class)?;
-                        self.ghosts.insert(id, args[0].share());
-                        Ok(V::Object(id))
+                    "__toString" => {
+                        let subject = subject.clone();
+                        self.export_reflected_class(&subject)
                     }
-                    "isUninitializedLazyObject" => Ok(V::Bool(
-                        matches!(args.first(),Some(V::Object(id)) if self.ghosts.contains_key(id)),
-                    )),
+                    "getInterfaceNames" | "getInterfaces" => {
+                        let subject = subject.clone();
+                        self.reflected_interfaces(&subject, name == "getInterfaces")
+                    }
+                    "getDefaultProperties" => self.reflected_default_properties(subject),
+                    "getDocComment" => super::reflection::reflected_comment(
+                        self.lookup_declared_type(subject).and_then(|class| class.doc_comment.as_deref()),
+                    ),
+                    "getConstant" | "hasConstant" => {
+                        let subject = subject.clone();
+                        let member = string(args.first().ok_or("reflection constant name")?)?;
+                        self.reflection_read_constant(&subject, &member, name == "hasConstant")
+                    }
+                    "isInterface" | "isTrait" => {
+                        let kind = if name == "isTrait" { "trait" } else { "interface" };
+                        Ok(V::Bool(self.lookup_declared_type(subject).map(|class| class.kind.as_str())
+                            .or_else(|| super::introspection::builtin_class_kind(subject)) == Some(kind)))
+                    }
+                    "isEnum" => Ok(V::Bool(self.is_a(subject, "UnitEnum"))),
+                    "isBacked" if class == "ReflectionEnum" => Ok(V::Bool(self.is_a(subject, "BackedEnum"))),
+                    "getBackingType" if class == "ReflectionEnum" => {
+                        let ty = self.classes.get(&subject.to_ascii_lowercase()).and_then(|decl| decl.enum_backing.clone());
+                        match ty {
+                            Some(ty) => self.named_reflected_type(&ty, true, false),
+                            None => Ok(V::Null),
+                        }
+                    }
                     "implementsInterface" => Ok(V::Bool(
                         self.is_a(subject, &string(args.first().ok_or("interface name")?)?),
                     )),
@@ -1034,14 +1262,30 @@ impl Request {
                         self.reflections.insert(id, ctor);
                         Ok(V::Object(id))
                     }
+                    "getAttributes" if subject.eq_ignore_ascii_case("Attribute") => {
+                        self.attribute_marker_reflection(&args)
+                    }
                     "getAttributes" => {
-                        let attrs = self
-                            .classes
-                            .get(&subject.to_ascii_lowercase())
-                            .ok_or("reflection class")?
-                            .attributes
-                            .clone();
-                        self.attributes(&attrs, &args)
+                        let attrs = self.lookup_declared_type(subject).and_then(|class| class.attributes.clone());
+                        self.declaration_attributes(attrs.as_ref(), &args, super::reflection_attributes::CLASS)
+                    }
+                    "getReflectionConstant" => {
+                        let class = text(subject)?;
+                        let member = args.first().ok_or("reflection constant name")?.share();
+                        match self.class_constant_owner(subject, &string(&member)?) {
+                            Some(_) => self.new_object("ReflectionClassConstant", vec![class, member]),
+                            None => Ok(V::Bool(false)),
+                        }
+                    }
+                    "getMethod" | "getProperty" => {
+                        let class = text(subject)?;
+                        let member = args.first().ok_or("reflection member name")?.share();
+                        let reflector = if name == "getMethod" { "ReflectionMethod" } else { "ReflectionProperty" };
+                        self.new_object(reflector, vec![class, member])
+                    }
+                    "newInstance" | "newInstanceArgs" => {
+                        let subject = subject.clone();
+                        self.reflected_new_instance(&subject, name, args, named)
                     }
                     "getParentClass" => {
                         let Some(c) = self
@@ -1057,22 +1301,65 @@ impl Request {
                     "getShortName" => text(short),
                     "getNamespaceName" => text(ns),
                     "inNamespace" => Ok(V::Bool(!ns.is_empty())),
-                    "hasMethod" => Ok(V::Bool(
-                        self.method(subject, &string(args.first().ok_or("method")?)?)
-                            .is_some(),
-                    )),
+                    "hasMethod" => {
+                        let method = string(args.first().ok_or("method")?)?;
+                         Ok(V::Bool(self.method(subject, &method).is_some() || self.enum_method_name(subject, &method).is_some()))
+                    }
+                    "getProperties" => {
+                        let subject = subject.clone();
+                        self.reflected_property_list(&subject, &args)
+                    }
+                    "hasProperty" => {
+                        let name = string(args.first().ok_or("property name")?)?;
+                        Ok(V::Bool(self.reflected_property_owner(subject, &name).is_some()))
+                    }
                     _ => Err(format!("ReflectionClass::{name} unsupported")),
                 };
             }
             if let Some(fun) = self.reflections.get(o).cloned() {
+                if name == "__toString" {
+                    return self.export_reflected_callable(&fun, &class);
+                }
+                if name == "getDocComment" {
+                    return super::reflection::reflected_comment(fun.ctx.doc_comment.as_deref());
+                }
                 if name == "getAttributes" {
-                    return self.attributes(&fun.attributes, &args);
+                    let target = if class == "ReflectionMethod" {
+                        super::reflection_attributes::METHOD
+                    } else {
+                        super::reflection_attributes::FUNCTION
+                    };
+                    return self.attributes(&fun.attributes, &fun.ctx, &args, target);
+                }
+                if matches!(name, "invoke" | "invokeArgs") {
+                    return self.reflected_invoke(fun, class == "ReflectionMethod", name, args, named);
+                }
+                if name == "getClosureThis" {
+                    return Ok(lookup(&fun.captures, "$this"));
                 }
                 if name == "isAnonymous" {
                     return Ok(V::Bool(fun.ctx.function.ends_with("{closure}")));
                 }
-                if name == "getName" {
-                    return text(&fun.ctx.function);
+                match name {
+                    "getName" if class == "ReflectionFunction" => {
+                        return text(&super::closure_debug::reflection_function_name(&fun.ctx));
+                    }
+                    "getName" => return text(&fun.ctx.function),
+                    "getShortName" if class == "ReflectionFunction" => {
+                        if fun.ctx.function.ends_with("{closure}") {
+                            return text(&super::closure_debug::closure_name(&fun.ctx));
+                        }
+                        return text(fun.ctx.function.rsplit_once('\\').map_or(&fun.ctx.function, |(_, short)| short));
+                    }
+                    "getNamespaceName" | "inNamespace" if class == "ReflectionFunction" => {
+                        let namespace = if fun.ctx.function.ends_with("{closure}") {
+                            if fun.ctx.closure_container.is_empty() { fun.ctx.ns.as_str() } else { "" }
+                        } else {
+                            fun.ctx.function.rsplit_once('\\').map_or("", |(ns, _)| ns)
+                        };
+                        return if name == "getNamespaceName" { text(namespace) } else { Ok(V::Bool(!namespace.is_empty())) };
+                    }
+                    _ => {}
                 }
                 if name == "getClosureCalledClass" {
                     return if fun.ctx.called.is_empty() {
@@ -1090,6 +1377,9 @@ impl Request {
                 }
                 if name == "hasReturnType" {
                     return Ok(V::Bool(fun.typed));
+                }
+                if name == "getReturnType" {
+                    return self.reflected_return_type(&fun);
                 }
                 if name == "isGenerator" {
                     return Ok(V::Bool(fun.body.is_generator()));
@@ -1127,84 +1417,19 @@ impl Request {
                 return Ok(V::Bool(true));
             }
         }
-        if class.eq_ignore_ascii_case("Closure") && name.eq_ignore_ascii_case("fromCallable") {
-            let cb = args.first().ok_or("callable required")?;
-            if let V::Object(id) = cb {
-                if self.closures.contains_key(id) {
-                    return Ok(cb.share());
-                }
+        if class.eq_ignore_ascii_case("Closure") {
+            if name.eq_ignore_ascii_case("call") && !named.is_empty() {
+                let V::Object(id) = target else { return Err("Closure::call requires an object".into()) };
+                return self.call_closure_bound(caller, *id, call_arguments::Arguments { values: args, named }, line);
             }
-            let (target, method) = if let V::Array(a) = cb {
-                (
-                    a.get(&Key::int(0)).ok_or("missing receiver")?,
-                    string(a.get(&Key::int(1)).ok_or("missing name")?)?,
-                )
-            } else {
-                (cb, "__invoke".to_string())
-            };
-            let source = self.object_class(target)?;
-            let fun = self
-                .method(&source, &method)
-                .ok_or_else(|| format!("not callable {source}::{method}"))?;
-            if fun.visibility != "public"
-                && caller.ctx.class != fun.ctx.class
-                && !(fun.visibility == "protected"
-                    && (self.is_a(&caller.ctx.class, &fun.ctx.class)
-                        || self.is_a(&fun.ctx.class, &caller.ctx.class)))
-            {
-                return Err("callable visibility".into());
+            if name.eq_ignore_ascii_case("__invoke") && !named.is_empty() {
+                return self.invoke_bound(target,call_arguments::Arguments { values: args,named },capture_return_reference);
             }
-            let mut ctx = fun.ctx.clone();
-            ctx.called = source;
-            let mut captures = Vars::new();
-            if matches!(target, V::Object(_)) {
-                captures.insert("$this".into(), target.share());
+            if let Some(result) = self.closure_dispatch(caller, target, name, args.as_slice(), line, capture_return_reference) {
+                return result;
             }
-            return self.closure(Rc::new(Function {
-                ctx,
-                captures,
-                attributes: fun.attributes.clone(),
-                typed: fun.typed,
-                params: fun.params.clone(),
-                body: fun.body.clone(),
-                visibility: "public".into(),
-            }));
         }
-        if class.eq_ignore_ascii_case("Closure") && name.eq_ignore_ascii_case("bind") {
-            let Some(V::Object(id)) = args.first() else {
-                return Err("closure binding".into());
-            };
-            let original = self.closures.get(id).ok_or("missing closure")?;
-            let mut ctx = original.ctx.clone();
-            if let Some(scope) = args.get(2) {
-                ctx.class = if matches!(scope, V::Object(_)) {
-                    self.object_class(scope)?
-                } else {
-                    string(scope)?
-                };
-                ctx.called = ctx.class.clone()
-            }
-            let mut captures = Vars::new();
-            for (k, v) in &original.captures {
-                if k != "$this" {
-                    captures.insert(k.clone(), v.share());
-                }
-            }
-            if let Some(V::Object(o)) = args.get(1) {
-                captures.insert("$this".into(), V::Object(*o));
-            }
-            return self.closure(Rc::new(Function {
-                ctx,
-                captures,
-                attributes: original.attributes.clone(),
-                typed: original.typed,
-                params: original.params.clone(),
-                body: original.body.clone(),
-                visibility: "public".into(),
-            }));
-        }
-        let ordinary = declared.is_some_and(|c| c.kind == "class");
-        if predicted.is_none() && declared.is_none() {
+        if predicted.is_none() && !known_decl {
             self.ensure(&class)?;
         }
         let obj = if let V::Object(o) = target {
@@ -1212,19 +1437,29 @@ impl Request {
         } else {
             None
         };
-        let resolved = match predicted {
-            Some(entry) => Some(entry.fun.clone()),
-            None => {
+        let lexical = obj.and_then(|_| self.lexical_private_method(&caller.ctx, class, name));
+        let resolved = match (lexical, predicted) {
+            (Some(function), _) => Some(function),
+            (_, Some(entry)) => Some(entry.fun.clone()),
+            (None, None) => {
                 let fun = self.method_by_id(class_id.as_deref().ok_or("method class")?, name);
                 if ordinary && obj.is_some() {
                     if let (Some(site), Some(fun)) = (site, &fun) {
-                        self.methods.train(site, &class, name, fun);
+                        self.learn_method(site, &class, name, fun);
                     }
                 }
                 fun
             }
         };
         if resolved.is_none() {
+            if let Some(object) = obj.or_else(|| match caller.vars.get("$this") {
+                Some(V::Object(id)) if class.eq_ignore_ascii_case("ArrayObject") => Some(*id),
+                _ => None,
+            }) {
+                if let Some(result) = self.array_object_call(object, name, &args, caller, line) {
+                    return result;
+                }
+            }
             if matches!(name, "__construct" | "getName") && self.is_a(&class, "DateTimeZone") {
                 let id = obj
                     .or_else(|| match caller.vars.get("$this") {
@@ -1271,18 +1506,29 @@ impl Request {
                     && (self.is_a(&caller.ctx.class, &fun.ctx.class)
                         || self.is_a(&fun.ctx.class, &caller.ctx.class)))
             {
-                return Err(format!("inaccessible method {class}::{name}"));
+                let context = if caller.ctx.class.is_empty() {
+                    "global scope".into()
+                } else {
+                    format!("scope {}", caller.ctx.class)
+                };
+                return self.raise_error(format!("Call to {} method {}::{}() from {context}",
+                    fun.visibility, fun.ctx.class, fun.ctx.function));
+
             }
             let forwarded = obj.or_else(|| match caller.vars.get("$this") {
-                Some(V::Object(o)) if self.is_a(&caller.ctx.class, &class) => Some(*o),
+                Some(V::Object(o)) if self.objects.get(o).is_some_and(|actual|self.is_a(actual,&class)) => Some(*o),
                 _ => None,
             });
+            if !fun.ctx.static_function && forwarded.is_none() {
+                return self.raise_error(format!("Non-static method {}::{}() cannot be called statically",
+                    fun.ctx.class, fun.ctx.function));
+            }
             let called: &str = if (forward_scope || forwarded.is_some()) && obj.is_none() {
                 &caller.ctx.called
             } else {
                 &class
             };
-            self.call(fun, called, forwarded, args)
+            self.call_bound(fun, called, forwarded, call_arguments::Arguments { values: args, named }, capture_return_reference)
         } else if let Some(fun) = self.method(
             &class,
             if obj.is_some() {
@@ -1291,9 +1537,30 @@ impl Request {
                 "__callStatic"
             },
         ) {
-            self.call(fun, &class, obj, vec![text(name)?, self.list(&args)?])
+            let mut arguments = self.array();
+            for value in args {
+                arguments.append(value).map_err(|_| "magic positional argument")?;
+            }
+            for (key, value) in named {
+                arguments.set(Key::bytes(key.as_bytes()), value).map_err(|_| "magic named argument")?;
+            }
+            let arguments = vec![text(name)?, V::Array(arguments)];
+            if fun.ctx.deprecated.is_some() {
+                self.deprecate_callable(&fun.ctx,Some(name))?;
+                let mut ctx = fun.ctx.clone();
+                ctx.deprecated = None;
+                let fun = Rc::new(Function {
+                    contract:fun.contract.clone(), attributes:fun.attributes.clone(), typed:fun.typed,
+                    result_contract:fun.result_contract.clone(), ctx, params:fun.params.clone(), body:fun.body.clone(),
+                    captures:fun.captures.iter().map(|(key,value)|(key.clone(),value.share())).collect(),
+                    visibility:fun.visibility.clone(),
+                });
+                self.call(fun,&class,obj,arguments)
+            } else {
+                self.call(fun, &class, obj, arguments)
+            }
         } else {
-            Err(format!("missing method {class}::{name}"))
+            self.raise_error(format!("Call to undefined method {class}::{name}()"))
         }
     }
     pub(super) fn closure(&mut self, fun: Rc<Function>) -> R<V> {
@@ -1303,9 +1570,20 @@ impl Request {
         Ok(V::Object(id))
     }
     pub(super) fn invoke(&mut self, cb: &V, args: Vec<V>) -> R<V> {
+        self.invoke_result(cb, args, false)
+    }
+
+    pub(super) fn invoke_result(&mut self, cb: &V, args: Vec<V>, capture_return_reference: bool) -> R<V> {
+        self.invoke_bound(cb,args.into(),capture_return_reference)
+    }
+    pub(super) fn invoke_bound(&mut self, cb: &V, arguments: call_arguments::Arguments, capture_return_reference: bool) -> R<V> {
+        let call_arguments::Arguments { values: args, named } = arguments;
         let f = Frame::default();
         match cb {
             V::Object(id) => {
+                if let Some(trampoline) = self.trampolines.get(id).cloned() {
+                    return self.invoke_magic_closure(trampoline, call_arguments::Arguments { values: args, named }, capture_return_reference);
+                }
                 if let Some((ctx, name)) = self.named_callbacks.get(id).cloned() {
                     self.named(
                         &Frame {
@@ -1316,18 +1594,30 @@ impl Request {
                         args,
                     )
                 } else if let Some(fun) = self.closures.get(id) {
-                    self.call(fun.clone(), "", None, args)
+                    self.call_bound(fun.clone(), "", None, call_arguments::Arguments { values: args,named }, capture_return_reference)
                 } else {
-                    self.dispatch(&f, cb, "__invoke", args)
+                    self.dispatch_bound(&f, cb, "__invoke", call_arguments::Arguments { values: args,named }, false, None, None, None, capture_return_reference)
                 }
             }
-            V::Array(a) => self.dispatch(
+            V::Array(a) => self.dispatch_bound(
                 &f,
                 a.get(&Key::int(0)).ok_or("callback receiver")?,
                 &string(a.get(&Key::int(1)).ok_or("callback name")?)?,
-                args,
+                call_arguments::Arguments { values: args,named }, false, None, None, None, capture_return_reference,
             ),
-            V::Bytes(_) => self.named(&f, &string(cb)?, args),
+            V::Bytes(_) => {
+                let name = string(cb)?;
+                if matches!(name.to_ascii_lowercase().as_str(), "extract" | "compact" | "get_defined_vars" | "func_get_args" | "func_get_arg" | "func_num_args") {
+                    return self.raise_error(format!("Cannot call {name}() dynamically"));
+                }
+                if let Some((class,method)) = name.rsplit_once("::") {
+                    self.dispatch_bound(&f,&text(class)?,method,call_arguments::Arguments { values:args,named },false,None,None,None,capture_return_reference)
+                } else if let Some(fun) = self.function_at(&f.ctx,&name) {
+                    self.call_bound(fun,"",None,call_arguments::Arguments{values:args,named},capture_return_reference)
+                } else {
+                    self.named_at(&f,&name,args,None,capture_return_reference)
+                }
+            }
             _ => Err("not callable".into()),
         }
     }

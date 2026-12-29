@@ -328,7 +328,11 @@ impl Request {
         }
         Ok(V::Array(result))
     }
-    pub(super) fn replace_literal(&mut self, args: &[V]) -> R<V> {
+    pub(super) fn replace_literal(&mut self, args: &[V], limit: i64) -> R<V> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(args[2].share());
+        }
         let pattern = string(&args[0])?;
         let replacement = string(&args[1])?;
         if replacement.contains('\\') {
@@ -375,7 +379,7 @@ impl Request {
             )?;
             let mut out = String::new();
             let mut start = 0;
-            for (i, j, groups, _) in hits {
+            for (i, j, groups, _) in hits.into_iter().take(limit) {
                 out.push_str(&input[start..i]);
                 let mut it = replacement.chars().peekable();
                 while let Some(ch) = it.next() {
@@ -405,7 +409,8 @@ impl Request {
         };
         let mut out = String::new();
         let mut from = 0;
-        while let Some((i, j)) = pat.find(input.as_bytes(), from, &mut self.work)? {
+        for _ in 0..limit {
+            let Some((i, j)) = pat.find(input.as_bytes(), from, &mut self.work)? else { break };
             if i == j {
                 return Err("zero-length pattern".into());
             }

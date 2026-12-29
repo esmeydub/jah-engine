@@ -18,6 +18,23 @@ fn emit(pos: usize, parse: bool, text: &str) -> Diagnostic {
         },
     ))
 }
+pub(super) fn eval_statement_terminator(source: &[u8], offset: usize) -> Option<(usize, ByteString)> {
+    let (tokens, _) = tokenize(source, false).ok()?;
+    let cursor = tokens.iter().position(|token| token.pos == offset)?;
+    let previous = tokens.get(cursor.checked_sub(1)?)?.k;
+    let current = tokens[cursor].k;
+    if !matches!(previous, Rs | Rp | Num(_) | Str(_, _) | Var(_) | True | False | Null) {
+        return None;
+    }
+    let message = match current {
+        Name(name) => format!("syntax error, unexpected identifier \"{}\"", std::str::from_utf8(name).ok()?),
+        Rb => "syntax error, unexpected token \"}\"".to_owned(),
+        Eof => "syntax error, unexpected end of file".to_owned(),
+        _ => return None,
+    };
+    Some((offset, ByteString::from_bytes(message.as_bytes(), SOURCE_LIMIT).ok()?))
+}
+
 const MIX: &str = "Invalid indentation - tabs and spaces cannot be mixed";
 pub(super) fn inspect(s: &[u8], error: &CompileError) -> Diagnostic {
     inspect_file(s,error,None)

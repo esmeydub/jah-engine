@@ -3,27 +3,13 @@
 //! The anchor does not own the reference payload or make it a GC root.
 use super::{Heap, HeapError, Node, ReferenceId};
 use crate::{ArrayKey, DataError, PhpArray, Value};
-use std::rc::Rc;
+use super::table_ownership::TableAnchor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableLinkError { Heap(HeapError), Data(DataError) }
 impl From<HeapError> for TableLinkError { fn from(e: HeapError) -> Self { Self::Heap(e) } }
 impl From<DataError> for TableLinkError { fn from(e: DataError) -> Self { Self::Data(e) } }
 
-// A dedicated Rc allocation has exactly one anchor in the heap and one
-// strong owner per registered element. There are no public Clone operations.
-// The limit includes the anchor; keep well below Rc's overflow boundary.
-const OWNER_LIMIT: usize = if usize::BITS > 32 { u32::MAX as usize } else { isize::MAX as usize };
-#[derive(Debug)]
-pub(crate) struct TableElementLink { id: ReferenceId, owner: Rc<()> }
-impl TableElementLink {
-    fn acquire(id: ReferenceId, owner: &Rc<()>) -> Result<Self, DataError> {
-        if Rc::strong_count(owner) >= OWNER_LIMIT { return Err(DataError::LimitExceeded); }
-        Ok(Self { id, owner: Rc::clone(owner) })
-    }
-    pub(crate) fn id(&self) -> ReferenceId { self.id }
-    pub(crate) fn try_duplicate(&self) -> Result<Self, DataError> { Self::acquire(self.id, &self.owner) }
-}
 impl Heap {
     /// Number of explicitly registered element locations in currently retained
     /// logical table allocations. Not an exact Zend reference count: raw
@@ -31,7 +17,7 @@ impl Heap {
     /// Does not keep the referenced cell alive or authorize semantic COW.
     pub fn tracked_table_element_links(&self, id: ReferenceId) -> Result<usize, HeapError> {
         match self.node(id.0)? {
-            Node::Reference(cell) => Ok(cell.table_anchor.as_ref().map_or(0, |a| Rc::strong_count(a) - 1)),
+            Node::Reference(cell) => Ok(cell.table_anchor.as_ref().map_or(0, TableAnchor::count)),
             _ => Err(HeapError::WrongKind),
         }
     }
@@ -43,7 +29,7 @@ impl Heap {
     /// pre-existing entry of an external array (root/property publication does).
     pub fn bind_table_element(&mut self, table: &mut PhpArray, key: ArrayKey, id: ReferenceId) -> Result<Option<Value>, TableLinkError> {
         let link = match self.node_mut(id.0)? {
-            Node::Reference(cell) => TableElementLink::acquire(id, cell.table_anchor.get_or_insert_with(|| Rc::new(())))?,
+            Node::Reference(cell) => cell.table_anchor.get_or_insert_with(TableAnchor::default).acquire(id)?,
             _ => return Err(HeapError::WrongKind.into()),
         };
         Ok(table.set_linked(key, link)?)

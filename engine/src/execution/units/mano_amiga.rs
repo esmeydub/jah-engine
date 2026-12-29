@@ -4,20 +4,22 @@ use super::Tokens;
 
 pub(super) fn rank(op: &str) -> usize {
     match op {
-        "=" | "??=" | ".=" | "+=" | "-=" => 1,
+        "=" | "??=" | ".=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | "&=" | "|=" | "^=" => 1,
         "?" => 2,
         "??" => 3,
         "||" | "or" => 4,
         "&&" | "and" => 5,
         "|" => 6,
-        "&" => 7,
-        "===" | "!==" | "==" | "!=" => 8,
-        "<" | ">" | "<=" | ">=" => 9,
-        "." => 10,
-        "<<" | ">>" => 11,
-        "+" | "-" => 12,
-        "*" | "/" | "%" => 13,
-        "instanceof" => 14,
+        "^" => 7,
+        "&" => 8,
+        "===" | "!==" | "==" | "!=" | "<>" | "<=>" => 9,
+        "<" | ">" | "<=" | ">=" => 10,
+        "." => 11,
+        "<<" | ">>" => 12,
+        "+" | "-" => 13,
+        "*" | "/" | "%" => 14,
+        "instanceof" => 15,
+        "**" => 16,
         _ => 99,
     }
 }
@@ -31,17 +33,12 @@ pub(super) fn operator(tokens: &Tokens) -> Option<usize> {
     if tokens.len() == 1 {
         return (first.s() == "xor").then_some(0);
     }
-    let (len, encoded) = first.plan.get();
-    if usize::from(len) == tokens.len() {
-        return usize::from(encoded).checked_sub(1);
+    let plan = first.plan.get();
+    if let Some(index) = plan.operator(tokens.len()) {
+        return index;
     }
     let split = prepare(tokens);
-    if let Ok(width) = u16::try_from(tokens.len()) {
-        if width > len {
-            // Zero denotes an expression without a binary operator.
-            first.plan.set((width, split.map_or(0, |i| (i + 1) as u16)));
-        }
-    }
+    first.plan.set(plan.with_operator(tokens.len(), split));
     split
 }
 fn prepare(t: &Tokens) -> Option<usize> {
@@ -56,10 +53,13 @@ fn prepare(t: &Tokens) -> Option<usize> {
         if p == 99 {
             continue;
         }
-        if (p == 1 && min <= 5) || (p == 1 && min == 8) {
+        if (p == 1 && min <= 5) || (p == 1 && min == 9) {
             break;
         }
-        if p < min || p == min && p > 3 {
+        if matches!(x.s(), "+" | "-") && rank(t[i - 1].s()) != 99 {
+            continue;
+        }
+        if p < min || p == min && p > 3 && x.s() != "**" {
             split = Some(i);
             min = p;
         }

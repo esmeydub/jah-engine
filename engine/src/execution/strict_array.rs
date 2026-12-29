@@ -56,6 +56,88 @@ pub(super) fn compare(op: Op,a: &Value,b: &Value,total: &mut usize) -> Result<Va
     Ok(Value::Bool(if op==Op::StrictEq {same} else {!same}))
 }
 
+#[derive(Debug)]
+pub(super) enum ReferenceComparison {
+    Recursive,
+    Engine(Error),
+}
+impl From<Error> for ReferenceComparison {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+pub(super) fn carries_identity(left: &Value, right: &Value) -> bool {
+    [left, right].iter().any(|value| matches!(value, Value::Array(array) if array.has_identity_edges()))
+}
+
+pub(super) fn compare_references(
+    op: Op, left: &Value, right: &Value, heap: &super::Heap, total: &mut usize,
+) -> Result<Value, ReferenceComparison> {
+    let budget = (*total).min(PER_COMPARISON);
+    let mut state = StrictReferences { heap, left_path: Vec::new(), right_path: Vec::new(), remaining: budget };
+    let result = state.equal(left, right);
+    *total -= budget - state.remaining;
+    Ok(Value::Bool((op == Op::StrictEq) == result?))
+}
+
+struct StrictReferences<'a> {
+    heap: &'a super::Heap,
+    left_path: Vec<crate::array::TableIdentity<'a>>,
+    right_path: Vec<crate::array::TableIdentity<'a>>,
+    remaining: usize,
+}
+
+impl<'a> StrictReferences<'a> {
+    fn equal(&mut self, left: &'a Value, right: &'a Value) -> Result<bool, ReferenceComparison> {
+        charge(&mut self.remaining, 1)?;
+        let left = self.heap.dereference(left).map_err(Error::Heap)?;
+        let right = self.heap.dereference(right).map_err(Error::Heap)?;
+        let (Value::Array(left_array), Value::Array(right_array)) = (left, right) else {
+            if let (Value::Bytes(a), Value::Bytes(b)) = (left, right) {
+                charge(&mut self.remaining, a.len().max(b.len()))?;
+            }
+            return Ok(matches!(binary(Op::StrictEq, left, right, 0)?, Value::Bool(true)));
+        };
+        if left_array.shares_storage(right_array) {
+            return Ok(true);
+        }
+        let lhs = left_array.table_identity();
+        let rhs = right_array.table_identity();
+        if self.left_path.contains(&lhs) || self.right_path.contains(&rhs) {
+            return Err(ReferenceComparison::Recursive);
+        }
+        if self.left_path.len() >= MAX_ARRAY_DEPTH {
+            return Err(Error::ResourceLimit.into());
+        }
+        if left_array.len() != right_array.len() {
+            return Ok(false);
+        }
+        self.left_path.try_reserve(1).map_err(|_| Error::ResourceLimit)?;
+        self.right_path.try_reserve(1).map_err(|_| Error::ResourceLimit)?;
+        self.left_path.push(lhs);
+        self.right_path.push(rhs);
+        let result = self.entries(left_array, right_array);
+        self.left_path.pop();
+        self.right_path.pop();
+        result
+    }
+
+    fn entries(&mut self, left: &'a crate::PhpArray, right: &'a crate::PhpArray) -> Result<bool, ReferenceComparison> {
+        for index in 0..left.len() {
+            charge(&mut self.remaining, 1)?;
+            let (left_key, left) = left.entry(index).ok_or(Error::InvalidProgram)?;
+            let (right_key, right) = right.entry(index).ok_or(Error::InvalidProgram)?;
+            let length = |key: &crate::ArrayKey| key.as_bytes().map_or(0, <[u8]>::len);
+            charge(&mut self.remaining, length(&left_key).max(length(&right_key)))?;
+            if left_key != right_key || !self.equal(left, right)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

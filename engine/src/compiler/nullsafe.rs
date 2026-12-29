@@ -1,7 +1,13 @@
 //! Lower nullsafe reads to ordinary verified branches. A chain is not an
 //! eagerly computed value until it reaches a consumer, including through
 //! transparent parentheses. Arguments and offset keys are behind the guard.
-use super::{CompileError, Parser, K, I, Value};
+use super::{CompileError, Parser, Token, K, I, Value};
+
+pub(super) fn needs_request_context(tokens: &[Token<'_>]) -> bool {
+    tokens.iter().any(|token| token.k == K::NullsafeMember)
+        && tokens.iter().any(|token| token.k == K::Try)
+}
+
 
 #[derive(Default)]
 pub(super) struct Chain {

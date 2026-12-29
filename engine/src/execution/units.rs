@@ -14,17 +14,92 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+mod array_object;
+mod array_sort;
+mod multisort;
+mod array_predicates;
+mod arithmetic;
 mod builtins;
 mod calls;
+mod casts;
+mod call_arguments;
+mod callback_contracts;
+mod call_trace;
+mod throwable_values;
+mod sensitive_arguments;
+mod closure_calls;
+mod closure_debug;
+mod trampolines;
 mod digest;
+mod diagnostic_events;
+mod enums;
 mod expr;
+mod evaluation;
+mod declarations;
+mod deprecation;
+mod unit_linking;
+mod imports;
+mod destructuring;
+mod contracts;
 mod generators;
+mod gc_boundaries;
+mod generator_expressions;
+mod fibers;
+mod fiber_calls;
+mod iteration;
+mod introspection;
+mod interpolation;
+mod symbols;
+mod increment;
+mod json_values;
+mod json_decode;
+mod lazy_objects;
+mod native_arguments;
+mod native_functions;
+
+pub(crate) fn is_request_function(name: &[u8]) -> bool {
+    std::str::from_utf8(name).is_ok_and(native_functions::contains)
+}
+mod aliases;
+mod assertions;
+mod offsets;
+mod control;
+mod return_notice;
 mod mano_amiga;
 mod parametros;
+mod call_types;
+mod class_constants;
+mod constant_validation;
 mod pattern;
 mod predictor;
+mod optimization;
+mod signals;
+mod serialization;
+mod tuning;
+#[cfg(any(test, feature = "transformer-lab"))]
+pub mod observation;
+#[cfg(any(test, feature = "transformer-lab"))]
+type LabMeasurement = observation::Measurement;
+#[cfg(not(any(test, feature = "transformer-lab")))]
+type LabMeasurement = ();
 mod reflection;
+mod reflection_hooks;
+mod reflection_native;
+mod reflection_export;
+mod random_values;
+mod reflection_types;
+mod reflection_attributes;
+mod property_metadata;
+mod parent_hooks;
+mod property_hooks;
+mod promoted_properties;
+mod property_types;
+mod property_references;
+mod property_access;
+mod unit_comparison;
 mod spl;
+mod streams;
+mod static_links;
 mod tipos;
 mod tokens;
 mod utc;
@@ -46,6 +121,7 @@ impl From<MissingToken> for String {
         format!("expected {}", token.0)
     }
 }
+#[inline]
 fn seek(t: &Tokens, target: &'static str) -> Result<usize, MissingToken> {
     t.iter()
         .position(|u| u.s() == target)
@@ -58,6 +134,11 @@ fn spelling(t: &Tokens) -> String {
     t.iter().map(T::s).collect()
 }
 fn qualify(ns: &str, n: &str) -> String {
+    let n = if n.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case("namespace\\")) {
+        &n[10..]
+    } else {
+        n
+    };
     if ns.is_empty() || n.starts_with('\\') {
         n.trim_start_matches('\\').to_owned()
     } else {
@@ -78,6 +159,9 @@ fn string(v: &V) -> R<String> {
         V::Bool(true) => Ok("1".into()),
         V::Null | V::Bool(false) => Ok(String::new()),
         V::Int(n) => Ok(n.to_string()),
+        V::Float(n) if n.is_nan() => Ok("NAN".into()),
+        V::Float(n) if *n == f64::INFINITY => Ok("INF".into()),
+        V::Float(n) if *n == f64::NEG_INFINITY => Ok("-INF".into()),
         V::Float(n) => Ok(n.to_string()),
         _ => Err(format!("string conversion of {}", v.kind())),
     }
@@ -143,10 +227,22 @@ impl std::ops::DerefMut for Context {
 // Share only lexical metadata. Any rebinding detaches the frame's scope.
 #[derive(Clone, Default)]
 struct Scope {
+    returns_ref: bool,
+    declaration_line: Option<u32>,
+    closing_line: Option<u32>,
+    doc_comment: Option<Rc<[u8]>>,
+    closure_container: String,
+    capture_order: Vec<String>,
+    deprecated: Option<Code>,
+    static_function: bool,
+    method_closure: bool,
+    function_closure: bool,
     file: Rc<PathBuf>,
+    source: Option<usize>,
     ns: String,
     aliases: Imports,
     imported_functions: Imports,
+    imported_constants: Imports,
     class: String,
     called: String,
     method: String,
@@ -171,12 +267,28 @@ impl Context {
 }
 #[derive(Default)]
 struct Frame {
+    live: iteration::Positions,
     suppression: usize,
+    capture_return_reference: bool,
     declared_constants: Vars,
     ctx: Context,
-    vars: Vars,
-    args: Vec<V>,
+    vars: symbols::Symbols,
+    args: Rc<[V]>,
     locals: Map<String, (Rc<PathBuf>, usize)>,
+}
+impl Frame {
+    fn for_call(ctx: Context, args: Rc<[V]>, capture_return_reference: bool, capacity: usize) -> Self {
+        Self {
+            live: iteration::Positions::default(),
+            suppression: 0,
+            capture_return_reference,
+            declared_constants: Vars::new(),
+            ctx,
+            vars: symbols::Symbols::with_capacity(capacity),
+            args,
+            locals: Map::new(),
+        }
+    }
 }
 // Generator status depends only on the immutable tokens. Calls and
 // reflection consult the same lazy flag, never the suspended frame.
@@ -200,13 +312,16 @@ impl Body {
 }
 struct Accessor {
     ctx: Context,
+    attributes: Code,
     body: Body,
     parameter: String,
     short: bool,
 }
 struct Function {
+    contract: Option<Rc<contracts::Prototype>>,
     attributes: Code,
     typed: bool,
+    result_contract: Option<Rc<call_types::ResultContract>>,
     ctx: Context,
     params: parametros::Parameters,
     body: Body,
@@ -215,30 +330,74 @@ struct Function {
 }
 #[derive(Default)]
 struct Class {
+    modifiers: Map<String,contracts::Modifiers>,
     cases: Vec<String>,
+    enum_backing: Option<String>,
     signatures: Map<String, Rc<Function>>,
     is_abstract: bool,
-    attributes: Code,
+    attributes: Option<reflection_attributes::Declaration>,
+    property_attributes: Map<String, reflection_attributes::Declaration>,
+    constant_attributes: Map<String, reflection_attributes::Declaration>,
+    doc_comment: Option<Rc<[u8]>>,
+    origin: Option<(Rc<PathBuf>, u32, u32)>,
+    member_comments: Map<String, Rc<[u8]>>,
     hooks: Map<(String, bool), Rc<Accessor>>,
+    hook_contract: property_hooks::Contracts,
     methods: Map<String, Rc<Function>>,
+    method_order: Vec<String>,
     base: String,
     interfaces: Vec<String>,
     fields: Vars,
     declared: String,
     visibility: Map<String, String>,
+    set_visibility: Map<String, property_access::Setter>,
+    allow_dynamic: bool,
+    readonly_class: bool,
     field_order: Vec<String>,
+    property_order: Vec<String>,
+    field_types: Map<String, String>,
+    field_contracts: Map<String, (call_types::Contract, Context)>,
+    no_field_default: HashSet<String>,
     static_order: Vec<String>,
     static_defaults: Vars,
     statics: Vars,
     constants: Vars,
+    constant_order: Vec<String>,
+    typed_constants: Map<String, class_constants::TypedConstant>,
     kind: String,
 }
 struct Names<'a>(
     &'a Map<ObjectId, String>,
     &'a Map<String, Class>,
     &'a Map<ObjectId, Map<ObjectId, (V, V, usize)>>,
+    &'a Map<ObjectId, lazy_objects::State>,
+    &'a Map<ObjectId, array_object::Storage>,
+    &'a Map<ObjectId, streams::Stream>,
 );
 impl super::var_dump::RuntimeNames for Names<'_> {
+    fn resource(&self, id: ObjectId) -> Option<(i64, bool)> {
+        self.5.get(&id).map(|stream| (stream.number,stream.open()))
+    }
+    fn array_object_storage(&self, id: ObjectId) -> Option<&V> {
+        self.4.get(&id).map(|storage| &storage.value)
+    }
+    fn lazy_label(&self, id: ObjectId) -> Option<&[u8]> {
+        self.3.get(&id)?.label()
+    }
+    fn lazy_instance(&self, id: ObjectId) -> Option<&V> {
+        self.3.get(&id)?.instance()
+    }
+    fn field_type(&self, id: ObjectId, key: &[u8]) -> Option<&str> {
+        let mut name = self.0.get(&id)?;
+        let key = std::str::from_utf8(key).ok()?;
+        while let Some(class) = self.1.get(&name.to_ascii_lowercase()) {
+            if class.fields.contains_key(key) {
+                return class.field_types.get(key).map(String::as_str);
+            }
+            name = &class.base;
+        }
+        None
+    }
     fn is_enum(&self, id: ObjectId) -> bool {
         self.0
             .get(&id)
@@ -280,22 +439,37 @@ impl super::var_dump::RuntimeNames for Names<'_> {
     }
 }
 struct Request {
+    exit_status: Option<i32>,
+    skip_finalizers: bool,
     predict: bool,
     types: tipos::TypePredictor,
     methods: predictor::Methods,
     units: Units,
+    class_links: unit_linking::Classes,
     spl: Map<ObjectId, spl::State>,
     thrown: Option<V>,
     zones: Map<ObjectId, String>,
     dates: Map<ObjectId, (i64, u32)>,
     weak_refs: Map<ObjectId, ObjectId>,
     finalized: HashSet<ObjectId>,
-    ghosts: Map<ObjectId, V>,
+    lazy_objects: Map<ObjectId, lazy_objects::State>,
+    debug_active: HashSet<ObjectId>,
+    json_error: Option<json_values::Failure>,
     object_maps: Map<ObjectId, Map<ObjectId, (V, V, usize)>>,
+    array_objects: Map<ObjectId, array_object::Storage>,
     generators: Map<ObjectId, generators::Generator>,
+    fibers: Map<ObjectId, fibers::State>,
+    active_fibers: Vec<V>,
+    fiber_error_reporting: Map<ObjectId, i32>,
+    silence_base: Option<(i32, i32)>,
+    closing_fiber: usize,
     iterators: Map<ObjectId, (Vec<(V, V)>, usize)>,
     settings: crate::ini::Settings,
     reflected_classes: Map<ObjectId, String>,
+    reflected_types: Map<ObjectId, reflection_types::ReflectedType>,
+    reflected_hooks: Map<ObjectId, Rc<Accessor>>,
+    reflected_native: Map<ObjectId, reflection_native::NativeReflection>,
+    native_parameters: Map<ObjectId, reflection_native::NativeParameter>,
     parameters: Map<ObjectId, (Rc<Function>, usize)>,
     active_hooks: HashSet<(ObjectId, String, &'static str)>,
     shutdown: Vec<(V, Vec<V>)>,
@@ -305,12 +479,15 @@ struct Request {
     heap: Heap,
     mode: ArrayMode,
     declared: Vars,
-    globals: Vars,
+    globals: symbols::Symbols,
     constants: Registry,
+    resolving_constants: Vec<(String, String)>,
     aliases: Map<String, String>,
     classes: Map<String, Class>,
+    declared_types: Vec<(String, String)>,
     objects: Map<ObjectId, String>,
     named_callbacks: Map<ObjectId, (Context, String)>,
+    trampolines: Map<ObjectId, trampolines::Trampoline>,
     closures: Map<ObjectId, Rc<Function>>,
     locals: Map<(Rc<PathBuf>, usize), V>,
     functions: Map<String, Rc<Function>>,
@@ -324,16 +501,29 @@ struct Request {
     buffers: Vec<(usize, V)>,
     in_buffer: bool,
     status: Option<i64>,
-    streams: Map<ObjectId, (std::io::Cursor<Vec<u8>>, bool, String)>,
+    streams: Map<ObjectId, streams::Stream>,
+    next_stream: i64,
     handlers: Map<String, Vec<V>>,
+    error_masks: Vec<i32>,
+    handling_warning: bool,
+    active_deprecations: HashSet<String>,
+    last_diagnostic: Option<diagnostic_events::LastDiagnostic>,
     reflections: Map<ObjectId, Rc<Function>>,
+    reflected_attributes: Map<ObjectId, reflection_attributes::Reflected>,
+    call_trace: call_trace::CallTrace,
+    sensitive_values: Map<ObjectId, V>,
+    property_references: Map<crate::ReferenceId, Vec<property_references::Owner>>,
     depth: usize,
+    #[cfg(feature = "transformer-lab")]
+    peak_depth: usize,
     collect_at: usize,
+    observes_collection: bool,
     work: usize,
     remaining: usize,
     loads: usize,
 }
 enum Flow {
+    Jump(String),
     Next,
     Return(V),
     Break,
@@ -358,11 +548,21 @@ pub fn run_configured(
     predict: bool,
     report: bool,
 ) -> R<Vec<u8>> {
+    run_configured_status(source,file,mode,settings,predict,report).map(|(bytes,_)|bytes)
+}
+pub fn run_configured_status(
+    source: Vec<u8>,
+    file: PathBuf,
+    mode: ArrayMode,
+    settings: crate::ini::Settings,
+    predict: bool,
+    report: bool,
+) -> R<(Vec<u8>,i32)> {
     if source.len() > SOURCE_LIMIT {
         return Err("source limit".into());
     }
     with_worker(false, move |_| {
-        execute_request(source, file, mode, settings, predict, report, None)
+        execute_request(source, file, mode, settings, predict, report, None, None)
     })
 }
 
@@ -393,10 +593,20 @@ impl Worker {
         settings: crate::ini::Settings,
         predict: bool,
     ) -> R<Vec<u8>> {
+    self.run_status(source,file,mode,settings,predict).map(|(bytes,_)|bytes)
+}
+    pub fn run_status(
+        &mut self,
+        source: Vec<u8>,
+        file: PathBuf,
+        mode: ArrayMode,
+        settings: crate::ini::Settings,
+        predict: bool,
+    ) -> R<(Vec<u8>,i32)> {
         if source.len() > SOURCE_LIMIT {
             return Err("source limit".into());
         }
-        execute_request(source, file, mode, settings, predict, false, self.cache.clone())
+        execute_request(source, file, mode, settings, predict, false, self.cache.clone(), None)
     }
 
     pub fn clear(&mut self) {
@@ -418,30 +628,46 @@ fn execute_request(
     predict: bool,
     report: bool,
     shared: Option<Shared>,
-) -> R<Vec<u8>> {
+    _observation: Option<&mut LabMeasurement>,
+) -> R<(Vec<u8>,i32)> {
     let root = file.parent().ok_or("missing root")?.to_owned();
     let file = Rc::new(file);
     let mut units = Units::default();
     units.shared = shared;
     let mut req = Request {
+        exit_status: None,
+        skip_finalizers: false,
         predict,
         types: Default::default(),
-        methods: Default::default(),
+        methods: predictor::Methods::new(predict),
         units,
+        class_links: Default::default(),
         spl: Map::new(),
         thrown: None,
         zones: Map::new(),
         dates: Map::new(),
         weak_refs: Map::new(),
         finalized: HashSet::new(),
-        ghosts: Map::new(),
+        lazy_objects: Map::new(),
+        debug_active: HashSet::new(),
+        json_error: None,
         object_maps: Map::new(),
+        array_objects: Map::new(),
         generators: Map::new(),
+        fibers: Map::new(),
+        active_fibers: Vec::new(),
+        fiber_error_reporting: Map::new(),
+        silence_base: None,
+        closing_fiber: 0,
         iterators: Map::new(),
         settings,
         root,
         active_hooks: HashSet::new(),
         reflected_classes: Map::new(),
+        reflected_types: Map::new(),
+        reflected_hooks: Map::new(),
+        reflected_native: Map::new(),
+        native_parameters: Map::new(),
         parameters: Map::new(),
         shutdown: vec![],
         locale: "en_US_POSIX".into(),
@@ -449,12 +675,15 @@ fn execute_request(
         heap: Heap::new(4096, 256, 64 * 1024 * 1024),
         mode,
         declared: Map::new(),
-        globals: Map::new(),
+        globals: symbols::Symbols::default(),
         constants: Registry::new(),
+        resolving_constants: Vec::new(),
         aliases: Map::new(),
         classes: Map::new(),
+        declared_types: Vec::new(),
         objects: Map::new(),
         named_callbacks: Map::new(),
+        trampolines: Map::new(),
         closures: Map::new(),
         locals: Map::new(),
         functions: Map::new(),
@@ -467,10 +696,22 @@ fn execute_request(
         in_buffer: false,
         status: None,
         streams: Map::new(),
+        next_stream: 5,
         handlers: Map::new(),
+        error_masks: Vec::new(),
+        handling_warning: false,
+        active_deprecations: HashSet::new(),
+        last_diagnostic: None,
         reflections: Map::new(),
+        reflected_attributes: Map::new(),
+        call_trace: Default::default(),
+        sensitive_values: Map::new(),
+        property_references: Map::new(),
         depth: 0,
+        #[cfg(feature = "transformer-lab")]
+        peak_depth: 0,
         collect_at: 1,
+        observes_collection: false,
         work: 1_000_000,
         remaining: 8 * 1024 * 1024,
         loads: 0,
@@ -488,31 +729,78 @@ fn execute_request(
         req.globals.insert(k.into(), V::Array(req.array()));
     }
     let mut frame = Frame::default();
+    let origin = req.call_trace.source(file.clone(), &source);
+    frame.ctx.source = Some(origin);
     frame.ctx.file = file;
+    frame.vars.insert("$argc".into(), V::Int(1));
+    frame.vars.insert("$argv".into(), req.list(&[text(&frame.ctx.file.to_string_lossy())?])?);
     let unit = req.units.prepare(source)?;
+    req.call_trace.register_declarations(origin, &unit);
+    req.observes_collection = gc_boundaries::mentions_collection(&unit.code);
+    req.index_classes(&frame.ctx, &unit.code);
     if unit.globals {
         req.bind_imports(&mut frame, &unit.code)?;
     }
-    req.block(&mut frame, &unit.code)?;
+    let entry = match req.validate_unit_initializers(&frame.ctx, &unit.code)
+        .and_then(|()| req.index_functions(&frame.ctx, &unit.code))
+        .and_then(|()| req.block(&mut frame, &unit.code))
+    {
+        Ok(Flow::Jump(_)) => Err("unresolved label".into()),
+        result => result.map(|_| ()),
+    };
+    let entry = if entry.is_err() && req.thrown.is_some() && !req.generators.is_empty() {
+        let collection = req.collect_reachable(&frame, false);
+        if collection.is_err() { collection } else { entry }
+    } else {
+        entry
+    };
+    req.complete_phase(entry)?;
+    let mut status = req.exit_status.take().unwrap_or(0);
     let mut i = 0;
     while let Some((cb, values)) = req.shutdown.get(i) {
         let cb = cb.share();
         let args = values.iter().map(V::share).collect();
-        req.invoke(&cb, args)?;
+        let site = req.call_trace.site.take();
+        let outcome = req.invoke(&cb, args);
+        req.call_trace.site = site;
+        req.complete_phase(outcome)?;
+        if let Some(code) = req.exit_status.take() {
+            status = code;
+            break;
+        }
         i += 1;
     }
     for _ in 0..4096 {
+        if req.skip_finalizers { break; }
         let Some(id) = req.finalizers().pop() else {
             break;
         };
-        req.destruct(id)?;
+        let outcome = req.destruct(id);
+        req.complete_phase(outcome)?;
+        if let Some(code) = req.exit_status.take() {
+            status = code;
+        }
     }
-    if !req.finalizers().is_empty() {
+    if !req.skip_finalizers && !req.finalizers().is_empty() {
         return Err("destructor limit".into());
     }
-    req.close_generators(true)?;
+    if !req.skip_finalizers {
+        let outcome = req.close_generators(true);
+        req.complete_phase(outcome)?;
+    }
     while !req.buffers.is_empty() {
-        req.finish_buffer(false)?;
+        let outcome = req.finish_buffer(false);
+        req.complete_phase(outcome)?;
+    }
+    status = req.exit_status.take().unwrap_or(status);
+    #[cfg(any(test, feature = "transformer-lab"))]
+    if let Some(signals) = _observation.filter(|_| status == 0 && predict) {
+        signals.signals = observation::snapshot(&req);
+        signals.outcome = req.methods.policy.outcome;
+        #[cfg(feature = "transformer-lab")]
+        {
+            signals.training = observation::training_snapshot(&req);
+        }
     }
     if report {
         let (hits, misses) = req.types.counts();
@@ -521,12 +809,12 @@ fn execute_request(
             req.methods.hits, req.methods.misses, hits, misses, req.methods.skipped, req.units.hits, req.units.scans
         );
     }
-    Ok(req.output)
+    Ok((req.output,status))
 }
 impl Request {
     fn visible(&self, id: ObjectId, key: &str, f: &Frame) -> bool {
         use super::var_dump::RuntimeNames;
-        let table = Names(&self.objects, &self.classes, &self.object_maps);
+        let table = Names(&self.objects, &self.classes, &self.object_maps, &self.lazy_objects, &self.array_objects, &self.streams);
         let Some((owner, visibility)) = table.field_owner(id, key.as_bytes()) else {
             return true;
         };
@@ -534,6 +822,9 @@ impl Request {
         match visibility {
             "private" => owner.eq_ignore_ascii_case(caller),
             "protected" => {
+                let owner = self.objects.get(&id)
+                    .and_then(|class| self.reflected_property_owner(class,key))
+                    .map_or(owner,|decl| self.setter_owner(decl,key,property_access::Setter::Protected));
                 !caller.is_empty() && (self.is_a(caller, owner) || self.is_a(owner, caller))
             }
             _ => true,
@@ -565,7 +856,7 @@ impl Request {
             }
             let id = self
                 .heap
-                .reference_for(&lookup(&frame.vars, &k))
+                .reference_for(&frame.vars.snapshot(&k))
                 .map_err(|_| "global limit")?;
             self.globals.insert(k.clone(), V::Reference(id));
             frame.vars.insert(k, V::Reference(id));
@@ -577,18 +868,16 @@ impl Request {
         Err(msg)
     }
     fn finalizers(&self) -> Vec<ObjectId> {
-        if !self
-            .classes
-            .values()
-            .any(|c| c.methods.contains_key("__destruct"))
-        {
+        if self.fibers.is_empty() && !self.classes.values().any(|c| c.methods.contains_key("__destruct")) {
             return Vec::new();
         }
         let mut ids: Vec<_> = self
             .objects
             .iter()
             .filter_map(|(id, c)| {
-                (!self.finalized.contains(id) && self.method(c, "__destruct").is_some())
+                (!self.finalized.contains(id) && !self.lazy_objects.contains_key(id)
+                    && (self.fibers.get(id).is_some_and(fibers::State::needs_close)
+                        || self.method(c, "__destruct").is_some()))
                     .then_some(*id)
             })
             .collect();
@@ -597,6 +886,9 @@ impl Request {
     }
     fn destruct(&mut self, id: ObjectId) -> R<()> {
         self.finalized.insert(id);
+        if self.fibers.get(&id).is_some_and(fibers::State::needs_close) {
+            return self.force_close_fiber(id);
+        }
         self.dispatch(&Frame::default(), &V::Object(id), "__destruct", vec![])?;
         Ok(())
     }
@@ -604,6 +896,9 @@ impl Request {
         if self.depth != self.collect_at || self.heap.live_slots() == 0 {
             return Ok(());
         }
+        self.collect_reachable(f, self.observes_collection)
+    }
+    fn collect_reachable(&mut self, f: &Frame, preserve_cycles: bool) -> R<()> {
         loop {
             let mut roots: Vec<&V> = self
                 .globals
@@ -614,8 +909,27 @@ impl Request {
                 .chain(self.locals.values())
                 .chain(self.stack.iter())
                 .collect();
-            roots.extend(self.ghosts.values());
+            roots.extend(self.thrown.iter());
+            roots.extend(&self.active_fibers);
             let mut entries = vec![];
+            let mut owned = vec![];
+            self.call_trace.roots(&mut roots, &mut entries);
+            entries.extend(self.sensitive_values.iter().map(|(&owner, value)| (owner, owner, value)));
+            for (&id, state) in &self.fibers {
+                let mut values = Vec::new();
+                state.roots(&mut values);
+                if self.observes_collection {
+                    owned.extend(values.into_iter().map(|value| (id, value)));
+                } else {
+                    entries.extend(values.into_iter().map(|value| (id, id, value)));
+                }
+            }
+            for (id, storage) in &self.array_objects { entries.push((*id, *id, &storage.value)); }
+            for (id, state) in &self.lazy_objects {
+                if let Some(value) = state.ownership() {
+                    entries.push((*id, *id, value));
+                }
+            }
             for (id, map) in &self.object_maps {
                 for (key, (k, v, _)) in map {
                     if self
@@ -648,13 +962,24 @@ impl Request {
                 roots.extend(c.static_defaults.values());
                 roots.extend(c.constants.values());
             }
-            for cb in self
-                .closures
-                .values()
-                .chain(self.reflections.values())
-                .chain(self.functions.values())
-            {
-                roots.extend(cb.captures.values());
+            if self.observes_collection {
+                for (&owner, callable) in self.closures.iter().chain(self.reflections.iter()) {
+                    owned.extend(callable.captures.values().map(|value| (owner, value)));
+                }
+                for callable in self.functions.values() {
+                    roots.extend(callable.captures.values());
+                }
+            } else {
+                for callable in self.closures.values().chain(self.reflections.values()).chain(self.functions.values()) {
+                    roots.extend(callable.captures.values());
+                }
+            }
+            for (&owner, trampoline) in &self.trampolines {
+                if self.observes_collection {
+                    owned.push((owner, &trampoline.target));
+                } else {
+                    entries.push((owner, owner, &trampoline.target));
+                }
             }
             for stack in self.handlers.values() {
                 roots.extend(stack)
@@ -667,10 +992,12 @@ impl Request {
                 roots.extend(args)
             }
             let finalizers = self.finalizers();
-            let (pending, work) = self
-                .heap
-                .collect_units(roots, entries, &finalizers, self.work)
-                .map_err(|_| "unit collection")?;
+            let result = if self.observes_collection {
+                self.heap.collect_unit_cycles(roots, entries, &owned, &finalizers, self.work, preserve_cycles)
+            } else {
+                self.heap.collect_units(roots, entries, &finalizers, self.work)
+            };
+            let (pending, work) = result.map_err(|_| "unit collection")?;
             self.work = self.work.checked_sub(work).ok_or("collection work")?;
             if let Some(id) = pending {
                 self.destruct(id)?
@@ -682,21 +1009,33 @@ impl Request {
         self.finalized.retain(|id| self.heap.is_live(*id));
         self.zones.retain(|id, _| self.heap.is_live(*id));
         self.dates.retain(|id, _| self.heap.is_live(*id));
-        self.ghosts.retain(|id, _| self.heap.is_live(*id));
+        self.lazy_objects.retain(|id, _| self.heap.is_live(*id));
+        self.array_objects.retain(|id, _| self.heap.is_live(*id));
         self.object_maps.retain(|id, map| {
             map.retain(|key, _| self.heap.is_live(*key));
             self.heap.is_live(*id)
         });
         self.spl.retain(|id, _| self.heap.is_live(*id));
         self.close_generators(false)?;
+        self.prune_property_references();
+        self.fibers.retain(|id, _| self.heap.is_live(*id));
+        self.fiber_error_reporting.retain(|id, _| self.fibers.contains_key(id));
         self.iterators.retain(|id, _| self.heap.is_live(*id));
         self.objects.retain(|id, _| self.heap.is_live(*id));
         self.streams.retain(|id, _| self.heap.is_live(*id));
         self.parameters.retain(|id, _| self.heap.is_live(*id));
         self.reflections.retain(|id, _| self.heap.is_live(*id));
+        self.reflected_types.retain(|id, _| self.heap.is_live(*id));
+        self.reflected_hooks.retain(|id, _| self.heap.is_live(*id));
+        self.reflected_native.retain(|id, _| self.heap.is_live(*id));
+        self.native_parameters.retain(|id, _| self.heap.is_live(*id));
+        self.reflected_attributes.retain(|id, _| self.heap.is_live(*id));
+        self.call_trace.raised.retain(|id, _| self.heap.is_live(*id));
+        self.sensitive_values.retain(|id, _| self.heap.is_live(*id));
         self.reflected_classes
             .retain(|id, _| self.heap.is_live(*id));
         self.named_callbacks.retain(|id, _| self.heap.is_live(*id));
+        self.trampolines.retain(|id, _| self.heap.is_live(*id));
         self.closures.retain(|id, _| self.heap.is_live(*id));
         Ok(())
     }
@@ -706,6 +1045,10 @@ impl Request {
             return Err("unit call limit".into());
         }
         self.depth += 1;
+        #[cfg(feature = "transformer-lab")]
+        {
+            self.peak_depth = self.peak_depth.max(self.depth);
+        }
         Ok(())
     }
     fn array(&self) -> PhpArray {
@@ -735,7 +1078,11 @@ impl Request {
         }
         let parent = f.ctx.file.parent().ok_or("unit folder")?;
         let path = crate::compiler::local_files::include_candidate(&self.root, parent, name)
-            .canonicalize().map_err(|_| "module not found")?;
+            .canonicalize().map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => "module not found",
+                std::io::ErrorKind::PermissionDenied => "module permission denied",
+                _ => "module path could not be resolved",
+            })?;
         if !path.starts_with(&self.root) {
             return Err("outside local PHP file set".into());
         }
@@ -769,14 +1116,17 @@ impl Request {
             return Err("unit load limit".into());
         }
         let data = self.read_sized(&path, info.len())?;
+        let origin = self.call_trace.source(path.clone(), &data);
         let unit = self
             .units
             .prepare(data)
             .map_err(|e| format!("{} {e}", path.display()))?;
+        self.call_trace.register_declarations(origin, &unit);
         let old = std::mem::replace(
             &mut f.ctx,
             Context(Rc::new(Scope {
                 file: path,
+                source: Some(origin),
                 ..Default::default()
             })),
         );
@@ -787,7 +1137,9 @@ impl Request {
             }
             self.collect_at = self.depth + 1;
         }
-        let result = self.block(f, &unit.code);
+        let result = self.validate_unit_initializers(&f.ctx, &unit.code)
+            .and_then(|()| self.index_functions(&f.ctx, &unit.code))
+            .and_then(|()| self.block(f, &unit.code));
         self.collect_at = level;
         f.ctx = old;
         match result? {
@@ -799,7 +1151,7 @@ impl Request {
     fn block(&mut self, f: &mut Frame, t: &Tokens) -> R<Flow> {
         self.enter(t.len() + 1)?;
         let mut i = 0;
-        let result = self.statements(f, t, &mut i);
+        let result = self.execute_block(f, t, &mut i);
         self.depth -= 1;
         result.map_err(|e| {
             if e.contains(" at ") {
@@ -820,15 +1172,18 @@ impl Request {
             }
             let a = &t[*i..];
             if self.depth == self.collect_at
-                && s(a, 0) == "gc_collect_cycles"
+                && s(a, 0).eq_ignore_ascii_case("gc_collect_cycles")
+                && self.function_at(&f.ctx, s(a, 0)).is_none()
                 && s(a, 1) == "("
                 && a[1].body().is_empty()
                 && s(a, 2) == ";"
             {
-                if *i == 0 {
-                    self.collect_statement(f)?
-                }
+                self.collect_reachable(f, false)?;
                 *i += 3;
+                continue;
+            }
+            if s(a,1)==":" && control::label(s(a,0)) {
+                *i+=2;
                 continue;
             }
             match s(a, 0) {
@@ -859,10 +1214,12 @@ impl Request {
                 {
                     let n = seek(a, "{")?;
                     let file = f.ctx.file.clone();
+                    let source = f.ctx.source;
                     let ctx = std::mem::replace(
                         &mut f.ctx,
                         Context(Rc::new(Scope {
                             file,
+                            source,
                             ns: spelling(&a[1..n]),
                             ..Default::default()
                         })),
@@ -877,7 +1234,6 @@ impl Request {
                 }
                 "class" | "interface" | "trait" | "enum" => {
                     let b = seek(a, "{")?;
-                    self.declare(f, &a[..b], a[b].body())?;
                     let mut start = *i;
                     while start > 0
                         && matches!(s(t, start - 1), "final" | "abstract" | "readonly" | "[")
@@ -885,15 +1241,13 @@ impl Request {
                         start -= 1
                     }
                     let prefix = &t[start..*i];
+                    if !self.is_linked_class(&f.ctx, &a[0]) {
+                        self.declare(f, &a[..b], &a[b], prefix)?;
+                    }
                     let id = qualify(&f.ctx.ns, s(a, 1)).to_ascii_lowercase();
                     if let Some(class) = self.classes.get_mut(&id) {
-                        class.is_abstract = seek(prefix, "abstract").is_ok();
-                        class.attributes = prefix
-                            .iter()
-                            .filter(|x| x.s() == "[")
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .into();
+                        class.attributes = reflection_attributes::Declaration::read(prefix, &f.ctx)
+                            .map(|attributes| attributes.in_class(&class.declared));
                     }
                     *i += b + 1;
                     continue;
@@ -906,9 +1260,11 @@ impl Request {
                     while start > 0 && s(t, start - 1) == "[" {
                         start -= 1
                     }
-                    let func = self.function(f, &t[start..=*i + b], false)?;
-                    if self.functions.insert(name, func).is_some() {
-                        return Err("duplicate function".into());
+                    if !self.is_linked_function(&f.ctx, &a[0]) {
+                        let func = self.function(f, &t[start..=*i + b], false)?;
+                        if self.functions.insert(name, func).is_some() {
+                            return Err("duplicate function".into());
+                        }
                     }
                     *i += b + 1;
                     continue;
@@ -923,6 +1279,16 @@ impl Request {
                         return Err("try requires catch or finally".into());
                     }
                     let mut result = self.block(f, a[1].body());
+                    // Complete destruction before choosing a handler. Keep return
+                    // values and other pending flows outside this collection boundary.
+                    let unwind_generators = result.is_err() && self.thrown.is_some()
+                        && !self.generators.is_empty();
+                    if matches!(result, Ok(Flow::Next)) || unwind_generators {
+                        if let Err(error) = self.collect_statement(f) {
+                            if self.thrown.is_none() { return Err(error); }
+                            result = Err(error);
+                        }
+                    }
                     if result.is_err() {
                         if let Some(value) = self.thrown.take() {
                             let class = self.object_class(&value)?;
@@ -1067,7 +1433,7 @@ impl Request {
                         }
                         match self.block(f, a[2].body())? {
                             Flow::Break => break,
-                            v @ Flow::Return(_) => return Ok(v),
+                            v @ (Flow::Return(_) | Flow::Jump(_)) => return Ok(v),
                             _ => {}
                         }
                         for item in parts(step) {
@@ -1077,46 +1443,25 @@ impl Request {
                     *i += 3;
                     continue;
                 }
+                "do" if s(a,1)=="{" && s(a,2)=="while" && s(a,3)=="(" && s(a,4)==";" => {
+                    loop {
+                        match self.block(f,a[1].body())? {
+                            Flow::Break=>break,
+                            Flow::Next|Flow::Continue=>{},
+                            other=>return Ok(other)
+                        }
+                        if !yes(&self.eval(f,a[3].body())?)? { break; }
+                    }
+                    *i+=5;
+                    continue;
+                }
                 "foreach" | "while" => {
                     let h = at(a, 1)?.body();
                     let (block, end) = generators::statement_body(a, 2)?;
                     let body = &block;
-                    if s(a, 0) == "foreach" {
-                        let j = seek(h, "as")?;
-                        let src = self.eval(f, &h[..j])?;
-                        let mut cursor = if seek(&h[j + 1..], "&").is_ok() {
-                            let mut items = self.array();
-                            for (k, v) in values(&src)? {
-                                let id = self
-                                    .heap
-                                    .reference_for(&v)
-                                    .map_err(|_| "foreach reference")?;
-                                items
-                                    .set(key(&k)?, V::Reference(id))
-                                    .map_err(|_| "foreach slot")?;
-                            }
-                            let bound = V::Array(items);
-                            self.assign(f, &h[..j], bound.share())?;
-                            self.cursor(bound, false)?
-                        } else {
-                            self.cursor(src, false)?
-                        };
-                        while let Some(pair) = self.pull(&mut cursor, None)? {
-                            self.bind_iteration(f, &h[j + 1..], pair)?;
-                            match self.block(f, body)? {
-                                Flow::Break => break,
-                                v @ Flow::Return(_) => return Ok(v),
-                                _ => {}
-                            }
-                        }
-                    } else {
-                        while yes(&self.eval(f, h)?)? {
-                            match self.block(f, body)? {
-                                Flow::Break => break,
-                                v @ Flow::Return(_) => return Ok(v),
-                                _ => {}
-                            }
-                        }
+                    let flow=self.run_loop(f, &a[0], h, body)?;
+                    if !matches!(flow, Flow::Next) {
+                        return Ok(flow);
                     }
                     *i += end;
                     continue;
@@ -1125,6 +1470,7 @@ impl Request {
             }
             let n = seek(a, ";")?;
             let stmt = &a[..n];
+            if let Some(token) = stmt.first() { self.call_trace.location(f, token); }
             let body = &stmt[1..];
             match s(stmt, 0) {
                 "const" => {
@@ -1163,63 +1509,29 @@ impl Request {
                     f.vars.insert(name.into(), self.locals[&site].share());
                     f.locals.insert(name.into(), site);
                 }
-                "namespace" => {
-                    f.ctx.ns = spelling(body);
-                    f.ctx.aliases = Imports::default();
-                    f.ctx.imported_functions = Imports::default();
+                "namespace" => f.ctx.in_namespace(spelling(body)),
+                "use" => f.ctx.import(body)?,
+                "declare" if s(body, 0) == "(" && s(body[0].body(), 0) == "strict_types" => {
+                    self.call_trace.set_strict(&f.ctx, s(body[0].body(), 2) == "1");
                 }
-                "use" => {
-                    for item in parts(body) {
-                        if s(item, 0) == "const" {
-                            continue;
-                        }
-                        let functions = s(body, 0) == "function";
-                        let item = if s(item, 0) == "function" {
-                            &item[1..]
-                        } else {
-                            item
-                        };
-                        let len = seek(item, "as").unwrap_or(item.len());
-                        let target = spelling(&item[..len]).trim_start_matches('\\').to_owned();
-                        let alias = if len < item.len() {
-                            s(item, len + 1)
-                        } else {
-                            target.rsplit('\\').next().ok_or("alias")?
-                        }
-                        .to_ascii_lowercase();
-                        if functions {
-                            f.ctx.imported_functions.insert(alias, target);
-                        } else {
-                            f.ctx.aliases.insert(alias, target);
-                        }
-                    }
-                }
-                "declare" if s(body, 0) == "(" && s(body[0].body(), 0) == "strict_types" => {}
                 "return" => {
-                    return Ok(Flow::Return(if body.is_empty() {
+                    let result = if f.ctx.returns_ref {
+                        self.reference_return(f, &stmt[0], body)?
+                    } else if body.is_empty() {
                         V::Null
                     } else {
                         self.eval(f, body)?
-                    }))
+                    };
+                    return Ok(Flow::Return(result))
                 }
+                "goto" if body.len()==1 && control::label(body[0].s()) => return Ok(Flow::Jump(body[0].s().into())),
+                "exit" | "die" => return self.terminate(f,body),
                 "continue" => return Ok(Flow::Continue),
                 "break" => return Ok(Flow::Break),
                 "echo" | "print" => {
                     for seg in parts(body) {
-                        let mut val = self.eval(f, seg)?;
-                        if matches!(val, V::Object(_)) {
-                            val = self.dispatch(f, &val, "__toString", vec![])?;
-                        }
-                        if let V::Bytes(b) = val {
-                            crate::memory::reserve(&mut self.output, b.len(), OUTPUT_LIMIT)
-                                .map_err(|_| "output limit")?;
-                            self.output.extend(b.as_bytes());
-                            continue;
-                        }
-                        let msg = string(&val)?;
-                        crate::memory::reserve(&mut self.output, msg.len(), OUTPUT_LIMIT)
-                            .map_err(|_| "output limit")?;
-                        self.output.extend(msg.as_bytes());
+                        let val = self.eval(f, seg)?;
+                        self.emit_value(f,val)?;
                     }
                 }
                 "unset" if s(body, 0) == "(" => {
@@ -1227,15 +1539,8 @@ impl Request {
                         self.assign(f, dest, V::Undefined)?
                     }
                 }
-                "throw" => {
-                    let value = self.eval(f, body)?;
-                    let name = self.object_class(&value)?;
-                    if !self.is_a(&name, "Throwable") {
-                        return Err("invalid throwable".into());
-                    }
-                    self.thrown = Some(value);
-                    return Err(format!("uncaught {name}"));
-                }
+                "throw" => return self.throw_expression(f, body),
+                name if stmt.len() == 1 && name.starts_with('$') && !name.starts_with("$$") => {}
                 _ => {
                     self.eval(f, stmt)?;
                 }

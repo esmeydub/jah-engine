@@ -44,3 +44,16 @@ path = "suites/revisions.rs"
 [[test]]
 name = "scalars"
 path = "suites/scalars.rs"
+
+[workspace]
+members = ["crates/jah-types"]
+default-members = [".", "crates/jah-types"]
+resolver = "2"
+
+[features]
+# Explicit development-only observer. Production uses the default empty feature set.
+default = []
+transformer-lab = []
+
+[dependencies]
+jah-types = { path = "crates/jah-types" }

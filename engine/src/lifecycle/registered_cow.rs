@@ -36,14 +36,14 @@ impl Heap {
     /// Not a proof of full PHP reference counts; the VM uses a separate internal entry.
     /// max_work is a per-call logical estimate, not a global allocator budget.
     pub fn duplicate_registered_table(&self, source: &PhpArray, max_work: usize) -> Result<PhpArray, RegisteredCowError> {
-        let mut left = max_work.min(self.work_limit);
+        let mut left = max_work.min(self.limits.work);
         self.duplicate_registered_table_impl(source,&mut left,false)
     }
     // Internal only: compiler + instruction verifier establish that each register
     // binding is a named scalar location or a prepared call argument/parameter,
     // and every array owner is semantic, including by-value parameters.
     pub(crate) fn duplicate_flat_vm_table(&self, source: &PhpArray, remaining: &mut usize) -> Result<PhpArray, RegisteredCowError> {
-        let start=(*remaining).min(self.work_limit);
+        let start=(*remaining).min(self.limits.work);
         let mut left=start;
         let result=self.duplicate_registered_table_impl(source,&mut left,true);
         *remaining-=start-left;
@@ -94,7 +94,7 @@ impl Heap {
     /// is published. Source and RHS must be from this explicit storage domain.
     pub fn assign_registered_scalar(&mut self, table: &mut PhpArray, key: &ArrayKey, rhs: &Value, max_work: usize) -> Result<(), RegisteredCowError> {
         if !scalar(rhs) { return Err(DataError::InvalidValue.into()); }
-        let mut left = max_work.min(self.work_limit);
+        let mut left = max_work.min(self.limits.work);
         charge(&mut left, 1)?;
         charge(&mut left, key.as_bytes().map_or(0, |b| b.len()).checked_mul(8).ok_or(HeapError::WorkLimit)?)?;
         // Charge one block replacement conservatively, including exclusive

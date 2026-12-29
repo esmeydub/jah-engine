@@ -114,3 +114,5 @@ mod r85_execution;
 mod r86_execution;
 #[path = "../tests/r87_execution.rs"]
 mod r87_execution;
+#[path = "../tests/r88_execution.rs"]
+mod r88_execution;

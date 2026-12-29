@@ -3,14 +3,25 @@
 pub struct Settings {
     pub(crate) error_reporting: i32,
     pub(crate) display_errors: bool,
+    native_fatal: bool,
+    pub(crate) assertions: i8,
+    precision: i8,
+    pub(crate) assertion_exceptions: bool,
+    ignore_exception_arguments: bool,
 }
 
 impl Settings {
     pub const E_ERROR: i32 = 1;
     pub const E_WARNING: i32 = 2;
     pub const E_PARSE: i32 = 4;
+    pub const E_CORE_ERROR: i32 = 1 << 4;
     pub const E_COMPILE_ERROR: i32 = 64;
+    pub const E_USER_ERROR: i32 = 1 << 8;
+    pub const E_USER_WARNING: i32 = 1 << 9;
+    pub const E_USER_NOTICE: i32 = 1 << 10;
+    pub const E_RECOVERABLE_ERROR: i32 = 1 << 12;
     pub const E_DEPRECATED: i32 = 1 << 13;
+    pub const E_USER_DEPRECATED: i32 = 1 << 14;
     pub const E_ALL: i32 = 30_719;
 
     pub(crate) fn error_constant(name: &[u8]) -> Option<i32> {
@@ -36,11 +47,26 @@ impl Settings {
 
     /// The PHPT display profile prints diagnostics inline and disables logging.
     pub const fn displayed() -> Self {
-        Self { error_reporting: Self::E_ALL, display_errors: true }
+        Self { error_reporting: Self::E_ALL, display_errors: true, native_fatal: false, ignore_exception_arguments: false, assertions: 1, assertion_exceptions: true, precision: 14 }
     }
+
+    pub fn with_native_fatal(mut self, enabled: bool) -> Self {
+        self.native_fatal = enabled;
+        self
+    }
+
+    pub(crate) fn precision(self) -> i8 { self.precision }
+
+    pub(crate) fn uses_native_fatal(self) -> bool { self.native_fatal }
+
+    pub(crate) fn ignores_exception_arguments(self) -> bool { self.ignore_exception_arguments }
 
     pub const fn displays(self, severity: i32) -> bool {
         self.display_errors && self.error_reporting & severity != 0
+    }
+
+    pub(crate) fn assertion_mode(value: &str) -> Result<i8, &'static str> {
+        value.parse::<i8>().ok().filter(|&mode| (-1..=1).contains(&mode)).ok_or("unsupported zend.assertions value")
     }
 
     /// Recognize the deliberately bounded configuration syntax used by the CLI.
@@ -61,6 +87,25 @@ impl Settings {
                     "0" | "off" | "false" | "no" | "none" | "" => false,
                     "1" | "on" | "true" | "yes" => true,
                     _ => return Err("unsupported display_errors value"),
+                };
+            }
+            "zend.exception_ignore_args" => {
+                self.ignore_exception_arguments = match value {
+                    "0" | "Off" | "off" => false,
+                    "1" | "On" | "on" => true,
+                    _ => return Err("unsupported zend.exception_ignore_args value"),
+                };
+            }
+            "precision" => {
+                self.precision = value.parse().ok().filter(|value| (-1..=17).contains(value))
+                    .ok_or("precision must be between -1 and 17")?;
+            }
+            "zend.assertions" => self.assertions = Self::assertion_mode(value)?,
+            "assert.exception" => {
+                self.assertion_exceptions = match value.to_ascii_lowercase().as_str() {
+                    "1" | "on" | "yes" | "true" => true,
+                    "0" | "off" | "no" | "false" | "" => false,
+                    _ => return Err("unsupported assert.exception value"),
                 };
             }
             _ => return Err("unsupported INI directive"),

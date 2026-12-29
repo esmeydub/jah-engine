@@ -2,7 +2,8 @@
 use crate::{DataError, Value};
 use crate::memory::reserve;
 use crate::segments::Segments;
-use crate::lifecycle::table_links::TableElementLink;
+mod links;
+use crate::lifecycle::TableElementLink;
 use std::{collections::HashMap, rc::Rc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,33 +71,6 @@ impl Storage {
             Repr::Packed(v) => v.get(usize::try_from(key.as_int()?).ok()?),
             Repr::Segmented(v) => v.get(usize::try_from(key.as_int()?).ok()?),
             Repr::Mixed(m) => m.entries.get(*m.index.get(key)?).map(|(_, v)| v),
-        }
-    }
-    fn copy_links(&self) -> Result<Option<Box<HashMap<ArrayKey, TableElementLink>>>, DataError> {
-        let Some(links) = &self.links else { return Ok(None); };
-        let mut copy = HashMap::new();
-        copy.try_reserve(links.len()).map_err(|_| DataError::AllocationFailed)?;
-        for (key, link) in links.iter() { let _ = copy.insert(key.clone(), link.try_duplicate()?); }
-        Ok(Some(Box::new(copy)))
-    }
-    fn forget_link(&mut self, key: &ArrayKey) {
-        if let Some(links) = &mut self.links {
-            let _ = links.remove(key);
-            if links.is_empty() { self.links = None; }
-        }
-    }
-    fn set_linked(&mut self, key: ArrayKey, link: TableElementLink) -> Result<Option<Value>, DataError> {
-        // Keep the existing ledger alive until set succeeds. There is no
-        // fallible reservation between committing the slot and its token.
-        let mut links = self.links.take().unwrap_or_default();
-        if !links.contains_key(&key) && links.try_reserve(1).is_err() {
-            if !links.is_empty() { self.links = Some(links); }
-            return Err(DataError::AllocationFailed);
-        }
-        let result = self.set::<false>(key.clone(), Value::Reference(link.id()));
-        match result {
-            Ok(old) => { let _ = links.insert(key, link); self.links = Some(links); Ok(old) },
-            Err((error, _)) => { if !links.is_empty() { self.links = Some(links); } Err(error) },
         }
     }
     fn try_share_contents(&self) -> Result<Self, DataError> {
@@ -353,7 +327,7 @@ impl PhpArray {
     /// Explicit engine-only registration; raw `set` is a replacement of
     /// storage, not a PHP write through a reference cell.
     pub(crate) fn set_linked(&mut self, key: ArrayKey, link: TableElementLink) -> Result<Option<Value>, DataError> {
-        if self.get(&key).is_none() && self.len() >= self.inner.limit { return Err(DataError::LimitExceeded); }
+        if self.len() >= self.inner.limit && self.get(&key).is_none() { return Err(DataError::LimitExceeded); }
         if let Some(inner) = Rc::get_mut(&mut self.inner) { return inner.set_linked(key, link); }
         let mut next = self.inner.try_share_contents()?;
         let old = next.set_linked(key, link)?;
@@ -361,19 +335,12 @@ impl PhpArray {
         Ok(old)
     }
     pub fn set(&mut self, key: ArrayKey, value: Value) -> Result<Option<Value>, (DataError, Value)> {
-        // Integer-to-integer replacement of an existing exclusive packed slot
-        // changes neither physical depth nor the identity-edge count nor next key.
-        // All other cases retain the checked general COW/metadata path.
-        if matches!(&value, Value::Int(_)) {
-            if let Some(i) = key.as_int().and_then(|n| usize::try_from(n).ok()) {
-                if let Some(inner) = Rc::get_mut(&mut self.inner) {
-                    if let Repr::Packed(values) = &mut inner.repr {
-                        if let Some(slot) = values.get_mut(i) {
-                            if matches!(&*slot, Value::Int(_)) {
-                                return Ok(Some(std::mem::replace(slot, value)));
-                            }
-                        }
-                    }
+        // Replacing a scalar cannot alter identity edges, depth or the next
+        // index. Require exclusive storage all the way to the physical slot.
+        if plain_scalar(&value) {
+            if let Some(slot) = self.exclusive_entry_mut(&key) {
+                if plain_scalar(slot) {
+                    return Ok(Some(std::mem::replace(slot, value)));
                 }
             }
         }
@@ -382,7 +349,7 @@ impl PhpArray {
     #[inline(never)]
     fn set_general(&mut self, key: ArrayKey, value: Value) -> Result<Option<Value>, (DataError, Value)> {
         if matches!(&value, Value::Undefined) { return Err((DataError::InvalidValue,value)); }
-        if self.get(&key).is_none() && self.len() >= self.inner.limit { return Err((DataError::LimitExceeded,value)); }
+        if self.len() >= self.inner.limit && self.get(&key).is_none() { return Err((DataError::LimitExceeded,value)); }
         self.write_key::<false>(key, value)
     }
     fn write_key<const NEW_KEY: bool>(&mut self, key: ArrayKey, value: Value) -> Result<Option<Value>, (DataError, Value)> {

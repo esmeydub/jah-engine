@@ -32,16 +32,24 @@ impl Ancestor<'_> {
 }
 
 pub(super) trait RuntimeNames {
+    fn resource(&self, _id: ObjectId) -> Option<(i64,bool)> { None }
+    fn lazy_label(&self, id: ObjectId) -> Option<&[u8]>;
+    fn array_object_storage(&self, id: ObjectId) -> Option<&Value>;
+    fn lazy_instance(&self, id: ObjectId) -> Option<&Value>;
+    fn field_type(&self, id: ObjectId, key: &[u8]) -> Option<&str>;
     fn is_enum(&self,id:ObjectId)->bool;
     fn map_entries(&self,id:ObjectId)->Option<Vec<(&Value,&Value)>>;
     fn class_name(&self, id: ObjectId) -> Option<&str>;
     fn field_owner(&self, id: ObjectId, key: &[u8]) -> Option<(&str, &str)>;
 }
-pub(super) fn append_runtime(output: &mut Vec<u8>, value: &Value, limit: usize,
-    heap: &Heap, names: &dyn RuntimeNames) -> Result<(), Error> {
-    Dump { heap, names:Some(names), source:None,layout:None, classes:&[], limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output,value,0)
+pub(super) fn append_runtime(visible:&std::collections::HashMap<crate::ReferenceId,u8>, output: &mut Vec<u8>, value: &Value, limit: usize,
+    heap: &Heap, names: &dyn RuntimeNames, debug: Option<(ObjectId, &PhpArray)>, native_views: &std::collections::HashMap<ObjectId, PhpArray>) -> Result<(), Error> {
+    Dump { visible:Some(visible), heap, names:Some(names), debug, native_views:Some(native_views), source:None,layout:None, classes:&[], limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output,value,0)
 }
 struct Dump<'a> {
+    debug: Option<(ObjectId, &'a PhpArray)>,
+    native_views: Option<&'a std::collections::HashMap<ObjectId, PhpArray>>,
+    visible: Option<&'a std::collections::HashMap<crate::ReferenceId,u8>>,
     names: Option<&'a dyn RuntimeNames>,
     source: Option<trace::Source<'a>>,
     heap: &'a Heap,
@@ -55,7 +63,7 @@ pub(super) fn append(
     output: &mut Vec<u8>, value: &Value, limit: usize,
     heap: &Heap, source: Option<trace::Source<'_>>, classes: &[Class],
 ) -> Result<(), Error> {
-    Dump { names:None, heap, source,layout:source.map(|s|s.layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output, value, 0)
+    Dump { visible:None, debug:None, native_views:None, names:None, heap, source,layout:source.map(|s|s.layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] }.value(output, value, 0)
 }
 
 impl<'a> Dump<'a> {
@@ -79,7 +87,8 @@ impl<'a> Dump<'a> {
         if let Value::Reference(id) = input {
             let direct = heap.direct_reference_links(*id)?.total();
             let elements = heap.tracked_table_element_links(*id)?;
-            if direct >= 2 || elements >= 2 || (direct != 0 && elements != 0) {
+            let aliases = self.visible.and_then(|m| m.get(id)).copied().unwrap_or(0);
+            if (depth > 0 && (aliases >= 2 || (aliases > 0 && direct > 0))) || direct >= 2 || elements >= 2 || (direct != 0 && elements != 0) {
                 append_output(output, b"&", limit)?;
             }
         }
@@ -128,6 +137,11 @@ impl<'a> Dump<'a> {
                 append_output(output, b"}\n", limit)
             }
             Value::Object(id) => {
+                if let Some((number,open)) = self.names.and_then(|names| names.resource(*id)) {
+                    append_output(output,b"resource(",limit)?;
+                    append_integer(output,number,limit)?;
+                    return append_output(output,if open {b") of type (stream)\n"} else {b") of type (Unknown)\n"},limit);
+                }
                 if heap.throwable(*id)?.is_some() { return Err(Error::UnsupportedValue); }
                 if let Some(function)=heap.closure_function(*id)?{
                     return self.closure(output,*id,function,depth);
@@ -161,12 +175,60 @@ impl<'a> Dump<'a> {
                     append_output(output,case.as_bytes(),limit)?;
                     return append_output(output,b")\n",limit);
                 }
+                if let Some(label) = self.names.and_then(|n| n.lazy_label(*id)) {
+                    append_output(output, label, limit)?;
+                }
                 append_output(output, b"object(", limit)?;
                 append_output(output, name, limit)?;
                 append_output(output, b")#", limit)?;
                 append_size(output, heap.object_display_handle(*id)?, limit)?;
                 if name==b"Fiber" && self.layout.is_some_and(|l|l.internal_class) {return append_output(output,b" (0) {\n}\n",limit);}
                 append_output(output, b" (", limit)?;
+                if let Some(entries) = self.debug.filter(|(object, _)| depth == 0 && object == id)
+                    .map(|(_, fields)| fields).or_else(|| self.native_views.and_then(|views| views.get(id)))
+                {
+                    append_size(output, entries.len(), limit)?;
+                    append_output(output, b") {\n", limit)?;
+                    for index in 0..entries.len() {
+                        let (key, value) = entries.entry(index).ok_or(Error::InvalidProgram)?;
+                        indent(output, depth + 1, limit)?;
+                        if let Some(integer) = key.as_int() {
+                            append_output(output, b"[", limit)?;
+                            append_integer(output, integer, limit)?;
+                            append_output(output, b"]=>\n", limit)?;
+                        } else {
+                            append_output(output, b"[\"", limit)?;
+                            let bytes = key.as_bytes().ok_or(Error::InvalidProgram)?;
+                            let property = bytes.strip_prefix(b"\0")
+                                .and_then(|rest| rest.iter().position(|&byte| byte == 0).map(|index| (&rest[..index], &rest[index + 1..])));
+                            if let Some((owner, field)) = property {
+                                append_output(output, field, limit)?;
+                                if owner == b"*" {
+                                    append_output(output, b"\":protected", limit)?;
+                                } else {
+                                    append_output(output, b"\":\"", limit)?;
+                                    append_output(output, owner, limit)?;
+                                    append_output(output, b"\":private", limit)?;
+                                }
+                                append_output(output, b"]=>\n", limit)?;
+                            } else {
+                                append_output(output, bytes, limit)?;
+                                append_output(output, b"\"]=>\n", limit)?;
+                            }
+                        }
+                        self.value(output, value, depth + 1)?;
+                    }
+                    indent(output, depth, limit)?;
+                    return append_output(output, b"}\n", limit);
+                }
+                if let Some(instance) = self.names.and_then(|n| n.lazy_instance(*id)) {
+                    append_output(output, b"1) {\n", limit)?;
+                    indent(output, depth + 1, limit)?;
+                    append_output(output, b"[\"instance\"]=>\n", limit)?;
+                    self.value(output, instance, depth + 1)?;
+                    indent(output, depth, limit)?;
+                    return append_output(output, b"}\n", limit);
+                }
                 if let Some(entries)=self.names.and_then(|n|n.map_entries(*id)){
                     append_size(output,entries.len(),limit)?;
                     append_output(output,b") {\n",limit)?;
@@ -185,9 +247,16 @@ impl<'a> Dump<'a> {
                     }
                     indent(output,depth,limit)?;return append_output(output,b"}\n",limit)
                 }
-                append_size(output, fields.iter().filter(|(_,v)|!matches!(v,Value::Undefined)).count(), limit)?;
+                let array_storage = self.names.and_then(|n| n.array_object_storage(*id));
+                append_size(output, fields.iter().filter(|(_,v)|!matches!(v,Value::Undefined)).count()
+                    + usize::from(array_storage.is_some()), limit)?;
                 append_output(output, b") {\n", limit)?;
                 for (index,(key, field)) in fields.iter().enumerate() {
+                    if matches!(field, Value::Undefined)
+                        && self.names.is_some_and(|n| n.field_type(*id, key.as_bytes()).is_none())
+                    {
+                        continue;
+                    }
                     use super::class_authority::Visibility;
                     let meta=descriptor.and_then(|d|d.fields.get(index));
                     indent(output, depth + 1, limit)?;
@@ -215,10 +284,17 @@ impl<'a> Dump<'a> {
                     }
                     append_output(output, b"]=>\n", limit)?;
                     if matches!(field,Value::Undefined) {
-                        let ty=meta.and_then(|f|f.contract).ok_or(Error::InvalidProgram)?;
+                        let ty = meta.and_then(|f| f.contract).map(|ty| ty.name())
+                            .or_else(|| self.names.and_then(|n| n.field_type(*id, key.as_bytes())).map(str::as_bytes))
+                            .ok_or(Error::InvalidProgram)?;
                         indent(output,depth+1,limit)?;append_output(output,b"uninitialized(",limit)?;
-                        append_output(output,ty.name(),limit)?;append_output(output,b")\n",limit)?;
+                        append_output(output,ty,limit)?;append_output(output,b")\n",limit)?;
                     } else { self.value(output,field,depth+1)?; }
+                }
+                if let Some(storage) = array_storage {
+                    indent(output, depth + 1, limit)?;
+                    append_output(output, b"[\"storage\":\"ArrayObject\":private]=>\n", limit)?;
+                    self.value(output, storage, depth + 1)?;
                 }
                 indent(output, depth, limit)?;
                 append_output(output, b"}\n", limit)
@@ -270,7 +346,7 @@ pub(super) fn print_with_names(
     string_limit: usize, heap: &Heap, source: Option<trace::Source<'_>>, classes: &[Class],
     work: &mut usize, names: Option<&dyn RuntimeNames>,
 ) -> Result<Value, Error> {
-    let mut dump = Dump { names, source,heap, layout:source.map(|s|s.layout), classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
+    let mut dump = Dump { visible:None, debug:None, native_views:None, names, source,heap, layout:source.map(|s|s.layout), classes, limit: output_limit, path: [None; MAX_ARRAY_DEPTH + 1] };
     if wants_return {
         let value = heap.dereference(value)?;
         // A scalar already has the exact PHP string-conversion contract;
@@ -334,6 +410,10 @@ impl<'a> Dump<'a> {
                 sink.write(b")\n", work)
             },
             Value::Object(id) => {
+                if let Some((number,_)) = self.names.and_then(|names| names.resource(*id)) {
+                    sink.write(b"Resource id #",work)?;
+                    return sink.integer(number,work);
+                }
                 if heap.throwable(*id)?.is_some(){return Err(Error::UnsupportedValue)}
                 if let Some(function)=heap.closure_function(*id)?{
                     let source=self.source.filter(|s|!s.file.is_empty()).ok_or(Error::UnsupportedValue)?;
@@ -460,7 +540,7 @@ pub(super) fn debug_view(
     output: &mut Vec<u8>, id: ObjectId, view: Option<&PhpArray>, limit: usize,
     heap: &Heap, layout: &trace::Layout, classes: &[Class],
 ) -> Result<(), Error> {
-    let mut dump = Dump { names:None, source:None,heap, layout: Some(layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] };
+    let mut dump = Dump { visible:None, debug:None, native_views:None, names:None, source:None,heap, layout: Some(layout), classes, limit, path: [None; MAX_ARRAY_DEPTH + 1] };
     dump.path[0] = Some(Ancestor::Object(id));
     append_output(output, b"object(", limit)?;
     append_output(output, trace::object_name(heap, id, Some(layout), classes)?, limit)?;

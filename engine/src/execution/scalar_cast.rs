@@ -22,9 +22,12 @@ impl Decimal {
 enum Text<'a> { Shared(&'a ByteString), Fixed(&'static [u8]), Integer(Decimal), Float(FloatText) }
 impl<'a> Text<'a> {
     fn from_value(v: &'a Value) -> Result<Self, Error> {
+        Self::with_precision(v, 14)
+    }
+    fn with_precision(v: &'a Value, precision: i8) -> Result<Self, Error> {
         Ok(match v {
             Value::Bytes(s) => Self::Shared(s), Value::Int(n) => Self::Integer(Decimal::new(*n)),
-            Value::Float(n) => Self::Float(FloatText::new(*n)?),
+            Value::Float(n) => Self::Float(FloatText::render(*n,precision)?),
             Value::Bool(true) => Self::Fixed(b"1"), Value::Bool(false) | Value::Null => Self::Fixed(b""),
             _ => return Err(Error::UnsupportedOperands),
         })
@@ -46,6 +49,14 @@ pub(super) fn string_length(value: &Value) -> Result<i64, Error> {
         _ => Text::from_value(value)?.bytes().len(),
     };
     i64::try_from(len).map_err(|_| Error::ResourceLimit)
+}
+
+pub(super) fn scalar_text(value: &Value, limit: usize, precision: i8) -> Result<ByteString, Error> {
+    let text = Text::with_precision(value, precision)?;
+    if text.bytes().len() > limit {
+        return Err(DataError::LimitExceeded.into());
+    }
+    text.materialize(limit)
 }
 
 /// Compare borrowed scalar text under the cumulative byte-work budget.
@@ -114,7 +125,11 @@ pub(super) fn binary_hex(
 
 #[inline(never)]
 pub(super) fn concat(a: &Value, b: &Value, limit: usize, remaining: &mut usize) -> Result<Value, Error> {
-    let x = Text::from_value(a)?; let y = Text::from_value(b)?;
+    concat_precision(a, b, limit, remaining, 14)
+}
+
+pub(super) fn concat_precision(a: &Value, b: &Value, limit: usize, remaining: &mut usize, precision: i8) -> Result<Value, Error> {
+    let x = Text::with_precision(a, precision)?; let y = Text::with_precision(b, precision)?;
     let size = x.bytes().len().checked_add(y.bytes().len()).ok_or(DataError::SizeOverflow)?;
     if size > limit { return Err(DataError::LimitExceeded.into()); }
     charge(remaining, size.checked_add(1).ok_or(Error::ResourceLimit)?)?;
@@ -131,13 +146,14 @@ pub(super) fn interpolate<'a>(
     values: impl IntoIterator<Item = Result<&'a Value, Error>>,
     limit: usize,
     remaining: &mut usize,
+    precision: i8,
 ) -> Result<Value, Error> {
     let mut texts = [const { None }; super::MAX_INTERPOLATION_PARTS];
     let mut size = 0usize;
     let mut count = 0usize;
     for value in values {
         let part = texts.get_mut(count).ok_or(Error::InvalidProgram)?;
-        let text = Text::from_value(value?)?;
+        let text = Text::with_precision(value?, precision)?;
         size = size.checked_add(text.bytes().len()).ok_or(DataError::SizeOverflow)?;
         if size > limit { return Err(DataError::LimitExceeded.into()); }
         *part = Some(text);
@@ -177,10 +193,14 @@ fn checked_bytes<'a>(s: &'a ByteString, limit: usize, remaining: &mut usize) -> 
 }
 #[inline(never)]
 pub(super) fn apply(kind: CastKind, v: &Value, limit: usize, remaining: &mut usize) -> Result<Value, Error> {
+    apply_precision(kind, v, limit, remaining, 14)
+}
+
+pub(super) fn apply_precision(kind: CastKind, v: &Value, limit: usize, remaining: &mut usize, precision: i8) -> Result<Value, Error> {
     Ok(match kind {
         CastKind::Array|CastKind::Object=>return Err(Error::InvalidProgram),
         CastKind::String => {
-            let t = Text::from_value(v)?;
+            let t = Text::with_precision(v, precision)?;
             if t.bytes().len() > limit { return Err(DataError::LimitExceeded.into()); }
             charge(remaining, t.bytes().len().checked_add(1).ok_or(Error::ResourceLimit)?)?;
             Value::Bytes(t.materialize(limit)?)

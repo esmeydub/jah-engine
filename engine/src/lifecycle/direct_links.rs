@@ -23,7 +23,7 @@ impl DirectReferenceLinks {
 pub(super) struct ReferenceCell {
     pub(super) payload: Value,
     links: DirectReferenceLinks,
-    pub(super) table_anchor: Option<std::rc::Rc<()>>,
+    pub(super) table_anchor: Option<super::table_ownership::TableAnchor>,
 }
 impl ReferenceCell {
     pub(super) fn new(payload: Value) -> Self { Self { payload, links: DirectReferenceLinks::default(), table_anchor: None } }
@@ -50,6 +50,17 @@ impl Heap {
     }
     pub(crate) fn transition_direct_link(&mut self, kind: BindingKind, old: Option<ReferenceId>, new: Option<ReferenceId>) -> Result<(), HeapError> {
         if old == new { if let Some(id) = old { self.direct_reference_links(id)?; } return Ok(()); }
+        // One endpoint and no aggregate property count: validate and commit
+        // under one borrow. Rebinding two cells still needs both preflights.
+        if kind != BindingKind::Property {
+            if let (Some(id),None)|(None,Some(id))=(old,new) {
+                let Node::Reference(cell)=self.node_mut(id.0)? else{return Err(HeapError::WrongKind)};
+                let count=cell.links.count_mut(kind);
+                *count=if new.is_some() {count.checked_add(1).ok_or(HeapError::Limit)?}
+                       else {count.checked_sub(1).ok_or(HeapError::WrongKind)?};
+                return Ok(());
+            }
+        }
         let mut before = None;
         let mut after = None;
         if let Some(id) = old {
@@ -84,11 +95,11 @@ impl Heap {
         let mut total = self.direct_property_links;
         let mut work = visited;
         if total == 0 { return Ok((changes, total, work)); }
-        work = work.checked_add(self.slots.len()).filter(|n| *n <= self.work_limit).ok_or(HeapError::WorkLimit)?;
+        work = work.checked_add(self.slots.len()).filter(|n| *n <= self.limits.work).ok_or(HeapError::WorkLimit)?;
         for (slot, keep) in self.slots.iter().zip(marked) {
             if *keep { continue; }
             if let Some(Node::Object { fields, .. }) = &slot.node {
-                work = work.checked_add(fields.len()).filter(|n| *n <= self.work_limit).ok_or(HeapError::WorkLimit)?;
+                work = work.checked_add(fields.len()).filter(|n| *n <= self.limits.work).ok_or(HeapError::WorkLimit)?;
                 for (_, value) in fields {
                     if let Some(id) = binding(value) {
                         if !changes.contains_key(&id) {
@@ -102,7 +113,7 @@ impl Heap {
                 }
             }
         }
-        work = work.checked_add(changes.len()).filter(|n| *n <= self.work_limit).ok_or(HeapError::WorkLimit)?;
+        work = work.checked_add(changes.len()).filter(|n| *n <= self.limits.work).ok_or(HeapError::WorkLimit)?;
         Ok((changes, total, work))
     }
     pub(super) fn commit_property_release(&mut self, changes: HashMap<ReferenceId, DirectReferenceLinks>, total: usize) -> Result<(), HeapError> {

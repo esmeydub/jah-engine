@@ -4,6 +4,14 @@ use std::io::{Read, Write};
 use php_rust_engine::execution::ArrayMode;
 #[path="php_rust/worker.rs"]
 mod worker;
+#[path="php_rust/routing.rs"]
+mod routing;
+#[cfg(feature = "transformer-lab")]
+use php_rust_engine::{transformer, execution::units::observation};
+#[cfg(feature = "transformer-lab")]
+type LabMeasurement = observation::Measurement;
+#[cfg(not(feature = "transformer-lab"))]
+type LabMeasurement = ();
 struct Options {
     path: std::ffi::OsString,
     mode: ArrayMode,
@@ -15,6 +23,14 @@ struct Options {
     report: bool,
 }
 fn run() -> Result<(),String> {
+    #[cfg(feature = "transformer-lab")]
+    let mut observe=false;
+    #[cfg(feature = "transformer-lab")]
+    let mut guarded=false;
+    #[cfg(feature = "transformer-lab")]
+    let mut advice=false;
+    #[cfg(feature = "transformer-lab")]
+    let mut sample=false;
     let mut resident=false;
     let mut no_cache=false;
     let mut inspect=false;
@@ -40,26 +56,82 @@ fn run() -> Result<(),String> {
             settings.apply(assignment.to_str().ok_or("INI assignment must be UTF-8")?)?;
             set_ini = true;
         }
-        else if arg.to_string_lossy().starts_with('-'){return Err("unknown or duplicate option".into());}
+        else if arg.to_string_lossy().starts_with('-'){
+            #[cfg(feature = "transformer-lab")]
+            match arg.to_str() {
+                Some("--transformer-observe") if !observe => { observe=true; continue; }
+                Some("--transformer-guarded") if !guarded => { guarded=true; continue; }
+                Some("--transformer-sample") if !sample => { sample=true; continue; }
+                Some("--transformer-report") if !advice => { advice=true; continue; }
+                _ => {}
+            }
+            return Err("unknown or duplicate option".into());
+        }
         else {path=Some(arg);}
     }
     let path=path.ok_or("usage: php_rust [--worker [--no-cache]] [--inspect-return] [--segmented-arrays] [--php-fatal] [--no-predictor] [--predictor-stats] [-d directive=value] FILE")?;
+    #[cfg(feature = "transformer-lab")]
+    {
+        if sample && !observe {return Err("sample requires observation".into());}
+        if observe && guarded {return Err("select one Transformer mode".into());}
+        let enabled=observe || guarded;
+        if advice && !enabled {
+            return Err("--transformer-report requires --transformer-observe or --transformer-guarded".into());
+        }
+        if enabled && (resident || inspect || report || !predict) {
+            return Err("observation requires a single CLI request with Predictor and no other reports".into());
+        }
+    }
     let options=Options{path,mode,settings,php_fatal,set_ini,predict,inspect,report};
     if resident {
         if inspect || report {return Err("worker requires framed output".into());}
         return worker::run(options,!no_cache);
     }
     if no_cache {return Err("--no-cache requires --worker".into());}
-    let status=execute(&options,None,&mut std::io::stdout().lock())?;
+    #[cfg(not(feature = "transformer-lab"))]
+    let status=execute(&options,None,&mut std::io::stdout().lock(),None)?;
+    #[cfg(feature = "transformer-lab")]
+    let status={
+        let mut signals = observation::Measurement{guarded,..Default::default()};
+        // An empty validated readout requires no request-side profiling.
+        let profile = observe || guarded;
+        let status=execute(&options,None,&mut std::io::stdout().lock(),profile.then_some(&mut signals))?;
+        if observe && status == 0 {
+            // The request has ended and its thread is joined. Nothing consumes
+            // the result except this optional diagnostic on the parent CLI.
+            let note = std::hint::black_box(transformer::observe(signals.signals));
+            if advice {
+                let _ = std::io::stderr().lock().write_all(note.message());
+            }
+            if sample {
+                let [depth, methods, units, work] = signals.training;
+                let _ = writeln!(std::io::stderr().lock(), "training v2 {depth} {methods} {units} {work}");
+            }
+        }
+        if guarded && advice && status == 0 {
+            let _ = std::io::stderr().lock().write_all(signals.outcome.message());
+        }
+        status
+    };
     if status!=0 {std::process::exit(status);}
     Ok(())
 }
 
-fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&mut dyn Write)->Result<i32,String> {
+fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&mut dyn Write, _observation:Option<&mut LabMeasurement>)->Result<i32,String> {
     let Options{ref path,mode,settings,php_fatal,set_ini,predict,inspect,report}=*options;
-    let run_units=|source,file,worker:Option<&mut worker::Session>| match worker {
-        Some(w)=>w.units.run(source,file,mode,settings,predict),
-        None=>php_rust_engine::execution::units::run_configured(source,file,mode,settings,predict,report),
+    #[cfg(feature = "transformer-lab")]
+    let mut observation = _observation;
+    let unit_settings = settings.with_native_fatal(php_fatal);
+    #[allow(unused_mut)]
+    let mut run_units=|source,file,worker:Option<&mut worker::Session>| match worker {
+        Some(w)=>w.units.run_status(source,file,mode,unit_settings,predict),
+        #[cfg(feature = "transformer-lab")]
+        None if observation.is_some() => {
+            let (result, signals) = observation::run_mode(source,file,mode,settings,observation.as_ref().is_some_and(|m|m.guarded))?;
+            if let Some(out) = observation.take() { *out = signals; }
+            Ok(result)
+        }
+        None=>php_rust_engine::execution::units::run_configured_status(source,file,mode,unit_settings,predict,report),
     };
     let file=std::fs::File::open(&path).map_err(|e|e.to_string())?;
     let metadata=file.metadata().map_err(|e|e.to_string())?;
@@ -71,12 +143,12 @@ fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&m
     match php_rust_engine::compiler::link_local_files(&source,&absolute) {
         Ok(Some(linked))=>source=linked,
         Ok(None)=>{},
-        Err(e) if !inspect && matches!(e.message,"conditional or scoped include unsupported"|"dynamic local path unsupported"|"conditional file load") &&
+        Err(e) if !inspect && matches!(e.message,"mixed include opening"|"mixed include closing"|"include requires statement boundary"|"scoped included file list unsupported"|"unsupported include context"|"nonterminal file return"|"conditional or scoped include unsupported"|"dynamic local path unsupported"|"local include unavailable"|"conditional file load"|"separate namespace unit") &&
             source.windows(7).any(|w| w.eq_ignore_ascii_case(b"require") || w.eq_ignore_ascii_case(b"include")) => {
-            let output=run_units(source,absolute,session)
+            let (output,status)=run_units(source,absolute,session)
                 .map_err(|why|format!("compile error at byte {}: {}",e.offset,why))?;
             stdout.write_all(&output).map_err(|e|e.to_string())?;
-            return Ok(0);
+            return Ok(status);
         }
         Err(e)=>return Err(format!("compile error at byte {}: {}",e.offset,e.message)),
     }
@@ -85,10 +157,10 @@ fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&m
         return run_program(program,&absolute,options,stdout);
     }
     let program = match compile_file(&source, &absolute, DEFAULT_LIMITS, diagnostic_profile) {
-        Ok(program) if !inspect && program.needs_class_defaults() => {
-            let output=run_units(source,absolute,session)?;
+        Ok(program) if !inspect && (program.needs_class_defaults() || program.needs_generator_spread() || program.needs_generator_dispatch() || program.needs_typed_property_aliases() || program.needs_callback_dispatch() || program.needs_nullsafe_unwind()) => {
+            let (output,status)=run_units(source,absolute,session).map_err(|why|format!("execution error: {why}"))?;
             stdout.write_all(&output).map_err(|e|e.to_string())?;
-            return Ok(0);
+            return Ok(status);
         }
         Ok(program) => program,
         Err(error) => {
@@ -122,34 +194,12 @@ fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&m
                 }
                 return Ok(255);
             }
-            // Declarations that need the request-local class table cannot be
-            // lowered into the bytecode compiler's fixed class slots.
-            let token=source.get(error.offset..).unwrap_or_default();
-            let name=token.split(|b|!b.is_ascii_alphanumeric()&&*b!=b'_').next().unwrap_or_default();
-            let runtime_access=match error.message{
-                "unexpected token" if token.starts_with(b"{")=>{
-                    let body=token[1..].split(|b|b.is_ascii_whitespace()).find(|part|!part.is_empty()).unwrap_or_default();
-                    body.starts_with(b"get")||body.starts_with(b"set")
-                }
-                "magic method unsupported"=>[b"__get".as_slice(),b"__set",b"__isset",b"__unset",b"__call",b"__callStatic",b"__toString",b"__clone",b"__destruct"].iter().any(|m|name.eq_ignore_ascii_case(m)),
-                "interface must be declared before use"=>[b"ArrayAccess".as_slice(),b"IteratorAggregate",b"Iterator",b"Traversable"].iter().any(|m|name.eq_ignore_ascii_case(m)),
-                "unsupported token"=>token.starts_with(b"#["),
-                "unsupported variable name"=>token.starts_with(b"$$"),
-                "unknown class"=>[b"WeakReference".as_slice(),b"ArrayIterator",b"SplFixedArray",b"EmptyIterator",b"WeakMap",b"ReflectionMethod",b"ReflectionClass",b"ReflectionFunction",b"ReflectionProperty",b"DateTime",b"DateTimeImmutable",b"SplObjectStorage"].iter().any(|m|name.eq_ignore_ascii_case(m)),
-                "invalid or duplicate class name"|"expected static class name" if source.windows(9).any(|w|w.eq_ignore_ascii_case(b"namespace"))=>true,
-                "unknown function"|"expected method name"|"expected function name"|"unsupported statement"|"string interpolation unsupported"=>true,
-                "unexpected token" if token.starts_with(b"=")||token.starts_with(b"(")=>true,
-                "expected supported expression" if token.starts_with(b"&")=>true,
-                "invalid property declaration modifiers"|"expected untyped public property"|"expected method parameter"|"parent must be a preceding user class"|"expected user class name"=>true,
-                "unsupported keyword"=>[b"clone".as_slice(),b"enum",b"global",b"yield",b"from",b"trait"].iter().any(|m|name.eq_ignore_ascii_case(m)),
-                _=>false,
-            };
-            if !inspect && error.prior_deprecations.is_empty() && (runtime_access ||
-                matches!(error.message,"scoped dynamic static call unsupported"|"static properties unsupported"|"class declaration must be top-level"|"nested class unsupported"|"unknown explicit static class")) {
-                let output=run_units(source,absolute,session)
+            if !inspect && error.prior_deprecations.is_empty()
+                && routing::supports(error.message, source.get(error.offset..).unwrap_or_default(), &source) {
+                let (output,status)=run_units(source,absolute,session)
                     .map_err(|why|format!("compile error at byte {}: {}",error.offset,why))?;
                 stdout.write_all(&output).map_err(|e|e.to_string())?;
-            return Ok(0);
+            return Ok(status);
             }
             return Err(format!("compile error at byte {}: {}", error.offset, error.message));
         }

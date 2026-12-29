@@ -81,6 +81,10 @@ impl Context<'_> {
         if tag == 0 {
             return Ok(name.eq_ignore_ascii_case(b"stdClass"));
         }
+        if self.source.layout.generator(tag).is_some() {
+            return Ok([b"Generator".as_slice(), b"Iterator", b"Traversable"]
+                .iter().any(|class| name.eq_ignore_ascii_case(class)));
+        }
         let Some(index) = self.user_class(name, work)? else { return Ok(false); };
         let actual = usize::from(tag - 1);
         Ok(self.ancestors.get(actual).is_some_and(|mask| mask & (1u64 << index) != 0))

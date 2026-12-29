@@ -133,6 +133,7 @@ fn accesses(i: &I, mut visit: impl FnMut(usize, Access)) {
         I::ObjectVars{dst,src}=>{r!(src);w!(dst,0);},
         I::PropertyUpdateGuard{object,value,..}=>{r!(object);r!(value);},
         I::SpreadCheck{array,key}=>{r!(array);r!(key);},
+        I::VerifyUnpackArray { src, .. } => r!(src),
         I::ArrayCount{dst,array}=>{r!(array);w!(dst,0);},
         I::Clear{slot}=>pin!(slot),
         I::LiveEdit{array,cursor,edit}=>{

@@ -75,10 +75,11 @@ pub enum ThrowableClass {
     UnexpectedValueException,
     ReflectionException,
     FiberError,
+    RandomException,
 }
 
 impl ThrowableClass {
-    pub(super) const BUILTINS: [Self; 27] = [
+    pub(super) const BUILTINS: [Self; 28] = [
         Self::Exception,
         Self::Error,
         Self::ArithmeticError,
@@ -106,6 +107,7 @@ impl ThrowableClass {
         Self::UnexpectedValueException,
         Self::ReflectionException,
         Self::FiberError,
+        Self::RandomException,
     ];
 
     pub(crate) fn named(name: &[u8]) -> Option<Self> {
@@ -141,6 +143,7 @@ impl ThrowableClass {
             Self::UnexpectedValueException => "UnexpectedValueException",
             Self::ReflectionException => "ReflectionException",
             Self::FiberError => "FiberError",
+            Self::RandomException => "Random\\RandomException",
         }
     }
 
@@ -149,7 +152,7 @@ impl ThrowableClass {
             Self::Exception | Self::Error => None,
             Self::ArithmeticError | Self::TypeError | Self::UnhandledMatchError | Self::ValueError | Self::CompileError | Self::AssertionError | Self::FiberError => Some(Self::Error),
             Self::DivisionByZeroError => Some(Self::ArithmeticError),
-            Self::ErrorException | Self::LogicException | Self::RuntimeException | Self::ReflectionException => Some(Self::Exception),
+            Self::ErrorException | Self::LogicException | Self::RuntimeException | Self::ReflectionException | Self::RandomException => Some(Self::Exception),
             Self::ParseError => Some(Self::CompileError),
             Self::ArgumentCountError => Some(Self::TypeError),
             Self::BadFunctionCallException | Self::DomainException | Self::InvalidArgumentException | Self::LengthException | Self::OutOfRangeException => Some(Self::LogicException),

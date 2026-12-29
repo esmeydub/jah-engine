@@ -44,7 +44,7 @@ impl Session<'_> {
             let mut body = Vec::new();
             let mut errors = Vec::new();
             let status = match cmd.as_slice() {
-                b"RUN\n" => match execute(&options, Some(self), &mut body) {
+                b"RUN\n" => match execute(&options, Some(self), &mut body, None) {
                     Ok(status) => status as u8,
                     Err(e) => {
                         writeln!(errors, "{e}")?;

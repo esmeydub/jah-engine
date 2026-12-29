@@ -85,9 +85,9 @@ impl ArgumentType {
 }
 
 impl Sequence {
-    pub(crate) fn named(name: &[u8]) -> Option<Self> {
+    pub(super) fn entries() -> &'static [(&'static [u8], Self)] {
         use Sequence::*;
-        let entries: &[(&[u8], Self)] = &[
+        &[
             (b"next", Next),
             (b"prev", Prev),
             (b"end", End),
@@ -125,7 +125,11 @@ impl Sequence {
             (b"ini_parse_quantity", IniQuantity),
             (b"min", Minimum),
             (b"max", Maximum),
-        ];
+        ]
+    }
+
+    pub(crate) fn named(name: &[u8]) -> Option<Self> {
+        let entries = Self::entries();
         entries
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -310,7 +314,7 @@ fn array(v: &Value) -> Result<&PhpArray, Error> {
         Err(Error::UnsupportedOperands)
     }
 }
-fn window(n: usize, start: i64, len: Option<&Value>) -> Result<std::ops::Range<usize>, Error> {
+pub(super) fn window(n: usize, start: i64, len: Option<&Value>) -> Result<std::ops::Range<usize>, Error> {
     let lo = if start < 0 {
         n.saturating_sub(start.unsigned_abs() as usize)
     } else {

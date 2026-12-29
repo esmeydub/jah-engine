@@ -12,9 +12,12 @@ pub use memory::DataError;
 pub use value::{ByteString, Value};
 
 pub mod lifecycle;
-pub use lifecycle::{Heap, HeapError, ObjectId, ReferenceId, RootId, Collection, CollectionStep, WeakObjectId};
+pub use lifecycle::{Heap, HeapLimits, HeapError, ObjectId, ReferenceId, RootId, Collection, CollectionStep, WeakObjectId};
 
 pub mod execution;
 pub mod ini;
 
 pub mod compiler;
+#[cfg(any(test, feature = "transformer-lab"))]
+#[path = "../../laboratory/transformer/mod.rs"]
+pub mod transformer;

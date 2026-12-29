@@ -1,30 +1,7 @@
 use super::mano_amiga::rank;
 use super::*;
-pub(super) fn binary(op: &str, left: &V, right: &V) -> R<V> {
-    let operation = match op {
-        "." => Op::Concat,
-        "+" => Op::Add,
-        "-" => Op::Sub,
-        "*" => Op::Mul,
-        "/" => Op::Div,
-        "%" => Op::Mod,
-        "<<" => Op::ShiftLeft,
-        ">>" => Op::ShiftRight,
-        "&" => Op::BitAnd,
-        "|" => Op::BitOr,
-        "==" => Op::LooseEq,
-        "!=" => Op::LooseNe,
-        "===" => Op::StrictEq,
-        "!==" => Op::StrictNe,
-        ">=" => Op::GreaterEq,
-        "<=" => Op::LessEq,
-        "<" => Op::Less,
-        ">" => Op::Greater,
-        _ => return Err(format!("operator {op}")),
-    };
-    super::super::binary(operation, left, right, OUTPUT_LIMIT)
-        .map_err(|e| format!("operation {op} {e:?}"))
-}
+use super::super::var_dump::RuntimeNames;
+pub(super) use super::arithmetic::binary;
 fn literal(raw: &str) -> R<V> {
     if raw.len() <= SOURCE_LIMIT && !raw.as_bytes().contains(&b'\\') {
         text(raw)
@@ -80,41 +57,73 @@ impl Request {
         self.active_hooks.remove(&guard);
         result.map(Some)
     }
-    fn accessor(&self, f: &Frame, o: ObjectId, k: &str, write: bool) -> R<Option<Rc<Accessor>>> {
+    fn accessor(&mut self, f: &Frame, o: ObjectId, k: &str, write: bool) -> R<Option<Rc<Accessor>>> {
         if f.ctx.property == k && matches!(f.vars.get("$this"),Some(V::Object(id)) if *id==o) {
             return Ok(None);
         }
         let mut name = self.objects.get(&o).ok_or("accessor class")?;
+        let mut virtual_field = None;
         while let Some(c) = self.classes.get(&name.to_ascii_lowercase()) {
-            if c.hooks.is_empty() {
-                name = &c.base;
-                continue;
-            }
             if let Some(a) = c.hooks.get(&(k.to_string(), write)) {
                 return Ok(Some(a.clone()));
             }
             if c.hooks.contains_key(&(k.to_string(), !write)) && !c.fields.contains_key(k) {
-                return Err("inaccessible virtual property".into());
+                virtual_field.get_or_insert(&c.declared);
             }
+            if c.fields.contains_key(k) { virtual_field = None; }
             name = &c.base;
+        }
+        if let Some(owner) = virtual_field {
+            let mode = if write { "read-only" } else { "write-only" };
+            return self.raise_error(format!("Property {owner}::${k} is {mode}"));
         }
         Ok(None)
     }
-    fn run_accessor(&mut self, o: ObjectId, a: &Accessor, value: Option<V>) -> R<V> {
-        let mut frame = Frame {
-            ctx: a.ctx.clone(),
-            ..Default::default()
-        };
-        frame.ctx.called = self.objects.get(&o).ok_or("accessor class")?.clone();
-        frame.vars.insert("$this".into(), V::Object(o));
-        if let Some(v) = value {
-            frame.vars.insert(a.parameter.clone(), v);
+    pub(super) fn run_accessor(&mut self, o: ObjectId, a: &Accessor, value: Option<V>) -> R<V> {
+        self.run_accessor_result(o, a, value, false)
+    }
+    fn run_accessor_result(&mut self, o: ObjectId, accessor: &Accessor, value: Option<V>, capture: bool) -> R<V> {
+        self.run_accessor_arguments(o, accessor, value.into_iter().collect(), capture)
+    }
+
+    pub(super) fn run_accessor_arguments(&mut self, object: ObjectId, accessor: &Accessor, args: Vec<V>, capture: bool) -> R<V> {
+        let mut frame = Frame::for_call(accessor.ctx.clone(), args.into(), capture, 2);
+        frame.ctx.called = self.objects.get(&object).ok_or("accessor class")?.clone();
+        frame.vars.insert("$this".into(), V::Object(object));
+        if accessor.ctx.function.ends_with("::set") {
+            frame.vars.insert(accessor.parameter.clone(), frame.args.first().map_or(V::Null,V::share));
         }
+        let site = self.call_trace.site;
+        self.call_trace.enter(&frame.ctx, Some(object), frame.args.clone())?;
+        let result = self.run_hook_body(frame, accessor, object);
+        self.call_trace.leave();
+        self.call_trace.site = site;
+        result
+    }
+    fn run_hook_body(&mut self, mut frame: Frame, a: &Accessor, o: ObjectId) -> R<V> {
         if a.body.is_generator() {
             return self.generator(frame, a.body.code.clone());
         }
         if a.short {
-            return self.eval(&mut frame, &a.body.code);
+            let result = if frame.capture_return_reference && a.ctx.returns_ref {
+                let body = &a.body.code;
+                let place = s(body, 0).starts_with('$')
+                    && (body.len() == 1 || s(body, body.len().saturating_sub(2)) == "->" || body.last().is_some_and(|token| token.s() == "["));
+                if place {
+                    self.bind_argument(&mut frame, body)
+                } else {
+                    self.eval_reference(&mut frame, body)
+                }
+            } else {
+                self.eval(&mut frame, &a.body.code)
+            }?;
+            if !a.ctx.function.ends_with("::set") {
+                return Ok(result);
+            }
+            let value = self.checked_field_value(o, &a.ctx.property, result)?;
+            self.heap.set_property(o, &bytes(&a.ctx.property)?, &value)
+                .map_err(|_| "hook write")?;
+            return Ok(V::Null);
         }
         match self.block(&mut frame, &a.body.code)? {
             Flow::Return(v) => Ok(v),
@@ -123,7 +132,21 @@ impl Request {
         }
     }
     fn property(&mut self, f: &Frame, o: ObjectId, k: &str, access: Access, last: bool) -> R<V> {
-        self.initialize_ghost(o)?;
+        if self.pending_lazy(o) && !self.has_backed_field(o, k) {
+            if let Some(accessor) = self.accessor(f, o, k, false)? {
+                return self.run_accessor(o, &accessor, None);
+            }
+            if access != Access::Read {
+                if let Some(value) = self.hook(o, k, "__isset", None)? {
+                    if !yes(&value)? { return Ok(V::Null); }
+                    if last && access == Access::Isset { return Ok(V::Bool(true)); }
+                }
+            }
+            if let Some(value) = self.hook(o, k, "__get", None)? {
+                return Ok(value);
+            }
+        }
+        let o = self.lazy_property_access(o, k)?;
         let visible = self.visible(o, k, f);
         if visible {
             if let Some(a) = self.accessor(f, o, k, false)? {
@@ -136,6 +159,12 @@ impl Request {
             {
                 if !matches!(v, V::Undefined) {
                     return Ok(v.share());
+                }
+                if self.lazy_type(o, k).is_some() {
+                    if access != Access::Read { return Ok(V::Null); }
+                    let class = self.object_class(&V::Object(o))?;
+                    let owner = self.reflected_property_owner(&class, k).map_or(class.as_str(), |owner| owner.declared.as_str());
+                    return self.raise_error(format!("Typed property {owner}::${k} must not be accessed before initialization"));
                 }
             }
         }
@@ -154,12 +183,68 @@ impl Request {
             return Ok(v);
         }
         if !visible {
-            return Err(format!("inaccessible property {k}"));
+            let class = self.object_class(&V::Object(o))?;
+            let names = Names(&self.objects, &self.classes, &self.object_maps, &self.lazy_objects, &self.array_objects, &self.streams);
+            let (owner, visibility) = names.field_owner(o, k.as_bytes()).unwrap_or((&class, "private"));
+            return self.raise_error(format!("Cannot access {visibility} property {owner}::${k}"));
         }
+        let class = self.object_class(&V::Object(o))?;
+        self.unit_warning(f, None, &format!("Undefined property: {class}::${k}"))?;
         Ok(V::Null)
     }
-    fn write_field(&mut self, f: &Frame, o: ObjectId, k: &str, value: V) -> R<()> {
-        self.initialize_ghost(o)?;
+    pub(super) fn json_read_hooks(&mut self, object: ObjectId, fields: &mut PhpArray) -> R<()> {
+        let frame = Frame::default();
+        let class = self.objects.get(&object).ok_or("JSON hook class")?;
+        let mut class = class.as_str();
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        while let Some(declaration) = self.lookup_declared_type(class) {
+            if !declaration.hooks.is_empty() {
+                for key in &declaration.property_order {
+                    if declaration.hooks.contains_key(&(key.clone(),false))
+                        && seen.insert(key.clone()) && self.visible(object, key, &frame)
+                    {
+                        names.push(key.clone());
+                    }
+                }
+            }
+            class = &declaration.base;
+        }
+        for property in names {
+            let value = self.property(&frame, object, &property, Access::Read, true)?;
+            fields.set(Key::bytes(property.as_bytes()), value).map_err(|_| "JSON hook field")?;
+        }
+        Ok(())
+    }
+
+    fn has_backed_field(&self, o: ObjectId, key: &str) -> bool {
+        self.heap.property(o, key.as_bytes()).is_ok_and(|value| value.is_some())
+    }
+    pub(super) fn write_field(&mut self, f: &Frame, o: ObjectId, k: &str, value: V) -> R<()> {
+        let remove = matches!(value, V::Undefined);
+        if remove && self.visible(o, k, f)
+            && !(f.ctx.property == k && matches!(f.vars.get("$this"), Some(V::Object(id)) if *id == o))
+        {
+            let class = self.object_class(&V::Object(o))?;
+            if let Some(owner) = self.hooked_property_owner(&class, k) {
+                return self.raise_error(format!("Cannot unset hooked property {owner}::${k}"));
+            }
+        }
+        if self.pending_lazy(o) && !self.has_backed_field(o, k) {
+            if let Some(accessor) = self.accessor(f, o, k, true)? {
+                let class = self.object_class(&V::Object(o))?;
+                self.check_field_write(f,&class,o,k,remove)?;
+                self.run_accessor(o, &accessor, Some(value))?;
+                return Ok(());
+            }
+            let handled = if matches!(value, V::Undefined) {
+                self.hook(o, k, "__unset", None)?
+            } else {
+                self.hook(o, k, "__set", Some(value.share()))?
+            };
+            if handled.is_some() { return Ok(()); }
+        }
+        let o = self.lazy_property_access(o, k)?;
         let visible = self.visible(o, k, f);
         let class = self.object_class(&V::Object(o))?;
         if self.is_a(&class, "UnitEnum") {
@@ -177,18 +262,13 @@ impl Request {
             };
             return self.raise_error(format!("Cannot {op} property {class}::${}", k));
         }
-        let remove = matches!(value, V::Undefined);
-        if visible {
+        if class == "Closure" && !remove {
+            return self.raise_error(format!("Cannot create dynamic property Closure::${k}"));
+        }
+        self.check_field_write(f,&class,o,k,remove)?;
+        if visible && !remove {
             if let Some(a) = self.accessor(f, o, k, true)? {
-                if remove {
-                    return Err("unset hooked property".into());
-                }
-                let value = self.run_accessor(o, &a, Some(value))?;
-                if a.short {
-                    self.heap
-                        .set_property(o, &bytes(k)?, &value)
-                        .map_err(|_| "hook write")?;
-                }
+                self.run_accessor(o, &a, Some(value))?;
                 return Ok(());
             }
         }
@@ -216,30 +296,42 @@ impl Request {
                 .unset_property(o, k.as_bytes())
                 .map_err(|_| "property unset".into())
         } else {
-            self.heap
-                .set_property(o, &bytes(k)?, &value)
+            if let Some(cell) = self.property_reference_id(o,k) {
+                self.note_property_reference(o,k,cell);
+                return self.assign_tracked_reference(cell,&value);
+            }
+            let value = self.checked_field_value(o, k, value)?;
+            self.heap.set_property(o, &bytes(k)?, &value)
                 .map_err(|_| "property write".into())
         }
     }
-    fn read_variable(&self, f: &Frame, name: &str) -> R<V> {
+    pub(super) fn read_variable(&mut self, f: &Frame, name: &str) -> R<V> {
+        self.read_variable_mode(f, name, Access::Read)
+    }
+    fn read_variable_mode(&mut self, f: &Frame, name: &str, access: Access) -> R<V> {
         let vars = if global(name) { &self.globals } else { &f.vars };
-        let Some(value) = vars.get(name) else {
-            return Ok(V::Null);
-        };
-        Ok(self
-            .heap
-            .dereference(value)
-            .map_err(|_| "variable reference")?
-            .share())
+        if let Some(value) = vars.get(name) {
+            let value = self.heap.dereference(value).map_err(|_| "variable reference")?;
+            if !matches!(value, V::Undefined) {
+                return Ok(value.share());
+            }
+        }
+        if access == Access::Read {
+            if name == "$this" {
+                return self.raise_error("Using $this when not in object context".into());
+            }
+            self.unit_warning(f, None, &format!("Undefined variable {name}"))?;
+        }
+        Ok(V::Null)
     }
     fn read(&mut self, f: &Frame, p: &Place) -> R<V> {
         Ok(match p {
             Place::Var(k) => self.read_variable(f, k)?,
             Place::Property(o, k) => self.property(f, *o, k, Access::Read, true)?,
-            Place::Static(c, k) => lookup(&self.classes.get(c).ok_or("static class")?.statics, k),
+            Place::Static(c, k) => self.static_value(c,k)?,
         })
     }
-    fn static_owner(&mut self, f: &Frame, class: &str, key: &str, is_const: bool) -> R<String> {
+    pub(super) fn static_owner(&mut self, f: &Frame, class: &str, key: &str, is_const: bool) -> R<String> {
         self.ensure(class)?;
         let mut id = class.to_ascii_lowercase();
         while let Some(decl) = self.classes.get(&id) {
@@ -271,8 +363,18 @@ impl Request {
         }
         Err(format!("unknown static {class}::{key}"))
     }
+    fn static_class(&mut self, receiver: &V) -> R<String> {
+        if matches!(receiver, V::Bytes(_) | V::Object(_)) && self.resource(receiver).is_none() {
+            return self.object_class(receiver);
+        }
+        self.raise_error("Class name must be a valid object or a string".into())
+    }
+    fn static_field_name(&mut self, frame: &Frame, name: &str) -> R<String> {
+        let name = self.var_name(frame, name)?;
+        name.strip_prefix('$').map(str::to_owned).ok_or("static field".into())
+    }
     fn target(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
-        if s(t, 0).starts_with('$') || s(t, 0) == "(" {
+        if s(t, 0).starts_with('$') || s(t, 0) == "(" || seek(t, "::").is_ok() {
             self.eval(f, t)
         } else {
             let name = spelling(t);
@@ -292,15 +394,16 @@ impl Request {
         if x.s() == "{" {
             string(&self.eval(f, x.body())?)
         } else if x.s().starts_with('$') {
-            string(&lookup(&f.vars, x.s()))
+            string(&f.vars.snapshot(x.s()))
         } else {
             Ok(x.s().into())
         }
     }
-    fn var_name(&self, f: &Frame, name: &str) -> R<String> {
+    fn var_name(&mut self, f: &Frame, name: &str) -> R<String> {
         if let Some(indirect) = name.strip_prefix("$$") {
-            let v = string(&lookup(&f.vars, &format!("${}", indirect)))?;
-            if matches!(v.as_str(), "this" | "GLOBALS") {
+            let v = string(&self.read_variable(f, &format!("${}", indirect))?)?;
+            if v=="this" {return self.raise_error("Cannot re-assign $this".into())}
+            if v=="GLOBALS" {
                 return Err("protected variable".into());
             }
             return Ok(format!("${}", v));
@@ -308,26 +411,8 @@ impl Request {
         Ok(name.into())
     }
     pub(super) fn assign(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<()> {
-        if t.len() == 2 && s(t, 0) == "list" && s(t, 1) == "(" {
-            let mut list = t[1].clone();
-            list.as_list();
-            return self.assign(f, &[list], v);
-        }
-        if t.len() == 1 && s(t, 0) == "[" {
-            for (i, d) in t[0].body().split(|a| a.s() == ",").enumerate() {
-                if !d.is_empty() {
-                    let key = V::Int(i as i64);
-                    let item = if matches!(v, V::Object(_))
-                        && self.is_a(&self.object_class(&v)?, "ArrayAccess")
-                    {
-                        self.dispatch(f, &v, "offsetGet", vec![key])?
-                    } else {
-                        self.index(&v, &key)?
-                    };
-                    self.assign(f, d, item)?
-                }
-            }
-            return Ok(());
+        if destructuring::pattern(t).is_some() {
+            return self.destructure(f, t, &mut v.share(), 0);
         }
         let mut end = t.len();
         while end > 0 && s(t, end - 1) == "[" {
@@ -342,11 +427,9 @@ impl Request {
             Place::Property(id, self.field_name(f, &t[end - 1])?)
         } else if end >= 3 && s(t, end - 2) == "::" {
             let target = self.target(f, &t[..end - 2])?;
-            let k = t[end - 1].s().strip_prefix('$').ok_or("static field")?;
-            Place::Static(
-                self.static_owner(f, &self.object_class(&target)?, k, false)?,
-                k.into(),
-            )
+            let key = self.static_field_name(f, t[end - 1].s())?;
+            let class = self.static_class(&target)?;
+            Place::Static(self.static_owner(f, &class, &key, false)?, key)
         } else {
             return Err(format!("unsupported assignment {}", spelling(t)));
         };
@@ -354,7 +437,34 @@ impl Request {
             if t.len() - end > 32 {
                 return Err("index depth".into());
             }
-            let mut root = self.read(f, &p)?;
+            let mut hook_cell = None;
+            let mut root = match &p {
+                Place::Var(name) => self.read_variable_mode(f, name, Access::Coalesce)?,
+                Place::Property(object, field) => {
+                    let object = self.lazy_property_access(*object, field)?;
+                    self.check_readonly_indirection(object, field)?;
+                    if self.visible(object, field, f) {
+                        if let Some(hook) = self.accessor(f, object, field, false)? {
+                            let result = self.run_accessor_result(object, &hook, None, hook.ctx.returns_ref)?;
+                            if let V::Reference(cell) = result {
+                                hook_cell = Some(cell);
+                                self.dynamic_return(result)?
+                            } else if matches!(result, V::Object(_)) {
+                                result
+                            } else {
+                                return self.raise_error(format!(
+                                    "Indirect modification of {}::${field} is not allowed", hook.ctx.class,
+                                ));
+                            }
+                        } else {
+                            self.read(f, &p)?
+                        }
+                    } else {
+                        self.read(f, &p)?
+                    }
+                }
+                _ => self.read(f, &p)?,
+            };
             if let V::Object(_) = root {
                 for x in &t[end..t.len() - 1] {
                     if !matches!(root, V::Object(_))
@@ -388,13 +498,22 @@ impl Request {
                 if x.body().is_empty() && i + end == t.len() - 1 {
                     break;
                 }
-                keys.push(key(&self.eval(f, x.body())?)?);
+                let value = self.eval(f,x.body())?;
+                keys.push(self.array_key(f,&value)?);
             }
             if matches!(v, V::Undefined) {
                 if keys.len() != t.len() - end {
                     return Err("missing unset key".into());
                 }
                 if let V::Array(a) = &mut root {
+                    if let Place::Var(name) = &p {
+                        if keys.len() == 1 && f.live.active(name) {
+                            self.work = self.work.checked_sub(a.len()).ok_or("unset work")?;
+                            if let Some(pos) = (0..a.len()).find(|&i| a.entry(i).is_some_and(|(k,_)| k==keys[0])) {
+                                f.live.edit(name, pos, 1, 0);
+                            }
+                        }
+                    }
                     super::super::unset_path(a, &keys).map_err(|_| "unset path")?;
                 }
             } else {
@@ -403,18 +522,30 @@ impl Request {
                 } else {
                     None
                 };
-                if keys.is_empty() && !matches!(v, V::Reference(_)) {
-                    if let (V::Array(arr), Some(k)) = (&root, &last) {
-                        if let Some(V::Reference(id)) = arr.get(k) {
-                            return self
-                                .heap
-                                .assign_reference(*id, &v)
-                                .map_err(|_| "offset assignment".into());
+                if !matches!(v, V::Reference(_)) {
+                    if let Some(id) = super::aliases::leaf(&self.heap, &root, &keys, last.as_ref()) {
+                        return self.assign_tracked_reference(id,&v);
+                    }
+                }
+                // Drop the temporary read handle before updating an unchanged
+                // local slot. Shared arrays still use DataCore copy-on-write.
+                if let (Place::Var(name),V::Array(snapshot))=(&p,&root) {
+                    if keys.is_empty() && !f.locals.contains_key(name) {
+                        let vars=if global(name){&mut self.globals}else{&mut f.vars};
+                        if let Some(slot @ V::Array(_))=vars.get_mut(name) {
+                            if matches!(&*slot,V::Array(current) if current.shares_storage(snapshot)){
+                                drop(root);
+                                return super::super::set_array_value(slot,&keys,last,v,self.mode)
+                                    .map_err(|e|format!("array assignment {e:?}"));
+                            }
                         }
                     }
                 }
                 super::super::set_array_value(&mut root, &keys, last, v, self.mode)
                     .map_err(|e| format!("array assignment {e:?}"))?;
+            }
+            if let Some(cell) = hook_cell {
+                return self.assign_tracked_reference(cell, &root);
             }
             root
         } else {
@@ -432,48 +563,115 @@ impl Request {
                 }
                 if !matches!(value, V::Undefined) {
                     if let Some(V::Reference(id)) = dst.get(&k) {
-                        return self
-                            .heap
-                            .assign_reference(*id, &value)
-                            .map_err(|_| "reference assignment".into());
+                        let id = *id;
+                        return self.assign_tracked_reference(id,&value);
                     }
                 }
                 dst.insert(k, value);
             }
-            Place::Static(c, k) => {
-                let class = self.classes.get_mut(&c).ok_or("field")?;
-                if let Some(initial) = class.statics.get(&k) {
-                    class.static_defaults.entry(k.clone()).or_insert_with(|| initial.share());
-                }
-                class.statics.insert(k, value);
-            }
+            Place::Static(c,k) => self.write_static(&c,&k,value)?,
             Place::Property(o, k) => self.write_field(f, o, &k, value)?,
         }
         Ok(())
     }
-    fn index(&self, v: &V, k: &V) -> R<V> {
-        let k = key(k)?;
-        match v {
-            V::Null => Ok(V::Null),
-            V::Array(a) => self
-                .heap
-                .dereference(a.get(&k).unwrap_or(&V::Null))
-                .map(V::share)
-                .map_err(|_| "offset reference".into()),
-            V::Bytes(b) => {
-                let n = k.as_int().ok_or("string index")?;
-                let i = if n < 0 { b.len() as i64 + n } else { n };
-                match b.as_bytes().get(i as usize) {
-                    Some(c) => Ok(V::Bytes(
-                        ByteString::from_bytes(&[*c], 1).map_err(|_| "offset")?,
-                    )),
-                    None => Ok(V::Null),
-                }
+    pub(super) fn interpolation_offset(&mut self, frame: &Frame, value: &V, key: &V) -> R<V> {
+        self.read_offset(frame, value, key, Access::Read)
+    }
+    fn read_offset(&mut self, frame: &Frame, value: &V, original_key: &V, access: Access) -> R<V> {
+        if matches!(value, V::Array(_) | V::Bytes(_)) && matches!(original_key, V::Array(_) | V::Object(_))
+            && !(matches!(value,V::Array(_)) && self.resource(original_key).is_some()) {
+            if access != Access::Read {
+                return Ok(V::Null);
             }
-            _ => Err("not indexable".into()),
+            let kind = self.value_type(original_key)?;
+            let container = if matches!(value, V::Array(_)) { "array" } else { "string" };
+            return self.native_exception("TypeError", format!("Cannot access offset of type {kind} on {container}"));
+        }
+        match value {
+            V::Array(array) => {
+                let slot = self.array_key(frame,original_key)?;
+                if let Some(value) = array.get(&slot) {
+                    return self.heap.dereference(value).map(V::share).map_err(|_| "offset reference".into());
+                }
+                if access == Access::Read {
+                    let name = if let Some(number) = slot.as_int() {
+                        number.to_string()
+                    } else {
+                        let raw = slot.as_bytes().unwrap_or(b"");
+                        format!("\"{}\"", String::from_utf8_lossy(raw))
+                    };
+                    self.unit_warning(frame, None, &format!("Undefined array key {name}"))?;
+                }
+                Ok(V::Null)
+            }
+            V::Bytes(bytes) => {
+                let Some(index) = self.string_offset_index(frame,original_key,access!=Access::Read)? else {
+                    return Ok(V::Null);
+                };
+                let raw = bytes.as_bytes();
+                let position = if index < 0 { raw.len() as i64 + index } else { index };
+                if let Some(&byte) = raw.get(position as usize) {
+                    return Ok(V::Bytes(ByteString::from_bytes(&[byte],1).map_err(|_|"offset")?));
+                }
+                if access != Access::Read { return Ok(V::Null); }
+                self.unit_warning(frame,None,&format!("Uninitialized string offset {index}"))?;
+                text("")
+            }
+            V::Object(id) if !self.streams.contains_key(id) => {
+                let class = self.object_class(value)?;
+                self.raise_error(format!("Cannot use object of type {class} as array"))
+            }
+            _ => {
+                if access == Access::Read {
+                    let kind = match value {
+                        V::Bool(true) => "true".into(),
+                        V::Bool(false) => "false".into(),
+                        _ => self.value_type(value)?,
+                    };
+                    self.unit_warning(frame, None, &format!("Trying to access array offset on {kind}"))?;
+                }
+                Ok(V::Null)
+            }
         }
     }
-    fn bind_argument(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+    pub(super) fn assign_list_reference(
+        &mut self, frame: &mut Frame, target: &Tokens, reference: crate::ReferenceId,
+    ) -> R<()> {
+        if target.len() == 1 && s(target, 0).starts_with('$') {
+            let name = self.var_name(frame, s(target, 0))?;
+            if name == "$this" {
+                return self.raise_error("Cannot re-assign $this".into());
+            }
+            let vars = if global(&name) { &mut self.globals } else { &mut frame.vars };
+            vars.insert(name,V::Reference(reference));
+            return Ok(());
+        }
+        if target.len() > 2 && s(target, target.len()-2) == "->" {
+            let V::Object(id) = self.eval(frame, &target[..target.len()-2])? else {
+                return Err("list reference property receiver".into());
+            };
+            let field = self.field_name(frame, &target[target.len()-1])?;
+            let id = self.lazy_property_access(id, &field)?;
+            if !self.visible(id,&field,frame) {
+                return Err("list reference property access".into());
+            }
+            if self.accessor(frame,id,&field,false)?.is_some() || self.accessor(frame,id,&field,true)?.is_some() {
+                return self.raise_error("Cannot assign by reference to overloaded object".into());
+            }
+            return self.bind_tracked_property(id,&field,reference);
+        }
+        self.assign(frame, target, V::Reference(reference))
+    }
+
+    pub(super) fn bind_argument(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+        if t.len() == 1 && s(t, 0) == "$this" {
+            let object = self.read_variable(f, "$this")?;
+            if !matches!(object, V::Object(_)) {
+                return Err("unbound receiver".into());
+            }
+            let cell = self.heap.reference_for(&object).map_err(|_| "receiver reference")?;
+            return Ok(V::Reference(cell));
+        }
         if t.len() == 1 && s(t, 0).starts_with('$') && s(t, 0) != "$this" {
             let k = self.var_name(f, s(t, 0))?;
             let vars = if global(&k) {
@@ -483,35 +681,65 @@ impl Request {
             };
             let id = self
                 .heap
-                .reference_for(&lookup(vars, &k))
+                .reference_for(&vars.snapshot(&k))
                 .map_err(|_| "reference variable")?;
             vars.insert(k, V::Reference(id));
             return Ok(V::Reference(id));
+        }
+        if t.len()>=3 && s(t,t.len()-2)=="::" {
+            let receiver=self.target(f,&t[..t.len()-2])?;
+            let name = self.static_field_name(f, t[t.len() - 1].s())?;
+            let class = self.static_class(&receiver)?;
+            let owner = self.static_owner(f, &class, &name, false)?;
+            return self.bind_static(&owner, &name);
         }
         if t.len() >= 3 && s(t, t.len() - 2) == "->" {
             let V::Object(id) = self.eval(f, &t[..t.len() - 2])? else {
                 return Err("reference receiver".into());
             };
             let name = self.field_name(f, &t[t.len() - 1])?;
+            let id = self.lazy_property_access(id, &name)?;
             let class = self.object_class(&V::Object(id))?;
+            if let Some(reference) = self.check_field_reference(f,&class,id,&name)? {
+                return Ok(reference);
+            }
             if self.is_a(&class, "UnitEnum") {
                 return self.raise_error(format!(
                     "Cannot indirectly modify readonly property {class}::${}",
                     name
                 ));
             }
-            if !self.visible(id, &name, f) || self.accessor(f, id, &name, false)?.is_some() {
+            if self.heap.property(id, name.as_bytes()).is_ok_and(|v| matches!(v, Some(V::Undefined)))
+                && self.lazy_type(id, &name).is_some_and(|kind| !kind.starts_with('?') && !kind.split('|').any(|kind| kind == "null" || kind == "mixed"))
+            {
+                let display = class.split_once("\\0").map_or(class.as_str(), |(name, _)| name);
+                return self.raise_error(format!("Cannot access uninitialized non-nullable property {display}::${name} by reference"));
+            }
+            if !self.visible(id, &name, f) {
                 return Err("property reference access".into());
             }
-            return Ok(V::Reference(
-                self.heap
-                    .reference_property_at(id, &bytes(&name)?, None)
-                    .map_err(|_| "property cell")?,
-            ));
+            if let Some(accessor) = self.accessor(f, id, &name, false)? {
+                if accessor.ctx.returns_ref {
+                    return self.run_accessor_result(id, &accessor, None, true);
+                }
+                return self.raise_error(format!("Indirect modification of {class}::${name} is not allowed"));
+            }
+            if self.heap.property(id,name.as_bytes()).is_ok_and(|value| matches!(value,Some(V::Undefined))) {
+                self.heap.set_property(id,&bytes(&name)?,&V::Null).map_err(|_| "property reference initialization")?;
+            }
+            let cell = self.heap.reference_property_at(id,&bytes(&name)?,None).map_err(|_| "property cell")?;
+            self.note_property_reference(id,&name,cell);
+            return Ok(V::Reference(cell));
         }
         if t.len() > 1 && s(t, t.len() - 1) == "[" {
             let base = &t[..t.len() - 1];
-            let mut a = match self.eval(f, base)? {
+            let input = if base.len() == 1 && s(base, 0).starts_with('$') {
+                let name = self.var_name(f, s(base, 0))?;
+                self.read_variable_mode(f, &name, Access::Coalesce)?
+            } else {
+                self.eval(f, base)?
+            };
+            let mut a = match input {
                 V::Array(a) => a,
                 V::Null => self.array(),
                 obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
@@ -550,6 +778,12 @@ impl Request {
             self.assign(f, base, V::Array(a))?;
             return Ok(V::Reference(id));
         }
+        if t.len() >= 2 && t.last().is_some_and(|token| token.s() == "(") {
+            let result = self.eval_reference(f, t)?;
+            if matches!(result, V::Reference(_)) {
+                return Ok(result);
+            }
+        }
         Err("reference argument must be addressable".into())
     }
     fn method_arguments(
@@ -559,139 +793,74 @@ impl Request {
         name: &str,
         t: &Tokens,
         predicted: Option<&predictor::Target>,
-    ) -> R<Vec<V>> {
+    ) -> R<call_arguments::Arguments> {
         if t.is_empty() && matches!(target, V::Object(_) | V::Bytes(_)) {
             // Dispatch still resolves and validates the receiver.
-            return Ok(Vec::new());
+            return Ok(call_arguments::Arguments::default());
         }
-        if !parts(t).any(|p| s(p, 1) == ":") {
-            let fun = if let Some(target) = predicted {
-                Some(target.fun.clone())
-            } else {
-                self.method(&self.object_class(target)?, name)
-            };
-            if let Some(fun) = fun {
-                if fun.params.has_ampersand() {
-                    let mut out = Vec::new();
-                    for (i, expr) in parts(t).enumerate() {
-                        if fun.params.slots().get(i).is_some_and(|p| p.ampersand) {
-                            out.push(self.bind_argument(f, expr)?)
-                        } else {
-                            out.push(self.eval(f, expr)?)
-                        }
-                    }
-                    return Ok(out);
-                }
+        let lexical = match target {
+            V::Object(id) => self.objects.get(id).and_then(|class| self.lexical_private_method(&f.ctx, class, name)),
+            _ => None,
+        };
+        let fun = if lexical.is_some() {
+            lexical
+        } else if let Some(target) = predicted {
+            Some(target.fun.clone())
+        } else if let (true, V::Object(id)) = (name.eq_ignore_ascii_case("__invoke"), target) {
+            self.closures.get(id).cloned()
+                .or_else(|| self.objects.get(id).and_then(|class| self.method(class, name)))
+        } else {
+            let class = self.object_class(target)?;
+            if parts(t).any(|argument| matches!(s(argument, 0), "...") || s(argument, 1) == ":") {
+                self.ensure(&class)?;
             }
-            return self.arguments(f, t);
+            self.method(&class, name)
+        };
+        if fun.is_none() && parts(t).any(|argument| s(argument, 0) == "..." || s(argument, 1) == ":") {
+            let class = self.object_class(target)?;
+            let magic = if matches!(target, V::Object(_)) { "__call" } else { "__callStatic" };
+            let reflection = matches!(class.as_str(), "ReflectionClass" | "ReflectionObject" | "ReflectionEnum") && name == "newInstance"
+                || matches!(class.as_str(), "ReflectionFunction" | "ReflectionMethod") && name == "invoke";
+            let closure_call = class.eq_ignore_ascii_case("Closure") && name.eq_ignore_ascii_case("call")
+                || name.eq_ignore_ascii_case("__invoke")
+                    && matches!(target, V::Object(id) if self.trampolines.contains_key(id));
+            if reflection || closure_call || self.method(&class, magic).is_some() {
+                return self.bind_arguments(f, t, None, true);
+            }
         }
-        let class = self.object_class(target)?;
-        self.ensure(&class)?;
-        let func = self.method(&class, name).ok_or("unknown named call")?;
-        let mut out = vec![];
-        let mut named = false;
-        for item in parts(t) {
-            let (index, expr) = if s(item, 1) == ":" {
-                named = true;
-                let index = parts(&func.params)
-                    .position(|param| {
-                        param
-                            .iter()
-                            .any(|p| p.s().strip_prefix('$') == Some(s(item, 0)))
-                    })
-                    .ok_or("unknown argument name")?;
-                (index, &item[2..])
-            } else if named {
-                return Err("positional argument after named".into());
-            } else {
-                (out.len(), item)
-            };
-            if index >= 256 {
-                return Err("argument limit".into());
-            }
-            if index >= out.len() {
-                out.resize_with(index + 1, || V::Undefined)
-            }
-            if !matches!(out[index], V::Undefined) {
-                return Err("argument overwrite".into());
-            }
-            out[index] = self.eval(f, expr)?;
-        }
-        Ok(out)
+        self.arguments_for(f, t, fun.as_deref())
     }
-    fn arguments(&mut self, f: &mut Frame, t: &Tokens) -> R<Vec<V>> {
-        let mut args = vec![];
-        for arg in parts(t) {
-            if s(arg, 0) == "..." {
-                let a = self.eval(f, &arg[1..])?;
-                for (_, v) in self.iterable_values(a)? {
-                    args.push(v)
-                }
-            } else {
-                args.push(self.eval(f, arg)?)
-            }
-            if args.len() > 16384 {
-                return Err("argument limit".into());
-            }
-        }
-        Ok(args)
-    }
-    fn interpolate(&mut self, f: &mut Frame, s: &str) -> R<V> {
-        if !s
-            .as_bytes()
-            .windows(2)
-            .any(|w| w[0] == b'$' && (w[1].is_ascii_alphabetic() || w[1] == b'_'))
+
+    pub(super) fn arguments_for(&mut self, f: &mut Frame, t: &Tokens, function: Option<&Function>) -> R<call_arguments::Arguments> {
+        if function.is_some_and(|fun| fun.params.has_ampersand())
+            || parts(t).any(|arg| s(arg, 0) == "..." || s(arg, 1) == ":")
         {
-            return crate::compiler::units::double(s);
+            return self.bind_call_arguments(f, t, function);
         }
-        let b = s.as_bytes();
-        let mut i = 0;
-        let mut prev = 0;
-        let mut out = String::new();
-        while i < b.len() {
-            if b[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            let brace = b[i..].starts_with(b"{$");
-            if brace
-                || b[i] == b'$'
-                    && b.get(i + 1)
-                        .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_')
-            {
-                out.push_str(&decode(&s[prev..i], true)?);
-                if brace {
-                    let end = i + s[i..].find('}').ok_or("interpolation")?;
-                    let tokens = scan(format!("<?php {}", &s[i + 1..end]).as_bytes())?;
-                    out.push_str(&string(&self.eval(f, &tokens)?)?);
-                    i = end + 1;
-                } else {
-                    let start = i;
-                    i += 1;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                        i += 1
-                    }
-                    out.push_str(&string(&self.read_variable(f, &s[start..i])?)?);
-                }
-                if out.len() > OUTPUT_LIMIT {
-                    return Err("interpolation size".into());
-                }
-                prev = i;
-            } else {
-                i += 1
-            }
-        }
-        out.push_str(&decode(&s[prev..], true)?);
-        text(&out)
+        let values = parts(t).map(|argument| self.eval(f, argument)).collect::<R<Vec<V>>>()?;
+        Ok(values.into())
     }
+
+    fn arguments(&mut self, f: &mut Frame, t: &Tokens) -> R<Vec<V>> {
+        self.arguments_for(f, t, None).map(|arguments| arguments.values)
+    }
+
     pub(super) fn eval(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
-        self.access(f, t, Access::Read)
+        let result = self.access(f, t, Access::Read)?;
+        self.dynamic_return(result)
+    }
+    pub(super) fn eval_reference(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+        self.access_result(f, t, Access::Read, true)
     }
     fn access(&mut self, f: &mut Frame, t: &Tokens, how: Access) -> R<V> {
+        self.access_result(f, t, how, false)
+    }
+    fn access_result(&mut self, f: &mut Frame, t: &Tokens, how: Access, capture_return_reference: bool) -> R<V> {
         self.enter(t.len() + 1)?;
+        let previous = t.first().and_then(|token| self.call_trace.location(f, token));
         let r = match t {
             [x] if x.s().starts_with('$') && !x.s().starts_with("$$") => {
-                self.read_variable(f, x.s())
+                self.read_variable_mode(f, x.s(), how)
             }
             [x] if x.s().starts_with('\'') && x.binary().is_none() => literal(&x.s()[1..]),
             [x] if matches!(x.s().as_bytes(), [b'0'..=b'9']) => {
@@ -705,35 +874,50 @@ impl Request {
                 && matches!(op.s(), "+" | "-" | "*" | "/" | "%" | "<" | ">" | "<=" | ">=") => {
                 self.eval(f, &t[..1]).and_then(|left| {
                     let right = self.eval(f, &t[2..])?;
-                    binary(op.s(), &left, &right)
+                    if matches!(op.s(), "<" | ">" | "<=" | ">=")
+                        && (matches!(&left, V::Object(_)) || matches!(&right, V::Object(_)))
+                    {
+                        return self.compare_unit_objects(f, op.s(), left, right);
+                    }
+                    self.binary_value(f,op.s(), &left, &right)
                 })
             }
-            _ => self.expression(f, t, how),
+            _ => self.expression(f, t, how, capture_return_reference),
         };
         self.depth -= 1;
+        if !t.is_empty() {
+            self.call_trace.site = previous;
+        }
         r
     }
-    fn expression(&mut self, f: &mut Frame, t: &Tokens, how: Access) -> R<V> {
+    fn expression(&mut self, f: &mut Frame, t: &Tokens, how: Access, capture_return_reference: bool) -> R<V> {
         let first = at(t, 0)?.s();
-        if first == "[" && matches!(s(t, 1), "fn" | "function" | "static") {
-            return self.eval(f, &t[1..]);
+        if first.eq_ignore_ascii_case("print") {
+            let value = self.eval(f, &t[1..])?;
+            self.emit_value(f, value)?;
+            return Ok(V::Int(1));
         }
+        if first.eq_ignore_ascii_case("throw") {
+            return self.throw_expression(f, &t[1..]);
+        }
+        let attribute_end = if first == "[" {
+            t.iter().take_while(|token| token.s() == "[").count()
+        } else { 0 };
+        let callable = s(t, attribute_end);
+        let callable_static = callable == "static";
+        let callable_kind = s(t, attribute_end + usize::from(callable_static));
         if first == "clone" {
             let source = self.eval(f, &t[1..])?;
             let name = self.object_class(&source)?;
             let V::Object(id) = source else {
                 return Err("non-object clone".into());
             };
-            self.initialize_ghost(id)?;
-            let clone = self.heap.shallow_clone(id).map_err(|_| "clone heap")?;
-            if let Some(time) = self.dates.get(&id).copied() {
-                self.dates.insert(clone, time);
+            if name.eq_ignore_ascii_case("SensitiveParameterValue") {
+                let value = self.sensitive_values.get(&id).ok_or("sensitive argument value")?.share();
+                let object = self.reflect("SensitiveParameterValue", &[])?;
+                return self.wrap_sensitive(object, &value);
             }
-            self.objects.insert(clone, name.clone());
-            if let Some(fun) = self.method(&name, "__clone") {
-                self.call(fun, &name, Some(clone), vec![])?;
-            }
-            return Ok(V::Object(clone));
+            return self.clone_lazy_object(id, &name);
         }
         if first == "!"
             && seek(t, "instanceof").is_ok()
@@ -743,14 +927,15 @@ impl Request {
         }
         if matches!(first, "++" | "--") && t[1..].iter().all(|x| rank(x.s()) == 99) {
             let v = self.eval(f, &t[1..])?;
-            let next = binary(&first[..1], &v, &V::Int(1))?;
+            let next = self.update_number(f, &v, first == "++")?;
             self.assign(f, &t[1..], next.share())?;
             return Ok(next);
         }
         if let Some((last, place)) = t.split_last() {
             if matches!(last.s(), "++" | "--") && place.iter().all(|x| rank(x.s()) == 99) {
                 let v = self.eval(f, place)?;
-                self.assign(f, place, binary(&last.s()[..1], &v, &V::Int(1))?)?;
+                let next = self.update_number(f, &v, last.s() == "++")?;
+                self.assign(f, place, next)?;
                 return Ok(v);
             }
         }
@@ -758,10 +943,11 @@ impl Request {
             first,
             "require" | "require_once" | "include" | "include_once"
         ) {
-            let name = string(&self.eval(f, &t[1..])?)?;
-            return self.load(f, &name, first.ends_with("_once"));
+            let name = self.eval(f, &t[1..])?;
+            let name = string(&self.cast_value(f, "string", name)?)?;
+            return self.include_file(f, first, &name);
         }
-        if first == "fn" || first == "static" && s(t, 1) == "fn" {
+        if callable_kind == "fn" {
             let n = seek(t, "=>")?;
             let mut body = vec![T {
                 spelling: "return".into(),
@@ -775,22 +961,40 @@ impl Request {
                 plan: Default::default(),
             });
             let mut captures = Vars::new();
-            for (k, v) in &f.vars {
-                if first != "static" || k != "$this" {
+            for (k, v) in f.vars.iter() {
+                if !callable_static || k != "$this" {
                     captures.insert(k.clone(), v.share());
                 }
             }
+            let mut ctx=f.ctx.clone();
+            ctx.returns_ref=false;
+            ctx.declaration_line=t.iter().find(|token|token.s()=="fn").and_then(T::source_line);
+            ctx.closure_container = super::closure_debug::lexical_owner(&f.ctx);
+            ctx.function = qualify(&ctx.ns, "{closure}");
+            ctx.method = ctx.function.clone();
+            ctx.capture_order.clear();
+            ctx.static_function = callable_static;
+            ctx.method_closure = false;
+            ctx.function_closure = false;
+            ctx.property.clear();
+            let attributes: Code = Rc::from(&t[..attribute_end]);
+            ctx.deprecated = deprecation::declaration(&attributes, &ctx);
+            ctx.doc_comment = t[..=attribute_end + usize::from(callable_static)].iter()
+                .filter_map(|token| self.call_trace.doc_comment(&f.ctx, token.pos)).last();
+            ctx.closing_line = t[n + 1..].last().and_then(T::source_line).or(ctx.declaration_line);
             return self.closure(Rc::new(Function {
-                ctx: f.ctx.clone(),
+                contract: None,
+                ctx,
                 captures,
-                attributes: Code::default(),
+                attributes,
                 typed: seek(&t[..n], ":").is_ok(),
+                result_contract: call_types::ResultContract::read(&t[seek(t, "(")?+1..n]).map(Rc::new),
                 params: t[seek(t, "(")?].body_code().into(),
                 body: Body::new(body.into()),
                 visibility: "public".into(),
             }));
         }
-        if first == "function" || first == "static" && s(t, 1) == "function" {
+        if callable_kind == "function" {
             if let Ok(i) = seek(t, "use") {
                 for capture in parts(at(t, i + 1)?.body()) {
                     if s(capture, 0) == "&" {
@@ -807,7 +1011,11 @@ impl Request {
                 "include" | "include_once" | "require" | "require_once"
             )
         {
-            let v = self.eval(f, &t[1..])?;
+            let v = if first == "@" {
+                self.eval_suppressed(f, &t[1..])?
+            } else {
+                self.eval(f, &t[1..])?
+            };
             return if first == "!" {
                 Ok(V::Bool(!yes(&v)?))
             } else {
@@ -818,6 +1026,10 @@ impl Request {
             let a = &t[..i];
             let b = &t[i + 1..];
             let op = s(t, i);
+            if op == "**" && matches!(first, "+" | "-") {
+                let value = self.eval(f, &t[1..])?;
+                return self.unary_number(f, first, &value);
+            }
             if op == "xor" {
                 let left = yes(&self.eval(f, a)?)?;
                 let right = yes(&self.eval(f, b)?)?;
@@ -826,7 +1038,7 @@ impl Request {
             if op == "=" && first == "!" {
                 return Ok(V::Bool(!yes(&self.eval(f, &t[1..])?)?));
             }
-            if op == "=" && a.last().is_some_and(|v| v.s() == "[") && s(b, 0) == "&" {
+            if op == "=" && s(b,0)=="&" && (a.last().is_some_and(|v|v.s()=="[") || (a.len()>=3 && s(a,a.len()-2)=="::")) {
                 let reference = self.bind_argument(f, &b[1..])?;
                 let result = self
                     .heap
@@ -861,38 +1073,28 @@ impl Request {
                     return Err("property assignment".into());
                 };
                 let key = self.field_name(f, &a[a.len() - 1])?;
-                if b.len() == 2 && s(b, 0) == "&" && s(b, 1).starts_with('$') {
-                    let n = self.var_name(f, s(b, 1))?;
-                    if n == "$this"
-                        || !self.visible(id, &key, f)
-                        || self.accessor(f, id, &key, true)?.is_some()
-                        || self.accessor(f, id, &key, false)?.is_some()
-                    {
+                if s(b,0)=="&" {
+                    self.check_readonly_indirection(id, &key)?;
+                    if !self.visible(id, &key, f) {
                         return Err("invalid property reference".into());
                     }
-                    let vars = if global(&n) {
-                        &mut self.globals
-                    } else {
-                        &mut f.vars
-                    };
-                    let src = lookup(vars, &n);
-                    let cell = self
-                        .heap
-                        .reference_for(&src)
-                        .map_err(|_| "reference limit")?;
-                    self.heap
-                        .bind_property(id, &bytes(&key)?, cell)
-                        .map_err(|_| "property reference")?;
-                    vars.insert(n, V::Reference(cell));
-                    return Ok(self
-                        .heap
-                        .dereference(&V::Reference(cell))
-                        .map_err(|_| "reference read")?
-                        .share());
+                    if let Some(hook) = self.accessor(f, id, &key, false)? {
+                        self.run_accessor_result(id, &hook, None, hook.ctx.returns_ref)?;
+                        return self.raise_error("Cannot assign by reference to overloaded object".into());
+                    }
+                    if self.accessor(f, id, &key, true)?.is_some() {
+                        return self.raise_error("Cannot assign by reference to overloaded object".into());
+                    }
+                    let V::Reference(cell)=self.bind_argument(f,&b[1..])? else{return Err("reference source".into())};
+                    self.bind_tracked_property(id,&key,cell)?;
+                    return Ok(self.heap.dereference(&V::Reference(cell)).map_err(|_|"reference read")?.share());
                 }
                 let value = self.eval(f, b)?;
                 self.write_field(f, id, &key, value.share())?;
                 return Ok(value);
+            }
+            if op == "=" && destructuring::pattern(a).is_some() {
+                return self.destructure_expression(f, a, b);
             }
             if op == "=" {
                 let v = self.eval(f, b)?;
@@ -930,26 +1132,29 @@ impl Request {
                 }
                 _ => {}
             }
-            let mut right = self.eval(f, b)?;
-            let mut left = left;
+            let right = self.eval(f, b)?;
             if matches!(op, "." | ".=") {
-                if matches!(left, V::Object(_)) {
-                    left = self.dispatch(f, &left, "__toString", vec![])?;
+                let value = self.concat_values(f, left, right)?;
+                if op == ".=" {
+                    self.assign(f, a, value.share())?;
                 }
-                if matches!(right, V::Object(_)) {
-                    right = self.dispatch(f, &right, "__toString", vec![])?;
-                }
+                return Ok(value);
             }
             if rank(op) == 1 {
                 let v = if op == "??=" {
                     right
                 } else {
-                    binary(&op[..1], &left, &right)?
+                    self.binary_value(f,op.trim_end_matches('='), &left, &right)?
                 };
                 self.assign(f, a, v.share())?;
                 return Ok(v);
             }
-            return binary(op, &left, &right);
+            if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "<=>")
+                && (matches!(left, V::Object(_)) || matches!(right, V::Object(_)))
+            {
+                return self.compare_unit_objects(f, op, left, right);
+            }
+            return self.binary_value(f,op, &left, &right);
         }
         if matches!(
             first,
@@ -961,93 +1166,60 @@ impl Request {
                 | "(bool)"
                 | "(boolean)"
                 | "(int)"
+                | "(integer)"
                 | "(string)"
                 | "@"
                 | "-"
+                | "+"
                 | "(array)"
         ) {
             let v = if first == "@" {
-                f.suppression += 1;
-                let result = self.eval(f, &t[1..]);
-                f.suppression -= 1;
-                result?
+                self.eval_suppressed(f, &t[1..])?
             } else {
                 self.eval(f, &t[1..])?
             };
             return match first {
-                "(object)" => {
-                    if matches!(v, V::Object(_)) {
-                        return Ok(v);
-                    }
-                    let V::Object(id) = self.new_object("stdClass", vec![])? else {
-                        return Err("object cast".into());
-                    };
-                    if matches!(v, V::Array(_)) {
-                        for (k, v) in values(&v)? {
-                            self.write_field(f, id, &string(&k)?, v)?;
-                        }
-                    } else if !matches!(v, V::Null) {
-                        self.write_field(f, id, "scalar", v)?
-                    }
-                    Ok(V::Object(id))
-                }
-                "~" => {
-                    if let V::Int(n) = v {
-                        Ok(V::Int(!n))
-                    } else {
-                        Err("bitwise complement operand".into())
-                    }
-                }
+                "~" | "+" | "-" => self.unary_number(f, first, &v),
                 "!" => Ok(V::Bool(!yes(&v)?)),
-                "(bool)" | "(boolean)" => Ok(V::Bool(yes(&v)?)),
-                "(float)" | "(double)" => super::super::scalar_cast::apply(
-                    super::super::CastKind::Float,
-                    &v,
-                    OUTPUT_LIMIT,
-                    &mut self.work,
-                )
-                .map_err(|_| "float conversion".into()),
-                "(int)" => Ok(V::Int(string(&v)?.parse().unwrap_or(0))),
-                "(string)" if matches!(v, V::Object(_)) => {
-                    let result = self.dispatch(f, &v, "__toString", vec![])?;
-                    if !matches!(result, V::Bytes(_)) {
-                        return Err("non-string conversion".into());
-                    }
-                    Ok(result)
-                }
-                "(string)" => text(&string(&v)?),
-                "-" => binary("-", &V::Int(0), &v),
-                "(array)" if !matches!(v, V::Array(_)) => {
-                    if matches!(v, V::Null) {
-                        self.list(&[])
-                    } else {
-                        self.list(&[v])
-                    }
-                }
+                cast if cast.starts_with('(') => self.cast_value(f,&cast[1..cast.len()-1],v),
                 _ => Ok(v),
             };
         }
+        if t.len() == 6 && first.eq_ignore_ascii_case("parent") && s(t, 1) == "::"
+            && s(t, 2).starts_with('$') && s(t, 3) == "::" && s(t, 5) == "("
+        {
+            let args = self.arguments(f, t[5].body())?;
+            return self.parent_property_hook(f, &s(t, 2)[1..], s(t, 4), args);
+        }
         let mut i = 1;
-        let mut v = if first == "new" && s(t, 1) == "class" {
+        let class_start = if first == "new" {
+            1 + t[1..].iter().take_while(|token| token.s() == "[").count()
+        } else { 0 };
+        let mut v = if first == "new" && s(t, class_start) == "class" {
             let n = seek(t, "{")?;
-            let mut decl = t[1..n].to_vec();
-            if s(t, 2) == "(" {
+            let params = class_start + 1;
+            let mut decl = t[class_start..n].to_vec();
+            if s(t, params) == "(" {
                 decl.remove(1);
             }
             let mut label = decl[0].clone();
             label.spelling =
-                format!("class@anonymous\\0{}:{}", f.ctx.file.display(), t[1].pos).into();
+                format!("class@anonymous\\0{}:{}", f.ctx.file.display(), t[class_start].pos).into();
             let name = qualify(&f.ctx.ns, label.s());
             decl.insert(1, label);
             if !self.known(&name) {
-                self.declare(f, &decl, t[n].body())?
+                self.declare(f, &decl, &t[n], &t[1..class_start])?;
+                if let Some(class) = self.classes.get_mut(&name.to_ascii_lowercase()) {
+                    class.attributes = super::reflection_attributes::Declaration::read(&t[1..class_start], &f.ctx)
+                        .map(|declaration| declaration.in_class(&name));
+                }
             }
             i = n + 1;
             // NEW allocates the receiver before evaluating constructor
             // arguments. Publish it only after argument evaluation succeeds.
             let obj = self.heap.object().map_err(|_| "object limit")?;
-            let args = if s(t, 2) == "(" {
-                self.arguments(f, t[2].body())?
+            let args = if s(t, params) == "(" {
+                self.arguments(f, t[params].body())?
             } else {
                 vec![]
             };
@@ -1083,15 +1255,15 @@ impl Request {
             self.eval(f, selected.or(fallback).ok_or("unhandled match")?)?
         } else if first == "(" {
             self.eval(f, t[0].body())?
-        } else if first == "[" || first == "array" && s(t, 1) == "(" {
-            if first == "array" {
+        } else if first == "[" || first.eq_ignore_ascii_case("array") && s(t, 1) == "(" {
+            if first.eq_ignore_ascii_case("array") {
                 i = 2
             }
             let mut a = self.array();
             for p in parts(t[i - 1].body()) {
                 if s(p, 0) == "..." {
                     let src = self.eval(f, &p[1..])?;
-                    for (k, v) in self.iterable_values(src)? {
+                    for (k, v) in self.unpack_values(src, "array")? {
                         match k {
                             _ if key(&k)?.as_int().is_some() => {
                                 a.append(v).map_err(|_| "array spread")?;
@@ -1108,7 +1280,8 @@ impl Request {
                     .position(|x| x.s() == "=>")
                     .filter(|&j| !p[..j].iter().any(|x| x.s() == "fn"))
                 {
-                    let k = key(&self.eval(f, &p[..j])?)?;
+                    let value = self.eval(f,&p[..j])?;
+                    let k = self.array_key(f,&value)?;
                     let v = if s(p, j + 1) == "&" {
                         self.bind_argument(f, &p[j + 2..])?
                     } else {
@@ -1134,10 +1307,11 @@ impl Request {
         } else if let Some(raw) = first.strip_prefix('"') {
             self.interpolate(f, raw)?
         } else if first.starts_with('$') {
-            if first.starts_with("$$") {
-                self.read_variable(f, &self.var_name(f, first)?)?
+            if let Some(indirect)=first.strip_prefix("$$") {
+                let name=string(&self.read_variable(f, &format!("${indirect}"))?)?;
+                self.read_variable_mode(f,&format!("${name}"),how)?
             } else {
-                self.read_variable(f, first)?
+                self.read_variable_mode(f, first, how)?
             }
         } else if first.starts_with("0b") || first.starts_with("0B") {
             V::Int(i64::from_str_radix(&first[2..], 2).map_err(|_| "binary literal")?)
@@ -1178,38 +1352,45 @@ impl Request {
             };
             let short = name.trim_start_matches('\\');
             if make {
-                let class = if s(t, i) == "->" && s(t, start).starts_with('$') {
-                    while s(t, i) == "->" {
-                        i += 2;
-                        while s(t, i) == "[" {
-                            i += 1;
+                let mut variable_class = s(t, start).starts_with('$');
+                let plain_end = i;
+                loop {
+                    match s(t, i) {
+                        "[" if variable_class => i += 1,
+                        "->" | "?->" if variable_class => {
+                            at(t, i + 1)?;
+                            i += 2;
                         }
+                        "::" if s(t, i + 1).starts_with('$') => {
+                            variable_class = true;
+                            i += 2;
+                        }
+                        _ => break,
                     }
-                    self.eval(f, t.get(start..i).ok_or("missing class property")?)?
-                } else if s(t, i) == "[" {
-                    while s(t, i) == "[" {
-                        i += 1;
-                    }
-                    self.eval(f, &t[start..i])?
-                } else if s(t, i) == "::" && s(t, i + 1).starts_with('$') {
-                    i += 2;
-                    self.eval(f, &t[start..i])?
-                } else {
+                }
+                let class = if i == plain_end {
                     self.target(f, names)?
+                } else {
+                    self.eval(f, &t[start..i])?
                 };
+                if !matches!(class, V::Object(_) | V::Bytes(_)) {
+                    return self.raise_error("Class name must be a valid object or a string".into());
+                }
                 let args = if s(t, i) == "(" {
                     i += 1;
-                    self.arguments(f, t[i - 1].body())?
+                    let params=t[i-1].body();
+                    self.method_arguments(f, &class, "__construct", params, None)?
                 } else {
-                    vec![]
+                    call_arguments::Arguments::default()
                 };
-                self.new_object(&self.object_class(&class)?, args)?
+                self.new_object_bound(&self.object_class(&class)?, args)?
             } else if s(t, i) == "::" {
                 self.target(f, names)?
             } else if s(t, i) == "(" {
                 let arg = t[i].body();
                 i += 1;
                 match short {
+                    _ if name.eq_ignore_ascii_case("eval") => self.evaluate_source(f, arg, &t[start])?,
                     "array_walk" if s(arg, 0) != "..." => {
                         let fields: Vec<_> = parts(arg).collect();
                         if !(2..=3).contains(&fields.len()) {
@@ -1300,7 +1481,7 @@ impl Request {
                             .get(&resolved)
                             .or_else(|| self.functions.get(&id))
                         {
-                            self.closure(fun.clone())?
+                            self.closure_from_function(fun.clone())?
                         } else {
                             if !yes(&self.named(
                                 &Frame::default(),
@@ -1343,6 +1524,9 @@ impl Request {
                         )
                         .map_err(|e| format!("{short} {e:?}"))?;
                         self.assign(f, target, array.ok_or("array update")?)?;
+                        if target.len() == 1 {
+                            f.live.sequence(s(target, 0), op, &args)?;
+                        }
                         value
                     }
                     "sscanf" => {
@@ -1515,6 +1699,12 @@ impl Request {
                         self.assign(f, p[2], V::Array(self.array()))?;
                         V::Int(0)
                     }
+                    "array_multisort" if self.function_at(&f.ctx, name).is_none() => {
+                        self.array_multisort_expression(f, arg)?
+                    }
+                    sort if super::array_sort::is_sort(sort) && self.function_at(&f.ctx, name).is_none() => {
+                        self.sort_array_expression(f, sort, arg)?
+                    }
                     "ksort" | "krsort" if (1..=2).contains(&parts(arg).count()) => {
                         let target = parts(arg).next().ok_or("sort array")?;
                         let mut v = values(&self.eval(f, target)?)?;
@@ -1558,33 +1748,46 @@ impl Request {
                         V::Bool(ok)
                     }
                     "empty" => V::Bool(!yes(&self.access(f, arg, Access::Coalesce)?)?),
+                    "is_callable" if parts(arg).count() == 3 && self.function_at(&f.ctx, name).is_none() => {
+                        self.callable_with_name(f, arg)?
+                    }
+                    "settype" if self.function_at(&f.ctx,short).is_none() => self.set_type(f,arg)?,
+                    "call_user_func" if self.function_at(&f.ctx, name).is_none() => {
+                        self.callback_expression(f, arg, t[start].source_line())?
+                    }
+                    word if word.eq_ignore_ascii_case("assert")
+                        && self.function_at(&f.ctx, name).is_none() =>
+                    {
+                        self.assert_expression(f, arg)?
+                    }
                     _ => {
-                        let key = qualify(&f.ctx.ns, short).to_ascii_lowercase();
-                        let fun = self
-                            .functions
-                            .get(&key)
-                            .or_else(|| self.functions.get(&short.to_ascii_lowercase()))
-                            .cloned();
-                        let args = if let Some(fun) = fun.filter(|x| x.params.has_ampersand()) {
-                            let mut inputs = vec![];
-                            for (i, item) in parts(arg).enumerate() {
-                                let ref_param =
-                                    fun.params.slots().get(i).is_some_and(|p| p.by_reference);
-                                inputs.push(if ref_param {
-                                    self.bind_argument(f, item)?
-                                } else {
-                                    self.eval(f, item)?
-                                })
-                            }
-                            inputs
+                        let function = self.function_at(&f.ctx, short);
+                        if function.is_none() && super::native_arguments::has_signature(short)
+                            && parts(arg).any(|part| s(part, 0) == "..." || s(part, 1) == ":")
+                        {
+                            let args = self.bind_arguments(f, arg, None, true)?;
+                            self.invoke_named_native(f, short, args, t[start].source_line())?
                         } else {
-                            self.arguments(f, arg)?
-                        };
-                        self.named(f, short, args)?
+                            let args = self.arguments_for(f, arg, function.as_deref())?;
+                            if let Some(function) = function {
+                                self.call_bound(function, "", None, args, capture_return_reference && i == t.len())?
+                            } else {
+                                self.named_at(f, short, args.values, t[start].source_line(), capture_return_reference && i == t.len())?
+                            }
+                        }
                     }
                 }
             } else {
                 match short {
+                    "SORT_REGULAR" => V::Int(0),
+                    "SORT_NUMERIC" => V::Int(1),
+                    "SORT_STRING" => V::Int(2),
+                    "SORT_DESC" => V::Int(3),
+                    "SORT_ASC" => V::Int(4),
+                    "SORT_FLAG_CASE" => V::Int(8),
+                    "STR_PAD_LEFT" => V::Int(0),
+                    "STR_PAD_RIGHT" => V::Int(1),
+                    "STR_PAD_BOTH" => V::Int(2),
                     "EXTR_SKIP" => V::Int(1),
                     "EXTR_OVERWRITE" => V::Int(0),
                     "PHP_OS" | "PHP_OS_FAMILY" if cfg!(target_os = "linux") => text("Linux")?,
@@ -1592,6 +1795,9 @@ impl Request {
                     "ENT_QUOTES" => V::Int(3),
                     "ENT_SUBSTITUTE" => V::Int(8),
                     "T_CLASS" => V::Int(336),
+                    "DEBUG_BACKTRACE_PROVIDE_OBJECT" => V::Int(1),
+                    "DEBUG_BACKTRACE_IGNORE_ARGS" => V::Int(2),
+                    _ if super::json_values::option(short).is_some() => V::Int(super::json_values::option(short).unwrap_or_default()),
                     "T_NS_SEPARATOR" => V::Int(402),
                     "T_STRING" => V::Int(262),
                     "T_WHITESPACE" => V::Int(396),
@@ -1630,6 +1836,7 @@ impl Request {
                     "__FUNCTION__" => text(&f.ctx.function)?,
                     "__CLASS__" => text(&f.ctx.class)?,
                     "__NAMESPACE__" => text(&f.ctx.ns)?,
+                    "__LINE__" => V::Int(i64::from(self.call_trace.current_line())),
                     "__FILE__" => text(f.ctx.file.to_str().ok_or("filename")?)?,
                     "__DIR__" => text(
                         f.ctx
@@ -1642,15 +1849,27 @@ impl Request {
                         lookup(&self.declared, &qualify(&f.ctx.ns, &name))
                     }
                     _ if self.declared.contains_key(short) => lookup(&self.declared, short),
-                    _ => self
-                        .constants
-                        .lookup(short.as_bytes(), DEFAULT_LIMITS)
-                        .map_err(|_| "constant lookup")?
-                        .ok_or_else(|| format!("unknown constant {short}"))?,
+                    _ => {
+                        let exposed = if short.starts_with('\\') {
+                            short.trim_start_matches('\\')
+                        } else {
+                            short
+                        };
+                        match self.constants.lookup(exposed.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
+                            Some(value) => value,
+                            None => {
+                                let resolved = qualify(&f.ctx.ns, short);
+                                return self.raise_error(format!("Undefined constant \"{resolved}\""));
+                            }
+                        }
+                    }
                 }
             }
         };
         while i < t.len() {
+            if matches!(v, V::Reference(_)) {
+                v = self.dynamic_return(v)?;
+            }
             if how != Access::Read && matches!(v, V::Null | V::Undefined) {
                 return Ok(V::Null);
             }
@@ -1678,7 +1897,7 @@ impl Request {
                         {
                             return Ok(V::Null);
                         }
-                        v = self.index(&v, &k)?;
+                        v = self.read_offset(f, &v, &k, how)?;
                     }
                     i += 1;
                 }
@@ -1688,8 +1907,23 @@ impl Request {
                         i += 1;
                         continue;
                     }
-                    let args = self.arguments(f, t[i].body())?;
-                    v = self.invoke(&v, args)?;
+                    let capture = capture_return_reference && i + 1 == t.len();
+                    let closure = match &v {
+                        V::Object(id) => self.closures.get(id).cloned(),
+                        _ => None,
+                    };
+                    if let Some(function) = closure {
+                        let args = self.arguments_for(f, t[i].body(), Some(&function))?;
+                        v = self.call_bound(function, "", None, args, capture)?;
+                    } else {
+                        let args = if matches!(v, V::Object(_)) {
+                            self.method_arguments(f, &v, "__invoke", t[i].body(), None)?
+                        } else {
+                            let function = self.callback_function(&v)?;
+                            self.arguments_for(f, t[i].body(), function.as_deref())?
+                        };
+                        v = self.invoke_bound(&v, args, capture)?;
+                    }
                     i += 1;
                 }
                 "->" | "?->" | "::" => {
@@ -1705,9 +1939,29 @@ impl Request {
                     {
                         x.s()
                     } else {
-                        dynamic = self.field_name(f, x)?;
+                        dynamic = if s(t, i) == "(" {
+                            let value = if x.s() == "{" {
+                                self.eval(f, x.body())?
+                            } else {
+                                self.read_variable(f, x.s())?
+                            };
+                            if !matches!(value, V::Bytes(_)) {
+                                return self.raise_error("Method name must be a string".into());
+                            }
+                            string(&value)?
+                        } else {
+                            self.field_name(f, x)?
+                        };
                         &dynamic
                     };
+                    if !stat && s(t, i) == "(" && !matches!(v, V::Object(_)) {
+                        let kind = match v {
+                            V::Bool(true) => "true".into(),
+                            V::Bool(false) => "false".into(),
+                            _ => self.value_type(&v)?,
+                        };
+                        return self.raise_error(format!("Call to a member function {name}() on {kind}"));
+                    }
                     if s(t, i) == "(" && t[i].body().len() == 1 && s(t[i].body(), 0) == "..." {
                         let pair = self.list(&[v, text(name)?])?;
                         v = self.dispatch(f, &text("Closure")?, "fromCallable", vec![pair])?;
@@ -1727,32 +1981,58 @@ impl Request {
                             self.method_arguments(f, &v, name, t[i].body(), predicted.as_deref())?;
                         i += 1;
                         let forward = stat && matches!(first, "self" | "parent" | "static");
-                        v = self.dispatch_scope(f, &v, name, args, forward, site, predicted)?;
+                        v = self.dispatch_bound(f, &v, name, args, forward, site, predicted, x.source_line(), capture_return_reference && i == t.len())?;
                     } else if stat {
-                        let c = self.object_class(&v)?;
+                        let c = self.static_class(&v)?;
                         v = if let Some(n) = self.spl_constant(&c, name) {
                             V::Int(n)
+                        } else if let Some(flag) = super::contracts::native_date_constant(&c, name) {
+                            V::Int(flag)
+                        } else if let Some(flag) = super::reflection_attributes::class_flag(&c, name) {
+                            V::Int(flag)
                         } else if c.eq_ignore_ascii_case("ReflectionAttribute")
                             && name == "IS_INSTANCEOF"
                         {
                             V::Int(2)
+                        } else if c.eq_ignore_ascii_case("ArrayObject") && matches!(name, "STD_PROP_LIST" | "ARRAY_AS_PROPS") {
+                            V::Int(if name == "STD_PROP_LIST" { 1 } else { 2 })
+                        } else if c.eq_ignore_ascii_case("ReflectionClass") && name == "SKIP_DESTRUCTOR" {
+                            V::Int(super::lazy_objects::SKIP_DESTRUCTOR)
+                        } else if c.eq_ignore_ascii_case("ReflectionClass") && name == "SKIP_INITIALIZATION_ON_SERIALIZE" {
+                            V::Int(super::lazy_objects::SKIP_SERIALIZE)
                         } else if name == "class" {
                             text(&c)?
-                        } else if let Some(k) = name.strip_prefix('$') {
-                            let id = self.static_owner(f, &c, k, false)?;
-                            self.read(f, &Place::Static(id, k.into()))?
+                        } else if name.starts_with('$') {
+                            let key = self.static_field_name(f, name)?;
+                            match self.static_owner(f, &c, &key, false) {
+                                Ok(id) => self.read(f, &Place::Static(id, key))?,
+                                Err(error) if how != Access::Read
+                                    && (matches!(error.as_str(), "private static field" | "protected static field")
+                                        || error.starts_with("unknown static ")) => V::Null,
+                                Err(error) => return Err(error),
+                            }
                         } else if c.eq_ignore_ascii_case(&f.ctx.class)
                             && f.declared_constants.contains_key(name)
                         {
                             lookup(&f.declared_constants, name)
                         } else {
                             let id = self.static_owner(f, &c, name, true)?;
-                            lookup(&self.classes[&id].constants, name)
+                            self.deprecated_constant(&id,name)?;
+                            self.class_constant_value(&id, name)?
                         };
                     } else if let V::Object(obj) = v {
                         v = self.property(f, obj, name, how, i == t.len())?
                     } else {
-                        return Err(format!("property {name} on {}", v.kind()));
+                        if how == Access::Read {
+                            let kind = match v {
+                                V::Bool(true) => "true".into(),
+                                V::Bool(false) => "false".into(),
+                                _ => self.value_type(&v)?,
+                            };
+                            self.unit_warning(f, None, &format!("Attempt to read property \"{name}\" on {kind}"))?;
+                        }
+                        v = V::Null;
+
                     }
                 }
                 _ => return Err(format!("unexpected token {} after {first}", t[i].s())),
@@ -1762,7 +2042,7 @@ impl Request {
     }
 }
 
-fn natural_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+pub(super) fn natural_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     loop {
         a = a.trim_ascii_start();
         b = b.trim_ascii_start();

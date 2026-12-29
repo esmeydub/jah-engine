@@ -4,24 +4,28 @@ use super::*;
 pub(super) fn yields(t: &Tokens) -> bool {
     let mut i = 0;
     while i < t.len() {
-        let prev = s(t, i.wrapping_sub(1));
-        let member = matches!(prev, "::" | "->" | "?->");
-        if !member && s(t, i) == "yield" {
-            return true;
-        }
-        if !member && matches!(s(t, i), "function" | "class" | "trait") {
-            if let Ok(j) = seek(&t[i..], "{") {
-                i += j + 1;
-                continue;
+        let word = t[i].s();
+        if matches!(word, "yield" | "function" | "class" | "trait" | "fn")
+            && !matches!(s(t, i.wrapping_sub(1)), "::" | "->" | "?->")
+        {
+            match word {
+                "yield" => return true,
+                "fn" => {
+                    while i < t.len() && !matches!(s(t, i), ";" | ",") {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {
+                    if let Ok(j) = seek(&t[i..], "{") {
+                        i += j + 1;
+                        continue;
+                    }
+                }
             }
         }
-        if !member && s(t, i) == "fn" {
-            while i < t.len() && !matches!(s(t, i), ";" | ",") {
-                i += 1
-            }
-            continue;
-        }
-        if yields(t[i].body()) {
+        let nested = t[i].body();
+        if !nested.is_empty() && yields(nested) {
             return true;
         }
         i += 1;
@@ -52,21 +56,41 @@ enum Step {
     Loop(Code, Code, Code),
     Delegate(Cursor, Code),
     Sent(Code),
+    FiberDelivery(fibers::Delivery),
+    FiberCall(Box<fiber_calls::Pending>),
+    Expression(generator_expressions::Resume),
+    DelegatedExpression(Cursor, generator_expressions::Resume),
     Catch(Code),
     Finally(Code),
+    ReRaise(V),
+    FinishReturn(V),
 }
 pub(super) struct Generator {
-    frame: Frame,
+    pub(super) frame: Frame,
     stack: Vec<Step>,
-    item: Option<Pair>,
+    pub(super) item: Option<Pair>,
     index: i64,
     count: usize,
-    result: Option<V>,
+    pub(super) result: Option<V>,
+    pub(super) implicit_result: bool,
+    pub(super) fiber_trace_args: Option<Rc<[V]>>,
+    pub(super) yields_reference: bool,
+    trace_args: Option<Rc<[V]>>,
 }
 impl Generator {
+    pub(super) fn fiber(frame: Frame, body: Code, trace_args: Rc<[V]>) -> Self {
+        Self { frame, stack: vec![Step::Block(body, 0)], item: None, index: -1, count: 0, result: None, implicit_result: false, fiber_trace_args: Some(trace_args), yields_reference: false, trace_args: None }
+    }
+
     pub(super) fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
         r.extend(self.frame.vars.values());
-        r.extend(&self.frame.args);
+        r.extend(self.frame.args.iter());
+        if let Some(args) = &self.trace_args {
+            r.extend(args.iter());
+        }
+        if let Some(args) = &self.fiber_trace_args {
+            r.extend(args.iter());
+        }
         if let Some((k, v)) = &self.item {
             r.push(k);
             r.push(v)
@@ -75,8 +99,17 @@ impl Generator {
             r.push(v)
         }
         for step in &self.stack {
-            if let Step::Delegate(it, _) | Step::Each(it, _, _) = step {
-                it.roots(r)
+            match step {
+                Step::Delegate(it, _) | Step::Each(it, _, _) => it.roots(r),
+                Step::FiberDelivery(delivery) => delivery.roots(r),
+                Step::FiberCall(call) => call.roots(r),
+                Step::ReRaise(value) | Step::FinishReturn(value) => r.push(value),
+                Step::Expression(resume) => resume.roots(r),
+                Step::DelegatedExpression(it, resume) => {
+                    it.roots(r);
+                    resume.roots(r);
+                }
+                _ => {}
             }
         }
     }
@@ -85,6 +118,7 @@ impl Request {
     pub(super) fn generator(&mut self, frame: Frame, body: Code) -> R<V> {
         let id = self.heap.object().map_err(|_| "generator limit")?;
         self.objects.insert(id, "Generator".into());
+        let yields_reference = frame.ctx.returns_ref;
         self.generators.insert(
             id,
             Generator {
@@ -94,6 +128,10 @@ impl Request {
                 index: -1,
                 count: 0,
                 result: None,
+                implicit_result: false,
+                fiber_trace_args: None,
+                yields_reference,
+                trace_args: self.call_trace.current_args(),
             },
         );
         Ok(V::Object(id))
@@ -108,11 +146,24 @@ impl Request {
             };
             let name = self.objects.get(&id).ok_or("iterator object")?;
             if self.is_a(name, "IteratorAggregate") {
+                let class = name.clone();
                 source = self.dispatch(&Frame::default(), &source, "getIterator", vec![])?;
+                if !matches!(source, V::Object(_)) {
+                    let message = format!("Objects returned by {class}::getIterator() must be traversable or implement interface Iterator");
+                    self.thrown = Some(self.new_object("Exception", vec![text(&message)?])?);
+                    return Err(message);
+                }
                 continue;
             }
             if self.is_a(name, "Iterator") {
+                if !delegate && self.generators.get(&id).is_some_and(|generator| generator.result.is_some()) {
+                    return self.native_exception("Exception", "Cannot traverse an already closed generator".into());
+                }
                 return Ok(Cursor::Object(source, false, delegate));
+            }
+            if !delegate && (name == "stdClass" || self.classes.contains_key(&name.to_ascii_lowercase())) {
+                let props = self.mangled_object_vars(&Frame::default(), id, false)?;
+                return Ok(Cursor::Array(values(&props)?.into_iter()));
             }
             return Err(format!("not iterable {name}"));
         }
@@ -125,34 +176,52 @@ impl Request {
             Cursor::Object(obj, started, delegate) => {
                 let f = Frame::default();
                 let generator = matches!(obj,V::Object(id) if self.generators.contains_key(id));
+                let mut call = |request: &mut Self, name, args| {
+                    if let V::Object(id) = obj {
+                        if generator {
+                            return request.iterator_method_at(*id,name,args,false);
+                        }
+                    }
+                    request.dispatch(&f,obj,name,args)
+                };
                 if !*started {
                     *started = true;
                     if !(*delegate && generator) {
-                        self.dispatch(&f, obj, "rewind", vec![])?;
+                        call(self,"rewind",vec![])?;
                     }
                 } else if let Some(value) = sent.filter(|_| generator) {
-                    self.dispatch(&f, obj, "send", vec![value])?;
+                    call(self,"send",vec![value])?;
                 } else {
-                    self.dispatch(&f, obj, "next", vec![])?;
+                    call(self,"next",vec![])?;
                 }
-                if !yes(&self.dispatch(&f, obj, "valid", vec![])?)? {
+                if !yes(&call(self,"valid",vec![])?)? {
                     return Ok(None);
                 }
-                let v = self.dispatch(&f, obj, "current", vec![])?;
-                let k = self.dispatch(&f, obj, "key", vec![])?;
+                let v = call(self,"current",vec![])?;
+                let k = call(self,"key",vec![])?;
                 Ok(Some((k, v)))
             }
         }
     }
-    pub(super) fn iterable_values(&mut self, v: V) -> R<Vec<Pair>> {
+    pub(super) fn unpack_values(&mut self, v: V, context: &str) -> R<Vec<Pair>> {
         if matches!(v, V::Array(_)) {
             return values(&v);
+        }
+        let traversable = matches!(v,V::Object(_))
+            && self.is_a(&self.object_class(&v)?, "Traversable");
+        if !traversable {
+            let actual = self.value_type(&v)?;
+            let class = if context == "argument" || matches!(v,V::Object(_)) { "TypeError" } else { "Error" };
+            return self.native_exception(class,format!("Only arrays and Traversables can be unpacked, {actual} given"));
         }
         let mut it = self.cursor(v, false)?;
         let mut out = vec![];
         while let Some(row) = self.pull(&mut it, None)? {
             if out.len() >= 65536 {
                 return Err("iteration size".into());
+            }
+            if !matches!(row.0, V::Int(_) | V::Bytes(_)) {
+                return self.raise_error(format!("Keys must be of type int|string during {context} unpacking"));
             }
             out.push(row)
         }
@@ -175,8 +244,11 @@ impl Request {
             && s(value, 1).starts_with('$')
             && matches!(val, V::Reference(_))
         {
-            f.vars.insert(s(value, 1).into(), val);
-            return Ok(());
+            let V::Reference(cell) = val else { return Err("foreach value reference".into()) };
+            return self.assign_list_reference(f, &value[1..], cell);
+        }
+        if destructuring::pattern(value).is_some() && destructuring::references(value) {
+            return self.destructure(f, value, &mut val.share(), 0);
         }
         self.assign(
             f,
@@ -188,7 +260,10 @@ impl Request {
         )
     }
     pub(super) fn iterator_method(&mut self, id: ObjectId, name: &str, args: Vec<V>) -> R<V> {
-        let name = name.to_ascii_lowercase();
+        self.iterator_method_at(id,name,args,true)
+    }
+    fn iterator_method_at(&mut self, id: ObjectId, method: &str, args: Vec<V>, external: bool) -> R<V> {
+        let name = method.to_ascii_lowercase();
         if let Some((items, pos)) = self.iterators.get_mut(&id) {
             if matches!(
                 name.as_str(),
@@ -228,12 +303,20 @@ impl Request {
                 _ => Err(format!("iterator method {name}")),
             };
         }
-        let mut g = self
-            .generators
-            .remove(&id)
-            .ok_or("cannot resume a running generator")?;
-        self.enter(1)?;
-        let mut result = self.generator_method(&mut g, &name, args);
+        let Some(generator) = self.generators.get(&id) else {
+            return self.generator_native_error(id, method, &args, external, "Error",
+                "Cannot resume an already running generator".into());
+        };
+        if let Some((class, message)) = self.generator_precondition(generator, &name, &args)? {
+            return self.generator_native_error(id, method, &args, external, class, message);
+        }
+        let mut g = self.generators.remove(&id).ok_or("generator resume state")?;
+        let update = self.enter(1);
+        if let Err(error) = update {
+            self.generators.insert(id,g);
+            return Err(error);
+        }
+        let mut result = self.drive_generator(&mut g,id,method,&name,args,external);
         if result.is_err() && self.thrown.is_some() {
             let pending = self.thrown.take();
             match self.gen_return(&mut g, V::Null) {
@@ -245,13 +328,87 @@ impl Request {
         self.generators.insert(id, g);
         result
     }
+    fn generator_precondition(
+        &self, state: &Generator, method: &str, args: &[V],
+    ) -> R<Option<(&'static str, String)>> {
+        let accepts_one = matches!(method, "send" | "throw");
+        let expected = usize::from(accepts_one);
+        if args.len() != expected {
+            let label = if method == "getreturn" { "getReturn" } else { method };
+            let arity = if accepts_one { "exactly 1 argument" } else { "exactly 0 arguments" };
+            return Ok(Some(("ArgumentCountError", format!(
+                "Generator::{label}() expects {arity}, {} given", args.len(),
+            ))));
+        }
+        if method == "rewind" && (state.count > 1 || state.count != 0 && state.result.is_some()) {
+            return Ok(Some(("Exception", "Cannot rewind a generator that was already run".into())));
+        }
+        if method == "throw" && matches!(args, [value] if !self.object_class(value).is_ok_and(|name| self.is_a(&name, "Throwable"))) {
+            let value = self.value_type(&args[0])?;
+            return Ok(Some(("TypeError", format!(
+                "Generator::throw(): Argument #1 ($exception) must be of type Throwable, {value} given",
+            ))));
+        }
+        Ok(None)
+    }
+
+    fn generator_native_error<T>(
+        &mut self, id: ObjectId, method: &str, args: &[V], external: bool,
+        class: &str, message: String,
+    ) -> R<T> {
+        if !external {
+            return self.native_exception(class, message);
+        }
+        let mut native = Context::default();
+        native.class = "Generator".into();
+        native.function = method.into();
+        let trace = args.iter().map(V::share).collect();
+        self.call_trace.enter(&native, Some(id), trace)?;
+        let result = self.native_exception(class, message);
+        self.call_trace.leave();
+        result
+    }
+
+    fn drive_generator(&mut self,generator:&mut Generator,id:ObjectId,method:&str,name:&str,args:Vec<V>,external:bool) -> R<V> {
+        let saved = self.call_trace.site;
+        let result = (|| {
+            if external {
+                let mut native = Context::default();
+                native.class = "Generator".into();
+                native.function = method.into();
+                let arguments: Rc<[V]> = args.iter().map(V::share).collect();
+                self.call_trace.enter(&native,Some(id),arguments)?;
+                self.call_trace.site = None;
+            }
+            let result = (|| {
+                if generator.result.is_some() {
+                    return self.generator_method(generator,name,args);
+                }
+                let trace = generator.trace_args.clone().unwrap_or_default();
+                let receiver = generator.frame.vars.get("$this").and_then(|value| {
+                    if let V::Object(id) = value { Some(*id) } else { None }
+                });
+                self.call_trace.enter(&generator.frame.ctx,receiver,trace)?;
+                let result = self.generator_method(generator,name,args);
+                self.call_trace.leave();
+                result
+            })();
+            if external {
+                self.call_trace.leave();
+            }
+            result
+        })();
+        self.call_trace.site = saved;
+        result
+    }
+
     fn generator_method(&mut self, g: &mut Generator, name: &str, args: Vec<V>) -> R<V> {
         if g.count == 0 && g.result.is_none() {
             self.resume(g, None)?
         }
         match name {
             "rewind" if g.count > 1 || g.count != 0 && g.result.is_some() => {
-                Err("cannot rewind advanced generator".into())
+                self.native_exception("Exception","Cannot rewind a generator that was already run".into())
             }
             "rewind" => Ok(V::Null),
             "valid" => Ok(V::Bool(g.item.is_some())),
@@ -262,7 +419,10 @@ impl Request {
                 if !self.is_a(&self.object_class(&value)?, "Throwable") {
                     return Err("expected throwable".into());
                 }
-                if let Some(Step::Delegate(Cursor::Object(V::Object(id), ..), _)) = g.stack.last() {
+                if let Some(
+                    Step::Delegate(Cursor::Object(V::Object(id), ..), _)
+                    | Step::DelegatedExpression(Cursor::Object(V::Object(id), ..), _)
+                ) = g.stack.last() {
                     let id = *id;
                     if self.generators.contains_key(&id) {
                         match self.iterator_method(id, "throw", vec![value.share()]) {
@@ -295,11 +455,10 @@ impl Request {
                     g.item.as_ref().map_or(V::Null, |p| p.1.share())
                 })
             }
-            "getreturn" => g
-                .result
-                .as_ref()
-                .map(V::share)
-                .ok_or_else(|| "generator has not returned".into()),
+            "getreturn" => match &g.result {
+                Some(value) => Ok(value.share()),
+                None => self.native_exception("Exception","Cannot get return value of a generator that hasn't returned".into()),
+            },
             _ => Err(format!("unknown generator method {name}")),
         }
     }
@@ -322,25 +481,39 @@ impl Request {
         }
         Ok(())
     }
-    fn gen_return(&mut self, g: &mut Generator, value: V) -> R<()> {
+    pub(super) fn gen_return(&mut self, g: &mut Generator, value: V) -> R<()> {
         g.item = None;
         let mut result = value;
         while let Some(step) = g.stack.pop() {
-            if let Step::Finally(body) = step {
-                if let Flow::Return(v) = self.block(&mut g.frame, &body)? {
-                    result = v
+            match step {
+                Step::Finally(body) => {
+                    if let Flow::Return(value) = self.block(&mut g.frame,&body)? {
+                        result = value;
+                    }
                 }
+                Step::FiberCall(mut child) => self.close_fiber_call(&mut child)?,
+                _ => {}
             }
         }
         g.result = Some(result);
         g.frame = Frame::default();
         Ok(())
     }
-    fn gen_catch(&mut self, g: &mut Generator, value: V) -> R<()> {
-        let class = self.object_class(&value)?;
+    pub(super) fn gen_catch(&mut self, g: &mut Generator, mut value: V) -> R<()> {
+        let mut class = self.object_class(&value)?;
         g.item = None;
         while let Some(step) = g.stack.pop() {
             match step {
+                Step::FiberCall(mut call) => {
+                    match self.unwind_fiber_call(&mut call,value.share()) {
+                        Ok(()) => { g.stack.push(Step::FiberCall(call)); return Ok(()); }
+                        Err(error) => {
+                            let Some(raised) = self.thrown.take() else { return Err(error); };
+                            value = raised;
+                            class = self.object_class(&value)?;
+                        }
+                    }
+                }
                 Step::Catch(handlers) => {
                     for entry in handlers.chunks_exact(3) {
                         let clause = entry[1].body();
@@ -361,9 +534,12 @@ impl Request {
                     }
                 }
                 Step::Finally(body) => {
-                    if let Flow::Return(v) = self.block(&mut g.frame, &body)? {
-                        return self.gen_return(g, v);
-                    }
+                    g.stack.push(Step::ReRaise(value));
+                    g.stack.push(Step::Block(body,0));
+                    return Ok(());
+                }
+                Step::ReRaise(previous) => {
+                    self.chain_throwable(&value,&previous)?;
                 }
                 _ => {}
             }
@@ -371,7 +547,7 @@ impl Request {
         self.thrown = Some(value);
         Err(format!("uncaught {class}"))
     }
-    fn resume(&mut self, g: &mut Generator, mut sent: Option<V>) -> R<()> {
+    pub(super) fn resume(&mut self, g: &mut Generator, mut sent: Option<V>) -> R<()> {
         loop {
             match self.run_steps(g, sent.take()) {
                 Err(e) => {
@@ -385,6 +561,20 @@ impl Request {
             }
         }
     }
+    fn suspended_yield_value(&mut self, frame: &mut Frame, token: &T, expr: &Tokens) -> R<V> {
+        if expr.is_empty() {
+            return Ok(V::Null);
+        }
+        if !frame.ctx.returns_ref {
+            return self.eval(frame,expr);
+        }
+        let previous = frame.capture_return_reference;
+        frame.capture_return_reference = true;
+        let result = self.reference_return(frame,token,expr);
+        frame.capture_return_reference = previous;
+        result
+    }
+
     fn run_steps(&mut self, g: &mut Generator, mut sent: Option<V>) -> R<()> {
         g.item = None;
         while let Some(step) = g.stack.pop() {
@@ -395,13 +585,60 @@ impl Request {
             let f = &mut g.frame;
             match step {
                 Step::Catch(_) => continue,
-                Step::Finally(body) => {
-                    if let Flow::Return(v) = self.block(f, &body)? {
-                        return self.gen_return(g, v);
+                Step::Finally(body) => g.stack.push(Step::Block(body,0)),
+                Step::ReRaise(value) => {
+                    self.thrown = Some(value);
+                    return Err("pending generator exception".into());
+                }
+                Step::FinishReturn(value) => {
+                    if self.finish_generator_return(g,value) {
+                        return Ok(());
                     }
                 }
+                Step::FiberCall(mut call) => {
+                    match self.run_fiber_call(&mut call,sent.take())? {
+                        Some(output) => {
+                            if let Some(value) = self.deliver_fiber_result(f,call.target,output)? {
+                                if self.finish_generator_return(g,value) { return Ok(()); }
+                                continue;
+                            }
+                        }
+                        None => {
+                            g.item = call.execution.item.take();
+                            g.stack.push(Step::FiberCall(call));
+                            return Ok(());
+                        }
+                    }
+                }
+                Step::FiberDelivery(delivery) => {
+                    let input = sent.take().unwrap_or(V::Null);
+                    if let Some(value) = self.deliver_fiber_result(f,delivery,input)? {
+                        if self.finish_generator_return(g,value) { return Ok(()); }
+                                continue;
+                    }
+                }
+
+                Step::Expression(resume) => {
+                    let resumed = self.finish_suspended_expression(f, resume, sent.take().unwrap_or(V::Null))?;
+                    if self.apply_resumed_expression(g, resumed)? { return Ok(()); }
+                }
+                Step::DelegatedExpression(mut cursor, resume) => {
+                    if let Some(pair) = self.pull(&mut cursor, sent.take())? {
+                        g.stack.push(Step::DelegatedExpression(cursor, resume));
+                        g.item = Some(pair);
+                        g.count += 1;
+                        return Ok(());
+                    }
+                    let value = match cursor {
+                        Cursor::Object(V::Object(id), ..) => self.generators.get(&id)
+                            .and_then(|generator| generator.result.as_ref()).map_or(V::Null, V::share),
+                        _ => V::Null,
+                    };
+                    let resumed = self.finish_suspended_expression(f, resume, value)?;
+                    if self.apply_resumed_expression(g, resumed)? { return Ok(()); }
+                }
                 Step::Sent(dest) if s(&dest, 0) == "return" => {
-                    return self.gen_return(g, sent.take().unwrap_or(V::Null))
+                    if self.finish_generator_return(g,sent.take().unwrap_or(V::Null)) { return Ok(()); }
                 }
                 Step::Sent(dest) => {
                     if !dest.is_empty() {
@@ -425,7 +662,8 @@ impl Request {
                             _ => V::Null,
                         };
                         if s(&dest, 0) == "return" {
-                            return self.gen_return(g, v);
+                            if self.finish_generator_return(g,v) { return Ok(()); }
+                            continue;
                         }
                         self.assign(f, &dest, v)?
                     }
@@ -489,9 +727,8 @@ impl Request {
                             rest(n);
                             if s(a, 0) == "foreach" {
                                 let j = seek(&h, "as")?;
-                                let src = self.eval(f, &h[..j])?;
                                 g.stack.push(Step::Each(
-                                    self.cursor(src, false)?,
+                                    self.foreach_cursor(f, &h[..j], &h[j + 1..])?,
                                     h[j + 1..].into(),
                                     body,
                                 ))
@@ -543,6 +780,43 @@ impl Request {
                     let n = seek(a, ";")?;
                     let stmt = &a[..n];
                     rest(n + 1);
+                    if g.fiber_trace_args.is_some() {
+                        if let Some(token) = stmt.first() {
+                            self.call_trace.location(f,token);
+                        }
+                        if let Some((value, next)) = self.fiber_suspend_statement(f, stmt)? {
+                            g.stack.push(Step::FiberDelivery(next));
+                            g.item = Some((V::Null, value));
+                            g.count += 1;
+                            return Ok(());
+                        }
+                        if let Some(call) = self.nested_fiber_call(f,stmt)? {
+                            g.stack.push(Step::FiberCall(Box::new(call)));
+                            continue;
+                        }
+                    }
+                    if let Some((leaf, continuation)) = self.prepare_suspended_expression(f, stmt)? {
+                        let body = &leaf[1..];
+                        if s(body, 0) == "from" {
+                            let value = self.eval(f, &body[1..])?;
+                            let cursor = self.cursor(value, true)?;
+                            g.stack.push(Step::DelegatedExpression(cursor, continuation));
+                            continue;
+                        }
+                        let (key, expr) = if let Ok(split) = seek(body, "=>") {
+                            let key = self.eval(f, &body[..split])?;
+                            if let V::Int(index) = key { g.index = g.index.max(index); }
+                            (key, &body[split + 1..])
+                        } else {
+                            g.index = g.index.checked_add(1).ok_or("generator key overflow")?;
+                            (V::Int(g.index), body)
+                        };
+                        let value = self.suspended_yield_value(f, &leaf[0], expr)?;
+                        g.stack.push(Step::Expression(continuation));
+                        g.item = Some((key, value));
+                        g.count += 1;
+                        return Ok(());
+                    }
                     if let Ok(j) = seek(stmt, "yield") {
                         let dest: Code = if j == 0 {
                             Code::default()
@@ -569,11 +843,7 @@ impl Request {
                             g.index = g.index.checked_add(1).ok_or("generator key overflow")?;
                             (V::Int(g.index), body)
                         };
-                        let v = if expr.is_empty() {
-                            V::Null
-                        } else {
-                            self.eval(f, expr)?
-                        };
+                        let v = self.suspended_yield_value(f, &stmt[j], expr)?;
                         g.item = Some((k, v));
                         g.count += 1;
                         if !dest.is_empty() {
@@ -583,7 +853,9 @@ impl Request {
                     }
                     match self.block(f, &a[..=n])? {
                         Flow::Next => {}
-                        Flow::Return(v) => return self.gen_return(g, v),
+                        Flow::Return(v) => {
+                            if self.finish_generator_return(g,v) { return Ok(()); }
+                        },
                         flow => {
                             while !matches!(g.stack.last(), Some(Step::Loop(..) | Step::Each(..))) {
                                 if let Step::Finally(body) =
@@ -600,7 +872,66 @@ impl Request {
                 }
             }
         }
+        g.implicit_result = true;
         self.gen_return(g, V::Null)
+    }
+
+    fn apply_resumed_expression(&mut self, generator: &mut Generator, resumed: generator_expressions::Resumed) -> R<bool> {
+        use generator_expressions::Resumed;
+        match resumed {
+            Resumed::Complete => Ok(false),
+            Resumed::Return(value) => Ok(self.finish_generator_return(generator, value)),
+            Resumed::Delegate(value, resume) => {
+                generator.stack.push(Step::DelegatedExpression(self.cursor(value, true)?, resume));
+                Ok(false)
+            }
+            Resumed::Yield(key, value, resume) => {
+                let key = match key {
+                    Some(key) => {
+                        if let V::Int(index) = key { generator.index = generator.index.max(index); }
+                        key
+                    }
+                    None => {
+                        generator.index = generator.index.checked_add(1).ok_or("generator key overflow")?;
+                        V::Int(generator.index)
+                    }
+                };
+                generator.stack.push(Step::Expression(resume));
+                generator.item = Some((key,value));
+                generator.count += 1;
+                Ok(true)
+            }
+        }
+    }
+
+    fn finish_generator_return(&mut self,generator:&mut Generator,value:V) -> bool {
+        while let Some(step) = generator.stack.pop() {
+            if let Step::Finally(body) = step {
+                generator.stack.push(Step::FinishReturn(value));
+                generator.stack.push(Step::Block(body,0));
+                return false;
+            }
+        }
+        generator.item = None;
+        generator.result = Some(value);
+        generator.frame = Frame::default();
+        generator.trace_args = None;
+        true
+    }
+
+    fn deliver_fiber_result(&mut self, frame: &mut Frame, mut target: fibers::Delivery, mut input: V) -> R<Option<V>> {
+        loop {
+            match target {
+                fibers::Delivery::Discard => return Ok(None),
+                fibers::Delivery::Assign(place) => { self.assign(frame,&place,input)?; return Ok(None); }
+                fibers::Delivery::Echo => { self.emit_value(frame,input)?; return Ok(None); }
+                fibers::Delivery::Return => return Ok(Some(input)),
+                fibers::Delivery::Operation(op,left,next) => {
+                    input = expr::binary(op,&left,&input)?;
+                    target = *next;
+                }
+            }
+        }
     }
 }
 pub(super) fn statement_body(a: &Tokens, i: usize) -> R<(Code, usize)> {

@@ -1604,6 +1604,7 @@ impl Parser<'_> {
 
 pub(super) enum Collect {
     Spread,
+    ArrayUnpack,
     Merge,
     Keys,
     Values,
@@ -1622,6 +1623,9 @@ impl Parser<'_> {
         }
         let snapshot = self.slot()?;
         self.emit_at(I::Copy { dst: snapshot, src }, site, 0)?;
+        if self.php_diagnostics && matches!(mode, Collect::ArrayUnpack | Collect::Spread) {
+            self.emit_at(I::VerifyUnpackArray { src: snapshot, argument: matches!(mode, Collect::Spread) }, site, 0)?;
+        }
         let check = self.slot()?;
         self.emit(I::ArrayCount {
             dst: check,
@@ -1643,7 +1647,7 @@ impl Parser<'_> {
             0,
         )?;
         match mode {
-            Collect::Merge | Collect::Spread => {
+            Collect::Merge | Collect::ArrayUnpack | Collect::Spread => {
                 if matches!(mode,Collect::Spread){self.emit_at(I::SpreadCheck{array:dst,key},site,0)?;}
                 let test = self.slot()?;
                 self.emit(I::TypeInspect {

@@ -4,6 +4,9 @@ use crate::{ArrayKey, ByteString, DataError, PackedValues, PhpArray, Value, Heap
 use crate::lifecycle::direct_links::{binding, BindingKind};
 use crate::data::FrameStorage;
 
+mod direct_property;
+mod array_path;
+use array_path::{read_keys,empty_array,set_array_value,unset_array_value,unset_path};
 mod numeric;
 mod sequence;
 mod ini_quantity;
@@ -67,200 +70,8 @@ pub const MAX_OBJECT_FIELDS: usize = 256;
 const GC_INTERVAL: usize = 4096;
 const GC_TRACE_LIMIT: usize = 1_048_576;
 const GC_TOTAL_WORK: usize = 64 * 1024 * 1024;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrayMode { Contiguous, Segmented }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Op { Add, Sub, Mul, Pow, Div, Mod, StrictEq, StrictNe, LooseEq, LooseNe, Spaceship, Less, LessEq, Greater, GreaterEq, Concat, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight, IncrementNumeric, DecrementNumeric }
-impl Op {
-    pub(crate) fn arithmetic_symbol(self) -> Option<&'static [u8]> {
-        Some(match self {
-            Self::Add => b"+",
-            Self::Sub => b"-",
-            Self::Mul => b"*",
-            Self::Pow => b"**",
-            Self::Div => b"/",
-            Self::Mod => b"%",
-            Self::BitAnd => b"&",
-            Self::BitOr => b"|",
-            Self::BitXor => b"^",
-            Self::ShiftLeft => b"<<",
-            Self::ShiftRight => b">>",
-            _ => return None,
-        })
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnaryOp { Plus, Minus, BitNot }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CastKind { Int, Float, String, Array, Object }
-#[derive(Debug, Clone, Copy)]
-pub enum InstanceType {
-    User(usize),
-    Generator,
-    StdClass,
-    Throwable(CatchTypes),
-    Absent,
-}
-
-#[derive(Debug,Clone,Copy)]
-pub enum LiveEdit{Set(Option<usize>,usize), Remove(usize), Snapshot(usize)}
-/// How to probe a property in a context that suppresses undefined reads.
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum QuietPropertyMode { Isset, Empty, Value }
-
-#[derive(Debug)]
-pub enum Instruction {
-    LiveEdit{array:usize,cursor:usize,edit:LiveEdit},
-    SpreadCheck{array:usize,key:usize},
-    GcControl{dst:usize,enable:Option<bool>,ini:bool},
-    Sequence{dst:usize,op:Sequence,args:Vec<usize>},
-    ObjectVars { dst: usize, src: usize },
-    PropertyUpdateGuard { object:usize, name:ByteString, value:usize, increment:bool },
-    BindGlobal { dst: usize, root: usize },
-    BindAlias { dst: usize, src: usize },
-    ElementAlias { dst: usize, array: usize, key: usize },
-    ElementBind { array: usize, key: usize, src: usize },
-    // Fixed two-dimensional scalar terminal. The ancestor is an ordinary table.
-    ElementPathAlias { dst: usize, array: usize, parent: usize, key: usize },
-    ElementPathBind { array: usize, parent: usize, key: usize, src: usize },
-    ElementPathGet { dst: usize, array: usize, parent: usize, key: usize, quiet: bool },
-    PropertyAlias { dst: usize, object: usize, name: ByteString },
-    PropertyBind { object: usize, name: ByteString, src: usize },
-    PropertyUnset { object: usize, name: ByteString },
-    ObjectNew { dst: usize },
-    ErrorExceptionNew { dst:usize,args:[Option<usize>;6] },
-    ThrowableNew { dst: usize, class: ThrowableClass, args: [Option<usize>; 3] },
-    Throw { src: usize },
-    BindClosure{dst:usize,closure:usize,object:usize,scope:Option<usize>,invoke:bool},
-    MissingMethod {receiver:usize,name:ByteString},
-    StaticConstructorFault { message: Option<ByteString> },
-    ResolveStaticMethodName { target: usize, name: usize, names: static_method_name::StaticMethodNames },
-    StaticCallArityFault,
-    ClassNew { dst: usize, class: usize },
-    InstanceOf { dst: usize, src: usize, target: InstanceType },
-    GetClass { dst: usize, src: usize },
-    TypeInspect { dst: usize, src: usize, op: TypeOperation },
-    // Capture and verify the receiver before evaluating source arguments.
-    MethodReceiver { dst: usize, src: usize, class: usize },
-    // Receiver is argument zero; class and function are verified against the module descriptor.
-    MethodCall { dst: usize, class: usize, function: usize, args: Vec<usize> },
-    MethodNamedReceiver { dst: usize, src: usize, name: ByteString },
-    MethodNamedCall { dst: usize, name: ByteString, args: Vec<usize> },
-    /// Invoke a source-linked user function by a snapshotted string callback.
-    /// Builtin, method, closure and autoload callable domains remain explicit.
-    DynamicCall { dst: usize, callable: usize, args: Vec<usize> },
-    ExceptionHandler {dst:usize,src:Option<usize>},
-    ShutdownRegister {args:Vec<usize>},
-    RequestCall {dst:usize,callable:usize,args:Vec<usize>},
-    TrackDestructor {src:usize},
-    Drain {dst:usize,args:Vec<usize>,shutdown:bool},
-    RequestEnd {base:usize},
-    HandlerSet {dst:usize,root:usize,src:usize,level:usize},
-    HandlerRestore {dst:usize},
-    DiagnosticPrepare {base:usize,src:usize,level:Option<usize>,event:DiagnosticEvent},
-    HandlerCall {dst:usize,callable:usize,args:Vec<usize>},
-    DiagnosticFinish {base:usize},
-    /// Capture entries are (source register, callee register, by_reference).
-    /// By-value values are snapshots; by-reference entries share a validated
-    /// heap cell. No separate Rust reference graph or borrowed frame handles.
-    CreateClosure { dst: usize, function: usize, captures: Vec<(usize, usize, bool)> },
-    /// Source-order materialized argument table for call_user_func_array().
-    /// Resolves only already linked user functions and methods; never evals code.
-    DynamicArrayCall { dst: usize, callable: usize, arguments: usize },
-    /// Source-linked access check before arguments of a static method are evaluated.
-    StaticMethodAccess { function: usize },
-    ComputedRead {dst:usize, object:usize, key:usize, quiet:Option<QuietPropertyMode>},
-    PropertyGet { dst: usize, object: usize, name: ByteString },
-    QuietPropertyGet { dst: usize, object: usize, name: ByteString, mode: QuietPropertyMode },
-    PropertySet { object: usize, name: ByteString, src: usize },
-    Call { dst: usize, function: usize, args: Vec<usize> },
-    Const { dst: usize, value: Value },
-    /// Source-linked global constant operations, resolved in execution order.
-    DeclareGlobalConstant { name: ByteString, src: usize },
-    ReadGlobalConstant { dst: usize, name: ByteString, fallback: Option<ByteString> },
-    DefineGlobalConstant { dst: usize, name: usize, value: usize, case_insensitive: Option<usize> },
-    LookupGlobalConstant { dst: usize, name: usize, defined: bool },
-    Copy { dst: usize, src: usize },
-    // Proven local compiler temporary; explicit consumption, never dereference.
-    MoveTemporary { dst: usize, src: usize },
-    Binary { dst: usize, op: Op, left: usize, right: usize },
-    Unary { dst: usize, op: UnaryOp, src: usize },
-    Cast { dst: usize, kind: CastKind, src: usize },
-    Truth { dst: usize, src: usize, negate: bool },
-    Jump { target: usize },
-    JumpIfFalse { src: usize, target: usize },
-    Terminate { src: usize },
-    Return { src: usize },
-    // Source-only type check before ordinary return enters the unwind path.
-    VerifyReturn { src: Option<usize>, dst: usize },
-    VerifyParameter { slot: usize, name: ByteString, contract: ParameterType, variadic: bool, by_ref: bool },
-    // Source-only general type check. General by-reference contracts are closed.
-    VerifyGeneralParameter { slot: usize, name: ByteString, contract: GeneralParameterType, variadic: bool },
-    Leave { target: usize, cleanup: Vec<usize> },
-    FinallyRegion { entry: usize, finish: usize, protected_cleanup: Vec<usize>, handler_cleanup: Vec<usize> },
-    FinallyEnd { region: usize },
-    TryRegion { protected_end: usize, after: usize, catches: Vec<CatchClause>, cleanup: Vec<usize> },
-    UnhandledMatch,
-    MatchFailure { subject: usize },
-    Emit { src: usize },
-    CloneObject { dst:usize, src:usize, temporary:bool },
-    CloneCall { dst:usize, args:Vec<usize> },
-    DebugCall { dst: usize, args: Vec<usize> },
-    VarDump { args: Vec<usize> },
-    /// Bounded read-only rendering, returning either true or the rendered bytes.
-    PrintR { dst: usize, src: usize, return_flag: Option<usize> },
-    IntDiv { dst: usize, left: usize, right: usize },
-    Relation {dst:usize,src:usize,rhs:usize,strict:bool,allow_string:bool,dynamic:bool},
-    LexicalClass{dst:usize,owner:usize},
-    ParentClass{dst:usize,src:Option<usize>,handled:bool},
-    CalledClass {dst:usize},
-    PrintTrace{table:bool,dst:usize,options:Option<usize>,limit:Option<usize>},
-    FrameArgs {dst:usize,index:Option<usize>,count:bool},
-    AliasConflict {name:ByteString,interface:bool,line:u32},
-    Deprecation {message:ByteString},
-    Silence {begin:bool},
-    ErrorReporting {dst:usize,src:usize},
-    StringLength { dst: usize, src: usize },
-    StringRepeat { dst: usize, src: usize, times: usize },
-    Bin2Hex { dst: usize, src: usize },
-    StringCompare { dst: usize, left: usize, right: usize, length: Option<usize>, ignore_case: bool },
-    Interpolate { dst: usize, parts: Vec<usize> },
-    ArrayNew { dst: usize },
-    IntegerRange { dst: usize, start: usize, end: usize, step: Option<usize> },
-    ArrayGet { dst: usize, array: usize, key: usize },
-    QuietArrayGet { dst: usize, array: usize, key: usize },
-    // PHP list assignment does not treat strings as offset-addressable arrays.
-    DestructureGet { dst: usize, array: usize, key: usize },
-    Presence { dst: usize, src: usize, empty: bool },
-    NullsafeCheck { dst: usize, src: usize },
-    // Simple keyed assignment only; compound/quiet/append retain their distinct contracts.
-    DimensionAssign { root: usize, property: Option<ByteString>, parents: Vec<usize>, key: usize, src: usize, result: Option<usize> },
-    ArraySet { array: usize, key: Option<usize>, src: usize },
-    ArrayPathSet { array: usize, parents: Vec<usize>, key: Option<usize>, src: usize },
-    ArrayPathUnset { array: usize, keys: Vec<usize> },
-    PropertyArraySet { object: usize, name: ByteString, parents: Vec<usize>, key: Option<usize>, src: usize },
-    PropertyArrayUnset { object: usize, name: ByteString, keys: Vec<usize> },
-    ArrayCount { dst: usize, array: usize },
-    Clear { slot: usize },
-    ArrayUnset { array: usize, key: usize },
-    // Compiler-owned snapshot and cursor slots; value and key may alias each other.
-    ForeachNext { snapshot: usize, cursor: usize, key: Option<usize>, value: usize, end: usize },
-    // Closed reference traversal: ordinary named flat table, scalar cursor,
-    // no table snapshot or borrowed bucket crossing an instruction boundary.
-    ForeachRefStart { array: usize, cursor: usize },
-    ForeachRefNext { array: usize, cursor: usize, key: Option<usize>, value: usize, end: usize },
-    ForeachRefEnd { cursor: usize },
-    // Closed by-value iteration: one real table owner, scalar fetches and
-    // ordinary destination writes. Both hidden slots are region-exclusive.
-    ForeachValueStart { array: usize, snapshot: usize, cursor: usize },
-    ForeachValueNext { snapshot: usize, cursor: usize, key: Option<usize>, value: usize, end: usize },
-    ForeachValueEnd { snapshot: usize, cursor: usize },
-}
-#[derive(Debug)]
-pub struct Function { pub code: Vec<Instruction>, pub slots: usize, pub params: usize, pub ref_mask: u32 }
-#[derive(Debug, Clone, Copy)]
-pub struct Limits { pub slots: usize, pub instructions: usize, pub steps: usize, pub string_bytes: usize }
+mod bytecode;
+pub use bytecode::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     ExitStatus(i32),
@@ -454,413 +265,8 @@ pub fn binary(op: Op, a: &Value, b: &Value, string_limit: usize) -> Result<Value
         Op::Greater => Value::Bool(x > y), Op::GreaterEq => Value::Bool(x >= y), _ => return Err(Error::UnsupportedOperands),
     })
 }
-/// Validate the entire instruction slice (including unreachable instructions), before allocating slots.
-fn validate(program: &[Instruction], slots: usize, limits: Limits, functions: &[Function], classes: &[Class], frame: Option<&Function>, linked:bool) -> Result<(bool, bool, bool), Error> {
-    if program.is_empty() { return Err(Error::InvalidProgram); }
-    if slots > limits.slots || program.len() > limits.instructions { return Err(Error::ResourceLimit); }
-    let slot = |s| if s < slots { Ok(()) } else { Err(Error::InvalidSlot) };
-    let parameter_entries = program.iter().take_while(|instruction| matches!(instruction,
-        Instruction::VerifyParameter { .. } | Instruction::VerifyGeneralParameter { .. })).count();
-    let target = |t| if t >= parameter_entries && t < program.len() { Ok(()) } else { Err(Error::InvalidTarget) };
-    let mut element_domain=false;
-    let mut has_handlers = false;
-    let mut has_finally = false;
-    let mut last_parameter = None;
-    let mut silence_depth=0usize;
-    for (pc, i) in program.iter().enumerate() { match i {
-        Instruction::ElementPathAlias { dst,array,parent,key } | Instruction::ElementPathGet { dst,array,parent,key,.. } => {
-            slot(*dst)?;slot(*array)?;slot(*parent)?;slot(*key)?;
-            if dst==array || array==parent || array==key || dst==parent || dst==key{return Err(Error::InvalidProgram);}
-            element_domain=true;
-        },
-        Instruction::ElementPathBind { array,parent,key,src } => {
-            slot(*array)?;slot(*parent)?;slot(*key)?;slot(*src)?;
-            if array==src || array==parent || array==key{return Err(Error::InvalidProgram);}
-            element_domain=true;
-        },
-        Instruction::ElementBind { array,key,src } => {slot(*array)?;slot(*key)?;slot(*src)?;if array==src{return Err(Error::InvalidProgram);}element_domain=true;},
-        Instruction::ElementAlias { dst, array, key } => {slot(*dst)?;slot(*array)?;slot(*key)?;if dst==array{return Err(Error::InvalidProgram);}element_domain=true;},
-        Instruction::BindGlobal { dst, root } => {
-            if !linked || *root>=limits.slots {return Err(Error::InvalidProgram)}
-            slot(*dst)?;
-        },
-        Instruction::BindAlias { dst, src } => { slot(*dst)?; slot(*src)?; },
-        Instruction::ObjectNew { dst } => slot(*dst)?,
-        Instruction::ErrorExceptionNew{dst,args}=>{
-            if !linked{return Err(Error::InvalidProgram);}
-            slot(*dst)?;
-            for arg in args.iter().flatten(){slot(*arg)?;}
-        },
-        Instruction::ThrowableNew { dst, args, .. } => {
-            slot(*dst)?;
-            for arg in args.iter().flatten() { slot(*arg)?; }
-        },
-        Instruction::Throw { src } => slot(*src)?,
-        Instruction::BindClosure{dst,closure,object,scope,..}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(*dst)?;slot(*closure)?;slot(*object)?;if let Some(s)=scope{slot(*s)?;}
-        },
-        Instruction::MissingMethod{receiver,name}=>{
-            slot(*receiver)?;
-            if !linked || name.len()>MAX_CLASS_NAME || name.len()>limits.string_bytes {return Err(Error::InvalidProgram);}
-        },
-        Instruction::StaticConstructorFault { message } => {
-            if message.as_ref().is_some_and(|message| message.len() > limits.string_bytes) {
-                return Err(Error::ResourceLimit);
-            }
-        },
-        Instruction::ResolveStaticMethodName { target, name, names } => {
-            slot(*target)?;
-            slot(*name)?;
-            if target == name { return Err(Error::InvalidProgram); }
-            names.validate(limits)?;
-        },
-        Instruction::StaticCallArityFault => {},
-        Instruction::StaticMethodAccess { function } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            functions.get(*function).ok_or(Error::InvalidFunction)?;
-        },
-        Instruction::ClassNew {dst,class} => {slot(*dst)?;classes.get(*class).ok_or(Error::InvalidProgram)?;},
-        Instruction::InstanceOf { dst, src, target } => {
-            slot(*dst)?;
-            slot(*src)?;
-            if let InstanceType::User(class) = target {
-                classes.get(*class).ok_or(Error::InvalidProgram)?;
-            }
-        },
-        Instruction::PropertyUpdateGuard{object,value,name,..}=>{
-            if !linked||name.len()>limits.string_bytes{return Err(Error::InvalidProgram)}
-            slot(*object)?;slot(*value)?;
-        },
-        Instruction::ObjectVars{dst,src} | Instruction::GetClass { dst, src } | Instruction::TypeInspect { dst, src, .. } => { slot(*dst)?; slot(*src)?; },
-        Instruction::PrintR { dst, src, return_flag } => {
-            slot(*dst)?; slot(*src)?;
-            if let Some(flag) = return_flag { slot(*flag)?; }
-        },
-        Instruction::MethodReceiver {dst,src,class}=>{slot(*dst)?;slot(*src)?;if dst==src{return Err(Error::InvalidProgram);}classes.get(*class).ok_or(Error::InvalidProgram)?;},
-        Instruction::MethodNamedReceiver { dst, src, name } => {
-            slot(*dst)?;
-            slot(*src)?;
-            if dst == src && !(linked && frame.is_some() && *dst==0) { return Err(Error::InvalidProgram); }
-            classes::validate_method_name(name, classes, limits)?;
-        },
-        Instruction::CloneObject{dst,src,..}=>{
-            if !linked || dst==src{return Err(Error::InvalidProgram);}
-            slot(*dst)?;slot(*src)?;
-        },
-        Instruction::CloneCall{dst,args}|Instruction::DebugCall {dst,args} => {
-            if !linked || args.len()!=1 || args[0]==*dst {return Err(Error::InvalidProgram);}
-            slot(args[0])?;
-            slot(*dst)?;
-        },
-        Instruction::MethodNamedCall { dst, name, args } => {
-            slot(*dst)?;
-            classes::validate_method_name(name, classes, limits)?;
-            if args.is_empty() || args.len() > MAX_ARGS { return Err(Error::ArgumentCount); }
-            for a in args { slot(*a)?; }
-        },
-        Instruction::MethodCall {dst,class,function,args} => {
-            slot(*dst)?;classes.get(*class).ok_or(Error::InvalidProgram)?;
-            let f=functions.get(*function).ok_or(Error::InvalidFunction)?;
-            if args.is_empty() || args.len()!=f.params || args.len()>MAX_ARGS{return Err(Error::ArgumentCount);}
-            for a in args {slot(*a)?;}
-        },
-        Instruction::ComputedRead{dst,object,key,..}=>{if !linked{return Err(Error::InvalidProgram)}slot(*dst)?;slot(*object)?;slot(*key)?;},
-        Instruction::PropertyGet { dst, object, name } | Instruction::QuietPropertyGet { dst, object, name, .. } | Instruction::PropertyAlias { dst, object, name } | Instruction::PropertyBind { object, name, src: dst } | Instruction::PropertySet { object, name, src: dst } => {
-            slot(*dst)?; slot(*object)?;
-            if name.len() > limits.string_bytes { return Err(Error::ResourceLimit); }
-        },
-        Instruction::PropertyUnset { object, name } => {
-            slot(*object)?; if name.len() > limits.string_bytes { return Err(Error::ResourceLimit); }
-        },
-        Instruction::ExceptionHandler{dst,src}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(*dst)?;if let Some(s)=src{slot(*s)?;}
-        },
-        Instruction::ShutdownRegister{args}=>{
-            if !linked||args.is_empty()||args.len()>request::ARGS+1{return Err(Error::InvalidProgram)}
-            for s in args{slot(*s)?;}
-        },
-        Instruction::RequestCall{dst,callable,args}=>{
-            if !linked||frame.is_some()||args.len()!=request::ARGS{return Err(Error::InvalidProgram)}
-            slot(*dst)?;slot(*callable)?;for s in args{slot(*s)?;}
-        },
-        Instruction::TrackDestructor{src}=>{if !linked{return Err(Error::InvalidProgram)}slot(*src)?;},
-        Instruction::Drain{dst,args,..}=>{
-            if !linked||args.len()!=1{return Err(Error::InvalidProgram)}
-            slot(*dst)?;slot(args[0])?;
-        },
-        Instruction::RequestEnd{base}=>{
-            if !linked||frame.is_some()||pc+1!=program.len()||pc<2||
-                !matches!(program[pc-2],Instruction::RequestCall{..})||
-                !matches!(program[pc-1],Instruction::Drain{shutdown:true,..}){return Err(Error::InvalidProgram)}
-            slot(base.checked_add(request::ROOTS-1).ok_or(Error::InvalidSlot)?)?;
-        },
-        Instruction::HandlerSet{dst,src,level,..}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(*dst)?;slot(*src)?;slot(*level)?;
-        },
-        Instruction::HandlerRestore{dst}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(*dst)?;
-        },
-        Instruction::DiagnosticPrepare{base,..}|Instruction::DiagnosticFinish{base}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(base.checked_add(7).ok_or(Error::InvalidSlot)?)?;
-            if let Instruction::DiagnosticPrepare{src,level,..}=i{
-                slot(*src)?;
-                if let Some(s)=level{slot(*s)?;}
-            }
-        },
-        Instruction::HandlerCall{dst,callable,args}|Instruction::DynamicCall { dst, callable, args } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?;
-            slot(*callable)?;
-            if args.len() > MAX_ARGS { return Err(Error::ArgumentCount); }
-            for arg in args { slot(*arg)?; }
-        },
-        Instruction::CreateClosure { dst, function, captures } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?;
-            let f = functions.get(*function).ok_or(Error::InvalidFunction)?;
-            if f.ref_mask != 0 || captures.len() > MAX_ARGS { return Err(Error::InvalidProgram); }
-            for (index, &(src, target, _by_reference)) in captures.iter().enumerate() {
-                slot(src)?;
-                if target < f.params || target >= f.slots
-                    || captures[..index].iter().any(|&(_, previous, _)| previous == target) {
-                    return Err(Error::InvalidProgram);
-                }
-            }
-        },
-        Instruction::DynamicArrayCall { dst, callable, arguments } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?;
-            slot(*callable)?;
-            slot(*arguments)?;
-        },
-        Instruction::Call { dst, function, args } => {
-            slot(*dst)?;
-            let f = functions.get(*function).ok_or(Error::InvalidFunction)?;
-            if args.len() != f.params || args.len() > MAX_ARGS { return Err(Error::ArgumentCount); }
-            for a in args { slot(*a)?; }
-        },
-        Instruction::Const { dst, value } => {
-            slot(*dst)?; if !scalar(value) { return Err(Error::UnsupportedValue); }
-            if let Value::Bytes(s) = value { if s.len() > limits.string_bytes { return Err(Error::ResourceLimit); } }
-        },
-        Instruction::DeclareGlobalConstant { name, src } => {
-            if !linked || frame.is_some() { return Err(Error::InvalidProgram); }
-            slot(*src)?;
-            global_constants::static_name(name, limits)?;
-        },
-        Instruction::ReadGlobalConstant { dst, name, fallback } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?;
-            global_constants::static_name(name, limits)?;
-            if let Some(fallback) = fallback { global_constants::static_name(fallback, limits)?; }
-        },
-        Instruction::DefineGlobalConstant { dst, name, value, case_insensitive } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?; slot(*name)?; slot(*value)?;
-            if let Some(case_insensitive) = case_insensitive { slot(*case_insensitive)?; }
-        },
-        Instruction::LookupGlobalConstant { dst, name, .. } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*dst)?; slot(*name)?;
-        },
-        Instruction::MoveTemporary { dst, src } => { slot(*dst)?; slot(*src)?; if dst==src {return Err(Error::InvalidProgram);} },
-        Instruction::NullsafeCheck { dst, src } => { slot(*dst)?; slot(*src)?; if dst == src { return Err(Error::InvalidProgram); } },
-        Instruction::Copy { dst, src } | Instruction::Cast { dst, src, .. } | Instruction::Unary { dst, src, .. } | Instruction::Truth { dst, src, .. } | Instruction::Presence { dst, src, .. } => { slot(*dst)?; slot(*src)?; },
-        Instruction::Binary { dst, left, right, .. } | Instruction::IntDiv { dst, left, right } => { slot(*dst)?; slot(*left)?; slot(*right)?; },
-        Instruction::Jump { target: t } => target(*t)?,
-        Instruction::JumpIfFalse { src, target: t } => { slot(*src)?; target(*t)?; },
-        Instruction::ParentClass{dst,src,handled}=>{
-            if !linked || (*handled && src.is_some()) {return Err(Error::InvalidProgram);}
-            slot(*dst)?;
-            if let Some(src)=src{slot(*src)?;}
-        },
-        Instruction::LexicalClass{dst,owner}=>{if !linked||*owner>=classes.len(){return Err(Error::InvalidProgram);}slot(*dst)?;},
-        Instruction::Relation{dst,src,rhs,..}=>{if !linked{return Err(Error::InvalidProgram);}slot(*dst)?;slot(*src)?;slot(*rhs)?;},
-        Instruction::CalledClass{dst}=>{if !linked{return Err(Error::InvalidProgram);}slot(*dst)?;},
-        Instruction::PrintTrace{dst,options,limit,..}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            slot(*dst)?;for s in [*options,*limit].into_iter().flatten(){slot(s)?;}
-        }
-        Instruction::FrameArgs{dst,index,count}=>{
-            if !linked || (*count && index.is_some()){return Err(Error::InvalidProgram);}
-            slot(*dst)?;if let Some(i)=index{slot(*i)?;}
-        },
-        Instruction::AliasConflict{name,line,..}=>{
-            if !linked || frame.is_some() || name.len()>limits.string_bytes || *line==0{return Err(Error::InvalidProgram);}
-        },
-        Instruction::Deprecation{message}=>{
-            if !linked || frame.is_none() || message.len()>limits.string_bytes{return Err(Error::InvalidProgram);}
-        },
-        Instruction::Silence{begin}=>{
-            if !linked{return Err(Error::InvalidProgram)}
-            if *begin{silence_depth+=1}
-            else{silence_depth=silence_depth.checked_sub(1).ok_or(Error::InvalidProgram)?;}
-        },
-        Instruction::SpreadCheck{array,key}=>{slot(*array)?;slot(*key)?;},
-        Instruction::GcControl{dst,..}=>slot(*dst)?,
-        Instruction::Sequence{dst,op,args}=>{
-            slot(*dst)?;
-            if !op.accepts(args.len()) || args.contains(dst){return Err(Error::InvalidProgram);}
-            for &arg in args{slot(arg)?;}
-        },
-        Instruction::ErrorReporting{dst,src} | Instruction::StringLength { dst, src } | Instruction::Bin2Hex { dst, src } => { slot(*dst)?; slot(*src)?; },
-        Instruction::StringRepeat { dst, src, times } => {
-            slot(*dst)?;
-            slot(*src)?;
-            slot(*times)?;
-        },
-        Instruction::StringCompare { dst, left, right, length, .. } => {
-            slot(*dst)?;
-            slot(*left)?;
-            slot(*right)?;
-            if let Some(length) = length { slot(*length)?; }
-        },
-        Instruction::Interpolate { dst, parts } => {
-            slot(*dst)?;
-            if parts.is_empty() || parts.len() > MAX_INTERPOLATION_PARTS {
-                return Err(Error::InvalidProgram);
-            }
-            for &part in parts { slot(part)?; }
-        },
-        Instruction::Terminate { src } | Instruction::Return { src } | Instruction::Emit { src } => slot(*src)?,
-        Instruction::VerifyParameter { slot: parameter, name, contract, variadic, by_ref } => {
-            slot(*parameter)?;
-            let frame = frame.ok_or(Error::InvalidProgram)?;
-            if pc >= parameter_entries || *parameter >= frame.params
-                || *by_ref != (frame.ref_mask & (1u32 << *parameter) != 0)
-                || last_parameter.is_some_and(|last| last >= *parameter)
-                || !classes::identifier(name.as_bytes()) || name.len() > limits.string_bytes
-                || matches!(contract.kind,ParameterKind::Array|ParameterKind::Object|ParameterKind::Mixed|ParameterKind::True|ParameterKind::False)
-                || (contract.kind == ParameterKind::Null && contract.nullable)
-                || (*variadic && (*by_ref || *parameter + 1 != frame.params))
-            {
-                return Err(Error::InvalidProgram);
-            }
-            last_parameter = Some(*parameter);
-        },
-        Instruction::VerifyGeneralParameter { slot: parameter, name, contract, variadic } => {
-            if !linked { return Err(Error::InvalidProgram); }
-            slot(*parameter)?;
-            let frame = frame.ok_or(Error::InvalidProgram)?;
-            if pc >= parameter_entries || *parameter >= frame.params
-                || frame.ref_mask & (1u32 << *parameter) != 0
-                || last_parameter.is_some_and(|last| last >= *parameter)
-                || !classes::identifier(name.as_bytes()) || name.len() > limits.string_bytes
-                || (*variadic && *parameter + 1 != frame.params) {
-                return Err(Error::InvalidProgram);
-            }
-            contract.metadata_cost(limits)?;
-            last_parameter = Some(*parameter);
-        },
-        Instruction::VerifyReturn { src, dst } => {
-            slot(*dst)?;
-            if let Some(src) = src {
-                slot(*src)?;
-                if src == dst { return Err(Error::InvalidProgram); }
-            }
-        },
-        Instruction::VarDump { args } => {
-            if args.is_empty() || args.len() > MAX_ARGS { return Err(Error::ArgumentCount); }
-            for arg in args { slot(*arg)?; }
-        },
-        Instruction::TryRegion { .. } => has_handlers = true,
-        Instruction::FinallyRegion { .. } => { has_finally = true; has_handlers = true; },
-        Instruction::Leave { target: to, .. } => { target(*to)?; has_handlers = true; },
-        Instruction::FinallyEnd { .. } => has_handlers = true,
-        Instruction::UnhandledMatch => {},
-        Instruction::MatchFailure { subject } => slot(*subject)?,
-        Instruction::ArrayNew { dst } => slot(*dst)?,
-        Instruction::IntegerRange { dst, start, end, step } => {
-            slot(*dst)?;
-            slot(*start)?;
-            slot(*end)?;
-            if let Some(step) = step { slot(*step)?; }
-        },
-        Instruction::ArrayGet { dst, array, key } | Instruction::QuietArrayGet { dst, array, key } => { slot(*dst)?; slot(*array)?; slot(*key)?; },
-        Instruction::DestructureGet { dst, array, key } => {
-            slot(*dst)?; slot(*array)?; slot(*key)?;
-            if dst == array || dst == key || array == key { return Err(Error::InvalidProgram); }
-        },
-        Instruction::DimensionAssign { root, property, parents, key, src, result } => {
-            slot(*root)?; slot(*key)?; slot(*src)?;
-            if let Some(r)=result {slot(*r)?; if r==root || r==key || r==src || parents.contains(r){return Err(Error::InvalidProgram);}}
-            if parents.len() >= crate::array::MAX_ARRAY_DEPTH || property.as_ref().is_some_and(|name| name.len() > limits.string_bytes) { return Err(Error::ResourceLimit); }
-            for p in parents { slot(*p)?; }
-        },
-        Instruction::ArraySet { array, key, src } => { slot(*array)?; slot(*src)?; if let Some(k)=key { slot(*k)?; } },
-        Instruction::ArrayPathSet { array, parents, key, src } => {
-            slot(*array)?; slot(*src)?;
-            if parents.is_empty() || parents.len() >= crate::array::MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
-            for p in parents { slot(*p)?; }
-            if let Some(k)=key { slot(*k)?; }
-        },
-        Instruction::ArrayPathUnset { array, keys } => {
-            slot(*array)?;
-            if keys.len() < 2 || keys.len() > crate::array::MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
-            for k in keys { slot(*k)?; }
-        },
-        Instruction::PropertyArraySet { object, name, parents, key, src } => {
-            slot(*object)?; slot(*src)?;
-            if name.len() > limits.string_bytes || parents.len() >= crate::array::MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
-            for p in parents { slot(*p)?; }
-            if let Some(k)=key { slot(*k)?; }
-        },
-        Instruction::PropertyArrayUnset { object, name, keys } => {
-            slot(*object)?;
-            if name.len() > limits.string_bytes || keys.is_empty() || keys.len() > crate::array::MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
-            for k in keys { slot(*k)?; }
-        },
-        Instruction::ArrayCount { dst, array } => { slot(*dst)?; slot(*array)?; },
-        Instruction::Clear { slot: s } => slot(*s)?,
-        Instruction::LiveEdit{array,cursor,edit}=>{
-            slot(*array)?;slot(*cursor)?;
-            let check=|s:usize| if s==*array || s==*cursor{Err(Error::InvalidProgram)}else{slot(s)};
-            match edit{
-                LiveEdit::Set(key,src)=>{if let Some(k)=key{check(*k)?;}check(*src)?;},
-                LiveEdit::Remove(k)|LiveEdit::Snapshot(k)=>check(*k)?
-            }
-            element_domain=true;
-        },
-        Instruction::ArrayUnset { array, key } => { slot(*array)?; slot(*key)?; },
-        Instruction::ForeachRefStart{array,cursor}=>{
-            slot(*array)?;slot(*cursor)?;if array==cursor{return Err(Error::InvalidProgram);}element_domain=true;
-        },
-        Instruction::ForeachRefNext{array,cursor,key,value,end}=>{
-            slot(*array)?;slot(*cursor)?;slot(*value)?;target(*end)?;
-            if array==cursor||array==value||cursor==value{return Err(Error::InvalidProgram);}
-            if let Some(k)=key{slot(*k)?;if k==array||k==cursor||k==value{return Err(Error::InvalidProgram);}}
-            element_domain=true;
-        },
-        Instruction::ForeachRefEnd{cursor}=>{slot(*cursor)?;element_domain=true;},
-        Instruction::ForeachValueStart{array,snapshot,cursor}=>{
-            slot(*array)?;slot(*snapshot)?;slot(*cursor)?;
-            if array==snapshot||array==cursor||snapshot==cursor{return Err(Error::InvalidProgram);}
-            element_domain=true;
-        },
-        Instruction::ForeachValueNext{snapshot,cursor,key,value,end}=>{
-            slot(*snapshot)?;slot(*cursor)?;slot(*value)?;target(*end)?;
-            if snapshot==cursor||snapshot==value||cursor==value{return Err(Error::InvalidProgram);}
-            if let Some(k)=key{slot(*k)?;if k==snapshot||k==cursor||k==value{return Err(Error::InvalidProgram);}}
-            element_domain=true;
-        },
-        Instruction::ForeachValueEnd{snapshot,cursor}=>{
-            slot(*snapshot)?;slot(*cursor)?;if snapshot==cursor{return Err(Error::InvalidProgram);}element_domain=true;
-        },
-        Instruction::ForeachNext { snapshot, cursor, key, value, end } => {
-            slot(*snapshot)?; slot(*cursor)?; slot(*value)?; target(*end)?;
-            if snapshot == cursor || snapshot == value || cursor == value { return Err(Error::InvalidProgram); }
-            if let Some(k)=key { slot(*k)?; if k==snapshot || k==cursor { return Err(Error::InvalidProgram); } }
-        },
-    }}
-    if silence_depth!=0{return Err(Error::InvalidProgram)}
-    if has_handlers { exceptions::validate(program, slots)?; }
-    Ok((element_domain, has_handlers, has_finally))
-}
+mod validation;
+use validation::validate;
 fn read_raw<'a>(heap: &'a Heap, slots: &'a PackedValues, i: usize) -> Result<&'a Value, Error> {
     let v=slots.get(i).ok_or(Error::InvalidSlot)?;
     Ok(if matches!(v,Value::Reference(_)) { heap.dereference(v)? } else { v })
@@ -942,78 +348,6 @@ fn mutable_target<'a>(heap: &'a mut Heap, slots: &'a mut PackedValues, i: usize)
     let target=slots.get_mut(i).ok_or(Error::InvalidSlot)?;
     if let Value::Reference(id)=target { return Ok(heap.reference_value_mut(*id)?); }
     Ok(target)
-}
-// Rebuild only the selected path; publish a child after its write succeeds.
-fn empty_array(mode: ArrayMode) -> PhpArray {
-    match mode { ArrayMode::Contiguous => PhpArray::new(ARRAY_ENTRIES), ArrayMode::Segmented => PhpArray::new_segmented(ARRAY_ENTRIES) }
-}
-fn set_path(a: &mut PhpArray, parents: &[ArrayKey], key: Option<ArrayKey>, mut v: Value, mode: ArrayMode) -> Result<(), Error> {
-    if !parents.is_empty() {
-        if let Some(k) = &key {
-            if a.try_replace_scalar_path(parents, k, &mut v) { return Ok(()); }
-        }
-    }
-    set_path_rebuild(a, parents, key, v, mode)
-}
-fn set_path_rebuild(a: &mut PhpArray, parents: &[ArrayKey], key: Option<ArrayKey>, v: Value, mode: ArrayMode) -> Result<(), Error> {
-    if let Some((first,rest))=parents.split_first() {
-        let mut child=match a.get(first) {
-            Some(Value::Bytes(_)) if rest.is_empty() && key.is_none() => return Err(Error::StringAppend),
-            Some(Value::Array(child)) => child.share(),
-            None | Some(Value::Null) => empty_array(mode),
-            _ => return Err(Error::UnsupportedOperands),
-        };
-        set_path_rebuild(&mut child,rest,key,v,mode)?;
-        a.set(first.clone(),Value::Array(child)).map_err(|(e,_)|Error::Data(e))?;
-    } else if let Some(k)=key { a.set(k,v).map_err(|(e,_)|Error::Data(e))?; }
-    else { a.append(v).map_err(|(e,_)|Error::Data(e))?; }
-    Ok(())
-}
-fn set_array_value(target: &mut Value, parents: &[ArrayKey], key: Option<ArrayKey>, v: Value, mode: ArrayMode) -> Result<(), Error> {
-    match target {
-        Value::Array(a) => set_path(a,parents,key,v,mode),
-        Value::Bytes(_) if parents.is_empty() && key.is_none() => Err(Error::StringAppend),
-        Value::Undefined | Value::Null => {
-            let mut a=empty_array(mode);
-            set_path(&mut a,parents,key,v,mode)?;
-            *target=Value::Array(a); Ok(())
-        },
-        _ => Err(Error::UnsupportedOperands),
-    }
-}
-// Missing/null ancestors are a no-op; rebuild a path only when something was removed.
-fn unset_path(a: &mut PhpArray, keys: &[ArrayKey]) -> Result<bool, Error> {
-    if let Some((key, parents)) = keys.split_last() {
-        if !parents.is_empty() {
-            if let Some(result) = a.try_remove_scalar_path(parents, key) { return Ok(result?); }
-        }
-    }
-    unset_path_rebuild(a, keys)
-}
-fn unset_path_rebuild(a: &mut PhpArray, keys: &[ArrayKey]) -> Result<bool, Error> {
-    let (first,rest)=keys.split_first().ok_or(Error::InvalidProgram)?;
-    if rest.is_empty() { return Ok(a.remove(first)?.is_some()); }
-    let mut child=match a.get(first) {
-        Some(Value::Array(child)) => child.share(),
-        None | Some(Value::Null) => return Ok(false),
-        _ => return Err(Error::UnsupportedOperands),
-    };
-    if !unset_path_rebuild(&mut child,rest)? { return Ok(false); }
-    a.set(first.clone(),Value::Array(child)).map_err(|(e,_)|Error::Data(e))?;
-    Ok(true)
-}
-fn unset_array_value(target: &mut Value, keys: &[ArrayKey]) -> Result<(), Error> {
-    match target {
-        Value::Array(a) => { unset_path(a,keys)?; Ok(()) },
-        Value::Null | Value::Undefined => Ok(()),
-        _ => Err(Error::UnsupportedOperands),
-    }
-}
-fn read_keys(heap: &Heap, slots: &PackedValues, keys: &[usize]) -> Result<Vec<ArrayKey>,Error> {
-    let mut path=Vec::new();
-    path.try_reserve_exact(keys.len()).map_err(|_|Error::Data(DataError::AllocationFailed))?;
-    for k in keys { path.push(array_key(read(heap,slots,*k)?)?); }
-    Ok(path)
 }
 fn object_snapshot(heap:&Heap,id:crate::ObjectId,source:Option<trace::Source<'_>>,body:Option<usize>,ancestors:&[u64],mode:ArrayMode)->Result<PhpArray,Error>{
     if heap.closure_function(id)?.is_some(){return Ok(empty_array(mode))}
@@ -1265,6 +599,7 @@ fn execute_into<'a>(
     let mut main_trace_string = None;
     let mut trace_body = None;
     let php_fatal = source.is_some_and(|source| source.php_fatal);
+    let precision = source.and_then(|source| source.settings).map_or(14, crate::ini::Settings::precision);
     let file = source.map_or(b"".as_slice(), |source| source.file);
     let mut throwable_file = trace::FileString::new(file, limits.string_bytes);
     let mut slots = new_slots(count)?;
@@ -1421,6 +756,31 @@ fn execute_into<'a>(
 
     // The offset is checked before a writable table is acquired. A caught
     // TypeError must not commit a bucket or separate the destination.
+    macro_rules! checked_string_key {
+        ($label:lifetime,$key:expr) => {{
+            let raw=$key;
+            let index=if let Value::Bytes(bytes)=raw {
+                if bytes.len()>limits.string_bytes {return Err(Error::ResourceLimit);}
+                string_operation_work::unary(raw,&mut string_operation_remaining)?;
+                if let Some((numeric_string::NumericString::Int(n),tail))=numeric_string::classify_arithmetic(bytes.as_bytes()) {
+                    if tail && show_warnings {
+                        diagnostics::Context { source:warning_source.ok_or(Error::InvalidProgram)?,body:trace_body,pc }.warning(output,output_limit,&[b"Illegal string offset \"",bytes.as_bytes(),b"\""])?;
+                    }
+                    Some(n)
+                } else {None}
+            } else {None};
+            if let Some(n)=index { Value::Int(n) } else {
+                let ty=match raw {
+                    Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,
+                    Value::Array(_)=>b"array".as_slice(),
+                    _=>b"string".as_slice(),
+                };
+                let message=ByteString::from_slices(&[b"Cannot access offset of type ",ty,b" on string"],limits.string_bytes,limits.string_bytes)?;
+                let class=ThrowableClass::TypeError;
+                route_exception!($label,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},None);
+            }
+        }};
+    }
     macro_rules! string_index {
         ($number:expr) => {{
             if let Some(source) = warning_source.filter(|_|show_warnings) {
@@ -1756,7 +1116,8 @@ fn execute_into<'a>(
                 if source.is_some() && !element_domain && !classes.is_empty() {
                     let scope=current_scope!();
                     let field=class_authority::field(&heap,id,name.as_bytes(),source,classes,scope)?;
-                    if (field.is_some_and(|f|!f.permits(scope,&ancestors)) || heap.property_at(id,name.as_bytes(),field.map(|f|f.slot))?.is_none())
+                    if (field.is_some_and(|f|!f.permits(scope,&ancestors)) || heap.property_at(id,name.as_bytes(),field.map(|f|f.slot))?.is_none()
+                        || heap.explicitly_unset(id,name.as_bytes(),field.map(|f|f.slot))?)
                         && !magic_property_active!(&stack,id,name,MagicAccess::Unset)
                     {
                         if let Some(function)=classes::property_hook(&heap,id,classes,b"__unset")?{
@@ -2112,6 +1473,16 @@ fn execute_into<'a>(
                     },
                     (TypeOperation::ArrayKeyExists | TypeOperation::PropertyExists | TypeOperation::StrContains
                         | TypeOperation::StrStartsWith | TypeOperation::StrEndsWith, value) => {
+                        if let (TypeOperation::PropertyExists,Value::Array(pair))=(op,value) {
+                            let first=heap.dereference(pair.get(&ArrayKey::int(0)).ok_or(Error::InvalidProgram)?)?;
+                            if !matches!(first,Value::Bytes(_)|Value::Object(_)) {
+                                let second=heap.dereference(pair.get(&ArrayKey::int(1)).ok_or(Error::InvalidProgram)?)?;
+                                let actual=diagnostics::Context::receiver_name(first)?;
+                                let message=ByteString::from_slices(&[b"property_exists(): Argument #1 ($object_or_class) must be of type object|string, ",actual,b" given"],limits.string_bytes,limits.string_bytes)?;
+                                let class=ThrowableClass::TypeError;
+                                route_exception!('dispatch,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},Some((b"property_exists".as_slice(),&[first,second])));
+                            }
+                        }
                         Value::Bool(type_inspection::paired_predicate(*op, value, &heap, classes, &mut string_operation_remaining)?)
                     },
                     (TypeOperation::IsCallable, value) => {
@@ -2170,6 +1541,13 @@ fn execute_into<'a>(
             },
             Instruction::PropertyGet { dst, object, .. } | Instruction::QuietPropertyGet { dst, object, .. }
             | Instruction::ComputedRead{dst,object,..} => {
+                if let (Instruction::PropertyGet{name,..},Some(linked),None,None,false)=(instr,source,magic_result.as_ref(),active_closure,element_domain) {
+                    if let Some(v)=direct_property::get(&heap,&slots,*object,name,linked,classes)? {
+                        write(&mut heap,&mut slots,*dst,v)?;
+                        pc=pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                        continue 'dispatch;
+                    }
+                }
                 let quiet=match instr {
                     Instruction::QuietPropertyGet{mode,..}=>Some(*mode),
                     Instruction::ComputedRead{quiet,..}=>*quiet,
@@ -2327,6 +1705,12 @@ fn execute_into<'a>(
             Instruction::PropertySet { object, name, src } => {
                 let Value::Object(id)=read_value!(*object)? else {return Err(Error::UnsupportedOperands);};
                 let id=*id;
+                if let Some(linked)=source.filter(|_|!element_domain && active_closure.is_none()) {
+                    if direct_property::set(&mut heap,id,name,slots.get(*src),linked,classes)? {
+                        pc=pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                        continue 'dispatch;
+                    }
+                }
                 if heap.closure_function(id)?.is_some(){
                     let message=ByteString::from_slices(&[b"Cannot create dynamic property Closure::$",name.as_bytes()],limits.string_bytes,limits.string_bytes)?;
                         route_exception!('dispatch,Raised::Described{class:ThrowableClass::Error,terminal:Error::UncaughtThrown(ThrowableClass::Error),message,trace:None},None);
@@ -2334,7 +1718,8 @@ fn execute_into<'a>(
                 if source.is_some() && !element_domain && !classes.is_empty() {
                     let scope=current_scope!();
                     let field=class_authority::field(&heap,id,name.as_bytes(),source,classes,scope)?;
-                    if (field.is_some_and(|f|!f.permits(scope,&ancestors)) || heap.property_at(id,name.as_bytes(),field.map(|f|f.slot))?.is_none())
+                    if (field.is_some_and(|f|!f.permits(scope,&ancestors)) || heap.property_at(id,name.as_bytes(),field.map(|f|f.slot))?.is_none()
+                        || heap.explicitly_unset(id,name.as_bytes(),field.map(|f|f.slot))?)
                         && !magic_property_active!(&stack,id,name,MagicAccess::Set)
                     {
                         if let Some(function)=classes::property_hook(&heap,id,classes,b"__set")?{
@@ -3123,7 +2508,7 @@ fn execute_into<'a>(
                     let text = trace::render(&heap, *id, file, false, limits.string_bytes, &mut trace_remaining)?;
                     Value::Bytes(ByteString::from_bytes(&text, limits.string_bytes)?)
                 } else {
-                    scalar_cast::apply(*kind,input,limits.string_bytes,&mut cast_remaining)?
+                    scalar_cast::apply_precision(*kind,input,limits.string_bytes,&mut cast_remaining,precision)?
                 };
                 write(&mut heap,&mut slots,*dst,v)?;
             },
@@ -3194,9 +2579,23 @@ fn execute_into<'a>(
                         if *op==Op::Spaceship {Value::Int(1)}else{Value::Bool(*op==Op::LooseNe)}
                     }else{array_compare::compare_with_heap(*op,a,b,&mut comparison_remaining,limits.string_bytes,&heap)?}
                 } else if strict_array::applies(*op,a,b) {
-                    strict_array::compare(*op,a,b,&mut comparison_remaining)?
+                    if strict_array::carries_identity(a,b) {
+                        match strict_array::compare_references(*op,a,b,&heap,&mut comparison_remaining) {
+                            Ok(value) => value,
+                            Err(strict_array::ReferenceComparison::Engine(error)) => return Err(error),
+                            Err(strict_array::ReferenceComparison::Recursive) if has_handlers || php_fatal => {
+                                let message=ByteString::from_bytes(b"Nesting level too deep - recursive dependency?", limits.string_bytes)?;
+                                route_exception!('dispatch, Raised::Described {
+                                    class: ThrowableClass::Error, terminal: Error::UnsupportedValue, message, trace: None,
+                                }, None);
+                            }
+                            Err(strict_array::ReferenceComparison::Recursive) => return Err(Error::UnsupportedValue),
+                        }
+                    } else {
+                        strict_array::compare(*op,a,b,&mut comparison_remaining)?
+                    }
                 } else if *op == Op::Concat && scalar(a) && scalar(b) {
-                    scalar_cast::concat(a,b,limits.string_bytes,&mut cast_remaining)?
+                    scalar_cast::concat_precision(a,b,limits.string_bytes,&mut cast_remaining,precision)?
                 } else if *op == Op::Concat && (matches!(a, Value::Object(_)) || matches!(b, Value::Object(_))) {
                     let mut string_operand = |input: &Value| -> Result<Value, Error> {
                         if let Value::Object(id) = input {
@@ -3209,7 +2608,7 @@ fn execute_into<'a>(
                     };
                     let left = string_operand(a)?;
                     let right = string_operand(b)?;
-                    scalar_cast::concat(&left,&right,limits.string_bytes,&mut cast_remaining)?
+                    scalar_cast::concat_precision(&left,&right,limits.string_bytes,&mut cast_remaining,precision)?
                 } else {
                     if matches!(a,Value::Bytes(_)) || matches!(b,Value::Bytes(_)) {
                         comparison_work::charge(*op,a,b,&mut comparison_remaining)?;
@@ -3344,6 +2743,10 @@ fn execute_into<'a>(
                 };
                 let converted;
                 let key = match (target, key) {
+                    (Value::Bytes(_), Value::Bytes(_) | Value::Array(_) | Value::Object(_)) if source.is_some_and(|s|s.settings.is_some()) => {
+                        converted=checked_string_key!('dispatch,key);
+                        &converted
+                    }
                     (Value::Bytes(_), Value::Float(number)) if source.is_some_and(|s|s.settings.is_some()) => {
                         converted = string_index!(*number);
                         &converted
@@ -3383,10 +2786,13 @@ fn execute_into<'a>(
                 let v=read_value!(*src)?;
                 if !compound_value(v) {return Err(Error::UnsupportedValue);}
                 let v=v.share();
-                let path=if element_domain{Vec::new()}else{read_keys(&heap,&slots,parents)?};
+                let path=if element_domain{array_path::PathKeys::Empty}else{read_keys(&heap,&slots,parents)?};
                 // Preserve the raw final offset: array keys and string offsets differ.
                 let mut k=read_value!(*key)?.share();
                 if property.is_none() && parents.is_empty() && !element_domain {
+                    if matches!(k,Value::Bytes(_)|Value::Object(_)|Value::Array(_)) && source.is_some_and(|s|s.settings.is_some()) && matches!(read_raw(&heap,&slots,*root)?,Value::Bytes(_)) {
+                        k=checked_string_key!('dispatch,&k);
+                    }
                     if let Value::Float(number) = &k {
                         if source.is_some_and(|s|s.settings.is_some()) {
                             match read_raw(&heap,&slots,*root)? {
@@ -4031,6 +3437,43 @@ fn execute_into<'a>(
                     suppression.leave(stack.len(),&mut warning_source,&mut show_warnings)?;
                 }
             },
+            Instruction::VerifyUnpackArray { src, argument } => {
+                let input = read_value!(*src)?;
+                if !matches!(input, Value::Array(_)) {
+                    let received = match input {
+                        Value::Undefined | Value::Null => b"null".as_slice(),
+                        Value::Int(_) => b"int".as_slice(),
+                        Value::Float(_) => b"float".as_slice(),
+                        Value::Bool(true) => b"true".as_slice(),
+                        Value::Bool(false) => b"false".as_slice(),
+                        Value::Object(object) => {
+                            let tag = heap.object_class(*object)?;
+                            if let Some(native) = ThrowableClass::from_tag(tag) {
+                                native.name().as_bytes()
+                            } else if tag == 0 {
+                                b"stdClass".as_slice()
+                            } else {
+                                let context = source.ok_or(Error::InvalidProgram)?;
+                                context.layout.classes.get(usize::from(tag - 1))
+                                    .ok_or(Error::InvalidProgram)?.as_bytes()
+                            }
+                        }
+                        value => value.kind().as_bytes(),
+                    };
+                    let class = if *argument || matches!(input, Value::Object(_)) {
+                        ThrowableClass::TypeError
+                    } else {
+                        ThrowableClass::Error
+                    };
+                    let message = ByteString::from_slices(
+                        &[b"Only arrays and Traversables can be unpacked, ", received, b" given"],
+                        limits.string_bytes, limits.string_bytes,
+                    )?;
+                    route_exception!('dispatch, Raised::Described {
+                        class, terminal: Error::UncaughtThrown(class), message, trace: None,
+                    }, None);
+                }
+            }
             Instruction::SpreadCheck{array,key}=>{
                 let Value::Array(a)=read_value!(*array)? else{return Err(Error::InvalidProgram)};
                 let problem=match read_value!(*key)?{
@@ -4192,6 +3635,12 @@ fn execute_into<'a>(
             Instruction::ErrorReporting{dst,src}=>{
                 let level=match read_value!(*src)? {
                     Value::Int(n)=>Some(*n as i32),Value::Null=>None,
+                    value @ (Value::Object(_) | Value::Array(_)) => {
+                        let actual=if let Value::Object(id)=value {trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?} else {b"array"};
+                        let message=ByteString::from_slices(&[b"error_reporting(): Argument #1 ($error_level) must be of type ?int, ",actual,b" given"],limits.string_bytes,limits.string_bytes)?;
+                        let class=ThrowableClass::TypeError;
+                        route_exception!('dispatch,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},Some((b"error_reporting".as_slice(),&[value])));
+                    }
                     _=>return Err(Error::UnsupportedOperands)
                 };
                 let previous=warning_source.and_then(|s|s.settings).map_or(crate::ini::Settings::E_ALL,|s|s.error_reporting);
@@ -4265,7 +3714,7 @@ fn execute_into<'a>(
             },
             Instruction::Interpolate { dst, parts } => {
                 let sources = parts.iter().map(|&slot| read_value!(slot));
-                let value = scalar_cast::interpolate(sources, limits.string_bytes, &mut cast_remaining)?;
+                let value = scalar_cast::interpolate(sources, limits.string_bytes, &mut cast_remaining, precision)?;
                 write(&mut heap, &mut slots, *dst, value)?;
             },
             Instruction::PrintR { dst, src, return_flag } => {
@@ -4307,7 +3756,7 @@ fn execute_into<'a>(
                 match v {
                     Value::Bytes(s) => append_output(output, s.as_bytes(), output_limit)?,
                     Value::Int(n) => append_integer(output, *n, output_limit)?,
-                    Value::Float(n) => append_float(output, *n, output_limit)?,
+                    Value::Float(n) => append_output(output, float_text::FloatText::render(*n, precision)?.bytes(), output_limit)?,
                     Value::Bool(true) => append_output(output, b"1", output_limit)?,
                     Value::Bool(false) | Value::Null => {},
                     Value::Object(id) if heap.closure_function(*id)?.is_some() => {

@@ -168,11 +168,13 @@ fn signature(parser: &mut Parser<'_>, (owner, index): MethodId, pos: usize) -> R
         std::array::from_fn(|parameter| method.parameter_signatures[parameter].as_ref().map(ByteString::share));
     let return_text = method.return_signature.as_ref().map(ByteString::share);
     let class_name = parser.class_plans[owner].name;
+    let scope_parent = parser.class_plans[owner].parent.map(|id|parser.class_plans[id].name);
+    let bind = |ty:&[u8]| if ty.eq_ignore_ascii_case(b"self"){Some(class_name)}else if ty.eq_ignore_ascii_case(b"parent"){scope_parent}else{None};
     let mut text = Vec::new();
     for part in [class_name, b"::", name, b"("] { append(&mut text, part, pos)?; }
     for parameter in 0..count {
         if parameter != 0 { append(&mut text, b", ", pos)?; }
-        if let Some(contract) = &types[parameter] { append(&mut text, contract.as_bytes(), pos)?; append(&mut text, b" ", pos)?; }
+        if let Some(contract) = &types[parameter] { append(&mut text, bind(contract.as_bytes()).unwrap_or(contract.as_bytes()), pos)?; append(&mut text, b" ", pos)?; }
         if mask & (1u32 << parameter) != 0 { append(&mut text, b"&", pos)?; }
         append(&mut text, b"$", pos)?;
         append(&mut text, names[parameter].ok_or_else(|| err(pos, "missing method parameter name"))?, pos)?;
@@ -184,13 +186,15 @@ fn signature(parser: &mut Parser<'_>, (owner, index): MethodId, pos: usize) -> R
                 Value::Bool(value) => append(&mut text, if value { b"true" } else { b"false" }, pos)?,
                 Value::Int(value) => crate::execution::append_integer(&mut text, value, TEXT_LIMIT).map_err(|_| err(pos, "method signature capacity"))?,
                 Value::Float(value) => crate::execution::append_float(&mut text, value, TEXT_LIMIT).map_err(|_| err(pos, "method signature capacity"))?,
-                Value::Bytes(value) => { append(&mut text, b"'", pos)?; append(&mut text, value.as_bytes(), pos)?; append(&mut text, b"'", pos)?; }
+                Value::Bytes(value) => { append(&mut text, b"'", pos)?; let raw=value.as_bytes();
+                    append(&mut text, &raw[..raw.len().min(10)], pos)?;
+                    if raw.len()>10 { append(&mut text,b"...",pos)?; } append(&mut text, b"'", pos)?; }
                 _ => return Err(err(pos, "method default diagnostic unsupported")),
             }
         }
     }
     append(&mut text, b")", pos)?;
-    if let Some(return_text) = return_text { append(&mut text, b": ", pos)?; append(&mut text, return_text.as_bytes(), pos)?; }
+    if let Some(return_text) = return_text { append(&mut text, b": ", pos)?; append(&mut text, bind(return_text.as_bytes()).unwrap_or(return_text.as_bytes()), pos)?; }
     Ok(text)
 }
 

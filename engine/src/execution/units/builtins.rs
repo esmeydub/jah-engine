@@ -30,7 +30,7 @@ impl Request {
         }
         Ok(V::Array(out))
     }
-    fn export_value(&self, v: &V, depth: usize) -> R<String> {
+    pub(super) fn export_value(&mut self, v: &V, depth: usize) -> R<String> {
         if depth > 32 {
             return Err("export depth".into());
         }
@@ -42,6 +42,24 @@ impl Request {
                     .map_err(|_| "enum name")?
                     .ok_or("case name")?;
                 Ok(format!("\\{}::{}", self.object_class(v)?, string(label)?))
+            }
+            V::Object(object) => {
+                let class = self.object_class(v)?;
+                let id = self.initialize_lazy(*object)?;
+                let fields = self.raw_object_array(id)?;
+                let mut names = self.array();
+                for index in 0..fields.len() {
+                    let (key, value) = fields.entry(index).ok_or("export property")?;
+                    let bytes = key.as_bytes().ok_or("export property key")?;
+                    let name = bytes.rsplit(|byte| *byte == 0).next().unwrap_or(bytes);
+                    names.set(Key::bytes(name), value.share()).map_err(|_| "export property count")?;
+                }
+                let fields = self.export_value(&V::Array(names), depth + 1)?;
+                if class.eq_ignore_ascii_case("stdClass") {
+                    Ok(format!("(object) {fields}"))
+                } else {
+                    Ok(format!("\\{class}::__set_state({fields})"))
+                }
             }
             V::Int(n) => Ok(n.to_string()),
             V::Bool(n) => Ok(n.to_string()),
@@ -240,106 +258,17 @@ impl Request {
         self.depth -= 1;
         Ok(())
     }
-    fn has_function(&self, id: &str) -> bool {
+    pub(super) fn has_function(&self, id: &str) -> bool {
         self.functions.contains_key(id)
+            || super::array_sort::is_sort(id)
+            || id == "array_multisort"
             || super::super::Sequence::named(id.as_bytes()).is_some_and(|op| !op.mutates())
-            || matches!(
-                id,
-                "function_exists"
-                    | "get_resource_type"
-                    | "stream_isatty"
-                    | "iterator_count"
-                    | "iterator_to_array"
-                    | "range"
-                    | "array_walk"
-                    | "glob"
-                    | "extract"
-                    | "array_merge_recursive"
-                    | "preg_split"
-                    | "preg_quote"
-                    | "call_user_func_array"
-                    | "var_dump"
-                    | "print_r"
-                    | "class_exists"
-                    | "interface_exists"
-                    | "trait_exists"
-                    | "property_exists"
-                    | "get_class_vars"
-                    | "method_exists"
-                    | "is_callable"
-                    | "is_string"
-                    | "is_bool"
-                    | "is_object"
-                    | "is_int"
-                    | "is_null"
-                    | "is_array"
-                    | "is_resource"
-                    | "spl_autoload_register"
-                    | "spl_autoload_unregister"
-                    | "spl_autoload_functions"
-                    | "fopen"
-                    | "fread"
-                    | "fwrite"
-                    | "fstat"
-                    | "feof"
-                    | "rewind"
-                    | "ftell"
-                    | "stream_get_contents"
-                    | "stream_get_meta_data"
-                    | "strlen"
-                    | "dirname"
-                    | "header"
-                    | "headers_sent"
-                    | "http_response_code"
-                    | "call_user_func"
-                    | "preg_match"
-                    | "preg_match_all"
-                    | "preg_replace_callback"
-                    | "str_replace"
-                    | "strtolower"
-                    | "substr"
-                    | "trim"
-                    | "sprintf"
-                    | "printf"
-                    | "array_reduce"
-                    | "enum_exists"
-                    | "gmdate"
-                    | "date"
-                    | "ucfirst"
-                    | "lcfirst"
-                    | "htmlspecialchars"
-                    | "strip_tags"
-                    | "token_get_all"
-                    | "file_get_contents"
-                    | "md5"
-                    | "bin2hex"
-                    | "array_is_list"
-                    | "array_map"
-                    | "array_filter"
-                    | "number_format"
-                    | "mb_strlen"
-                    | "mb_strpos"
-                    | "mb_substr"
-                    | "array_unique"
-                    | "error_reporting"
-                    | "ini_get"
-                    | "ini_set"
-                    | "realpath"
-                    | "define"
-                    | "defined"
-                    | "constant"
-                    | "file_exists"
-                    | "is_file"
-                    | "is_dir"
-                    | "ob_start"
-                    | "ob_get_clean"
-            )
+            || super::native_functions::contains(id)
     }
     pub(super) fn callable(&self, v: &V) -> bool {
         match v {
             V::Object(id) => {
-                self.named_callbacks.contains_key(id)
-                    || self.closures.contains_key(id)
+                self.is_closure(v)
                     || self
                         .objects
                         .get(id)
@@ -350,7 +279,10 @@ impl Request {
                     .object_class(target)
                     .ok()
                     .zip(string(m).ok())
-                    .is_some_and(|(c, m)| self.method(&c, &m).is_some()),
+                    .is_some_and(|(c, m)| {
+                        (m.eq_ignore_ascii_case("__invoke") && self.is_closure(target))
+                            || self.method(&c, &m).is_some()
+                    }),
                 _ => false,
             },
             V::Bytes(_) => string(v).is_ok_and(|n| self.has_function(&n.to_ascii_lowercase())),
@@ -358,19 +290,25 @@ impl Request {
         }
     }
     pub(super) fn named(&mut self, f: &Frame, name: &str, args: Vec<V>) -> R<V> {
+        self.named_at(f, name, args, None, false)
+    }
+
+    pub(super) fn named_at(
+        &mut self, f: &Frame, name: &str, args: Vec<V>, line: Option<u32>,
+        capture_return_reference: bool,
+    ) -> R<V> {
         let imported = f.ctx.imported_functions.get(name);
         let name = imported.map_or(name, String::as_str);
-        let local = if imported.is_some() {
-            name.to_ascii_lowercase()
-        } else {
-            qualify(&f.ctx.ns, name).to_ascii_lowercase()
-        };
-        if let Some(fun) = self
-            .functions
-            .get(&local)
-            .or_else(|| self.functions.get(&name.to_ascii_lowercase()))
-        {
-            return self.call(fun.clone(), "", None, args);
+        let lower = name.trim_start_matches('\\').to_ascii_lowercase();
+        if !self.functions.is_empty() {
+            let scoped=if imported.is_none() && (!f.ctx.ns.is_empty() || name.starts_with('\\')) {
+                let mut local=qualify(&f.ctx.ns,name);
+                local.make_ascii_lowercase();
+                self.functions.get(&local)
+            } else {None};
+            if let Some(fun)=scoped.or_else(||self.functions.get(&lower)) {
+                return self.call_result(fun.clone(), "", None, args, capture_return_reference);
+            }
         }
         let get = |i| {
             args.get(i)
@@ -381,7 +319,6 @@ impl Request {
             V::Int(n) => Ok(*n),
             _ => Err("expected integer".to_string()),
         };
-        let lower = name.to_ascii_lowercase();
         let name = lower.as_str();
         match lower.as_str() {
             "max" | "min" if args.len() >= 2 => {
@@ -406,6 +343,8 @@ impl Request {
                 }
                 Ok(best.share())
             }
+            "rand" | "random_int" | "random_bytes" | "getrandmax" | "mt_getrandmax" =>
+                self.random_native(f, name, &args),
             "range" if (2..=3).contains(&args.len()) => {
                 let (mut n, last) = (int(0)?, int(1)?);
                 let step = if args.len() == 3 { int(2)? } else { 1 };
@@ -422,6 +361,10 @@ impl Request {
                 }
                 Ok(V::Array(a))
             }
+            "array_multisort" => self.array_multisort(f, args),
+            sort if super::array_sort::is_sort(sort) => self.sort_array_indirect(f, sort, args, line),
+            "array_slice" => self.native_array_slice(f, args),
+            "intdiv" => self.native_intdiv(f, &args, line),
             "array_reduce" if (2..=3).contains(&args.len()) => {
                 let mut carry = args.get(2).map_or(V::Null, V::share);
                 for (_, item) in values(get(0)?)? {
@@ -441,13 +384,21 @@ impl Request {
             }
             "var_dump" => {
                 get(0)?;
+                let statics = self.classes.values().flat_map(|class| class.statics.values());
+                let visible=super::aliases::visible(&self.heap,&f.vars,&self.globals,statics,&mut self.work)?;
                 for value in &args {
+                    let debug = self.object_debug_info(value)?;
+                    let view = debug.as_ref().map(|(id, fields)| (*id, fields));
+                    let native_views = self.debug_native_values(value, view.map(|(_, fields)| fields))?;
                     super::super::var_dump::append_runtime(
+                        &visible,
                         &mut self.output,
                         value,
                         OUTPUT_LIMIT,
                         &self.heap,
-                        &Names(&self.objects, &self.classes, &self.object_maps),
+                        &Names(&self.objects, &self.classes, &self.object_maps, &self.lazy_objects, &self.array_objects, &self.streams),
+                        view,
+                        &native_views,
                     )
                     .map_err(|_| "cannot dump this value")?;
                 }
@@ -465,7 +416,7 @@ impl Request {
                     None,
                     &[],
                     &mut self.work,
-                    Some(&Names(&self.objects, &self.classes, &self.object_maps)),
+                    Some(&Names(&self.objects, &self.classes, &self.object_maps, &self.lazy_objects, &self.array_objects, &self.streams)),
                 )
                 .map_err(|_| "cannot print this value".into())
             }
@@ -494,11 +445,23 @@ impl Request {
                 Ok(V::Bool(true))
             }
             "spl_autoload_functions" => self.list(&self.stack),
-            "call_user_func" => self.invoke(get(0)?, args.iter().skip(1).map(V::share).collect()),
-            "call_user_func_array" => self.invoke(
-                get(0)?,
-                values(get(1)?)?.into_iter().map(|(_, v)| v).collect(),
-            ),
+            "call_user_func" | "forward_static_call" => {
+                if name == "forward_static_call" && f.ctx.class.is_empty() {
+                    return self.raise_error("Cannot call forward_static_call() when no class scope is active".into());
+                }
+                let values = args.iter().skip(1).map(V::share).collect::<Vec<_>>();
+                self.callback_invoke(f, get(0)?, values.into(), line, name)
+            }
+            "call_user_func_array" => {
+                let callback = get(0)?;
+                let values = get(1)?;
+                if !matches!(values, V::Array(_)) {
+                    let actual = self.value_type(values)?;
+                    return self.native_exception("TypeError", format!("call_user_func_array(): Argument #2 ($args) must be of type array, {actual} given"));
+                }
+                let ordered = self.bind_callback_array(callback,values)?;
+                self.callback_invoke(f,callback,ordered,line,"call_user_func_array")
+            }
             "class_alias" if (2..=3).contains(&args.len()) => {
                 let base = strarg(0)?;
                 if args.len() == 2 || yes(get(2)?)? {
@@ -512,18 +475,35 @@ impl Request {
                     .classes
                     .get(&base.to_ascii_lowercase())
                     .ok_or("unknown alias origin")?;
+                self.declared_types.push((alias.clone(), decl.kind.clone()));
                 self.aliases.insert(alias, decl.declared.clone());
                 Ok(V::Bool(true))
             }
+            "get_defined_vars" => self.defined_variables(f),
+            "get_defined_functions" => self.defined_functions(),
+            "get_defined_constants" => self.defined_constants(args.first().map(yes).transpose()?.unwrap_or(false)),
+            "get_class_methods" if args.len() == 1 => self.declared_method_names(f, get(0)?),
+            "get_loaded_extensions" => self.loaded_extensions(args.first().map(yes).transpose()?.unwrap_or(false)),
+            "get_extension_funcs" if args.len() == 1 => self.extension_functions(&strarg(0)?),
+            "php_sapi_name" if args.is_empty() => text("cli"),
+            "cos" | "sin" | "is_nan" | "is_infinite" | "is_finite" if args.len() == 1 => {
+                self.native_math(f, name, get(0)?, line)
+            }
+            "get_declared_classes" => self.declared_type_names("class"),
+            "get_declared_interfaces" => self.declared_type_names("interface"),
+            "get_declared_traits" => self.declared_type_names("trait"),
             "class_exists" | "interface_exists" | "trait_exists" | "enum_exists" => {
                 let c = strarg(0)?.trim_start_matches('\\').to_string();
+                if !self.known(&c) {
+                    self.link_pending_class(&c)?;
+                }
                 if args.len() < 2 || yes(get(1)?)? {
                     self.autoload(&c)?
                 }
                 let target = lower.trim_end_matches("_exists");
                 Ok(V::Bool(
-                    self.classes.get(&c.to_ascii_lowercase()).map_or_else(
-                        || target == "class" && self.known(&c),
+                    self.lookup_declared_type(&c).map_or_else(
+                        || introspection::builtin_class_kind(&c) == Some(target),
                         |x| x.kind == target || x.kind == "enum" && target == "class",
                     ),
                 ))
@@ -832,7 +812,10 @@ impl Request {
                     v.to_uppercase()
                 })
             }
-            "preg_replace" if args.len() == 3 => self.replace_literal(&args),
+            "preg_replace" if (3..=4).contains(&args.len()) => {
+                let limit = if args.len() == 4 { int(3)? } else { -1 };
+                self.replace_literal(&args[..3], limit)
+            },
             "preg_replace_callback" if args.len() == 3 => self.pattern(&args, true),
             "rawurlencode" | "urlencode" => {
                 let input = strarg(0)?;
@@ -852,13 +835,54 @@ impl Request {
                 text(&out)
             }
             "array_values" | "array_keys" => {
-                let vals = values(get(0)?)?;
-                self.list(
-                    &vals
-                        .into_iter()
-                        .map(|(k, v)| if name == "array_keys" { k } else { v })
-                        .collect::<Vec<_>>(),
-                )
+                let mut result = self.array();
+                let strict = args.get(2).map(yes).transpose()?.unwrap_or(false);
+                let compare = if strict { "===" } else { "==" };
+                let filter = if name == "array_keys" { args.get(1) } else { None };
+                for (key, value) in values(get(0)?)? {
+                    if let Some(filter) = filter {
+                        let item = self.dynamic_return(value.share())?;
+                        let equal = if !strict && (matches!(item, V::Object(_)) || matches!(filter, V::Object(_))) {
+                            self.compare_unit_objects(f, compare, item, filter.share())?
+                        } else {
+                            expr::binary(compare, &item, filter)?
+                        };
+                        if !yes(&equal)? {
+                            continue;
+                        }
+                    }
+                    result.append(if name == "array_keys" { key } else { value }).map_err(|_| "array projection limit")?;
+                }
+                Ok(V::Array(result))
+            }
+            "str_pad" if !(2..=4).contains(&args.len()) => {
+                self.native_exception("ArgumentCountError", format!("str_pad() expects {} arguments, {} given",
+                    if args.len() < 2 { "at least 2" } else { "at most 4" }, args.len()))
+            }
+            "str_pad" => {
+                let input = self.native_string_argument(f, "str_pad", "string", get(0)?, line)?;
+                let length = int(1)?;
+                let padding = args.get(2).map(string).transpose()?.unwrap_or_else(|| " ".into());
+                let position = if args.len() == 4 { int(3)? } else { 1 };
+                if padding.is_empty() {
+                    return self.native_exception("ValueError", "str_pad(): Argument #3 ($pad_string) must be a non-empty string".into());
+                }
+                if !matches!(position, 0..=2) {
+                    return self.native_exception("ValueError", "str_pad(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH".into());
+                }
+                if length <= input.len() as i64 {
+                    return Ok(V::Bytes(input));
+                }
+                let length = usize::try_from(length).map_err(|_| "padding size")?;
+                let count = length - input.len();
+                self.work = self.work.checked_sub(count / 64).ok_or("padding work limit")?;
+                let left = match position { 0 => count, 1 => 0, _ => count / 2 };
+                let mut output = Vec::new();
+                crate::memory::reserve(&mut output, length, OUTPUT_LIMIT).map_err(|_| "padding size")?;
+                output.extend(padding.bytes().cycle().take(left));
+                output.extend_from_slice(input.as_bytes());
+                output.extend(padding.bytes().cycle().take(count - left));
+                Ok(V::Bytes(ByteString::from_bytes(&output, OUTPUT_LIMIT).map_err(|_| "padding size")?))
             }
             "headers_sent" if args.is_empty() => Ok(V::Bool(
                 self.buffers
@@ -899,10 +923,7 @@ impl Request {
                 }
                 Ok(old.map_or(V::Bool(!args.is_empty()), V::Int))
             }
-            "extension_loaded" => Ok(V::Bool(matches!(
-                strarg(0)?.to_ascii_lowercase().as_str(),
-                "core" | "standard" | "spl" | "filter" | "pcre"
-            ))),
+            "extension_loaded" => Ok(V::Bool(super::introspection::has_extension(&strarg(0)?))),
             "printf" | "sprintf" => {
                 let fmt = strarg(0)?;
                 let mut pattern = fmt.chars();
@@ -918,8 +939,17 @@ impl Request {
                             result.push('%');
                             continue;
                         }
-                        Some('s') => result.push_str(&strarg(i)?),
-                        Some('d') => result.push_str(&int(i)?.to_string()),
+                        Some('s') => result.push_str(&string(&self.cast_value(f, "string", get(i)?.share())?)?),
+                        Some('d') => {
+                            let integer = match get(i)? {
+                                V::Bool(value) => i64::from(*value),
+                                V::Float(value) => *value as i64,
+                                V::Null => 0,
+                                V::Bytes(_) => strarg(i)?.trim().parse::<i64>().unwrap_or(0),
+                                _ => int(i)?,
+                            };
+                            result.push_str(&integer.to_string());
+                        }
                         _ => return Err("format specifier".into()),
                     }
                     if result.len() > OUTPUT_LIMIT {
@@ -1282,15 +1312,9 @@ impl Request {
                 };
                 Self::hex(bytes.as_bytes())
             }
-            "assert" if (1..=2).contains(&args.len()) => {
-                if yes(get(0)?)? {
-                    Ok(V::Bool(true))
-                } else {
-                    Err("assertion failed".into())
-                }
-            }
+            "assert" => self.assert_result(f, args),
             "strip_tags" if args.len() == 1 => {
-                let raw = strarg(0)?;
+                let raw = string(&self.cast_value(f, "string", get(0)?.share())?)?;
                 let mut out = String::new();
                 let mut chars = raw.chars().peekable();
                 let mut depth = 0usize;
@@ -1384,7 +1408,16 @@ impl Request {
                     .push((get(0)?.share(), args[1..].iter().map(V::share).collect()));
                 Ok(V::Null)
             }
-            "error_get_last" if args.is_empty() => Ok(V::Null),
+            "array_find" | "array_find_key" | "array_any" | "array_all" => self.array_predicate(name,&args),
+            "trigger_error" | "user_error" => {
+                let severity = if args.len() >= 2 { int(1)? as i32 } else { crate::ini::Settings::E_USER_NOTICE };
+                self.trigger_user_diagnostic(f,line,&strarg(0)?,severity)
+            }
+            "error_get_last" if args.is_empty() => self.last_error(),
+            "error_clear_last" if args.is_empty() => {
+                self.last_diagnostic = None;
+                Ok(V::Null)
+            }
             "date_default_timezone_set" => {
                 let zone = strarg(0)?;
                 if !matches!(zone.as_str(), "UTC" | "Etc/UTC" | "GMT") {
@@ -1399,163 +1432,77 @@ impl Request {
                 if !matches!(cb, V::Null) && !self.callable(cb) {
                     return Err("invalid handler".into());
                 }
+                let mask = if name == "set_error_handler" {
+                    Some(if args.len() == 2 { int(1)? as i32 } else { crate::ini::Settings::E_ALL })
+                } else {
+                    None
+                };
                 let stack = self.handlers.entry(name[4..].into()).or_default();
                 if stack.len() > 32 {
                     return Err("handler limit".into());
                 }
                 let previous = stack.last().map_or(V::Null, V::share);
                 stack.push(cb.share());
+                self.error_masks.extend(mask);
                 Ok(previous)
             }
             "restore_error_handler" | "restore_exception_handler" => {
                 self.handlers.entry(name[8..].into()).or_default().pop();
+                if name == "restore_error_handler" {
+                    self.error_masks.pop();
+                }
                 Ok(V::Bool(true))
             }
-            "get_resource_type" | "stream_isatty" => {
-                use std::io::IsTerminal;
-                let V::Object(o) = get(0)? else {
-                    return Err("not a stream".into());
+            "get_resource_type" | "get_resource_id" | "is_resource" | "stream_isatty"
+            | "fopen" | "fclose" | "feof" | "fstat" | "rewind" | "ftell"
+            | "fwrite" | "fread" | "stream_get_contents" | "stream_get_meta_data" =>
+                self.stream_operation(f, name, &args),
+            "gettype" | "get_debug_type" => {
+                let value = get(0)?;
+                let value = self.heap.dereference(value).map_err(|_| "type inspection")?;
+                let resource = self.resource(value);
+                let is_stream = resource.is_some();
+                if name == "get_debug_type" {
+                    if is_stream { text(if resource.is_some_and(|(_,open)|open) {"resource (stream)"} else {"resource (closed)"}) } else { text(&self.value_type(value)?) }
+                } else if let Some((_,open)) = resource {
+                    text(if open {"resource"} else {"resource (closed)"})
+                } else {
+                    text(value.kind())
+                }
+            }
+            "get_class" if args.is_empty() => {
+                self.unit_deprecation_at(f,line,"Calling get_class() without arguments is deprecated")?;
+                if f.ctx.class.is_empty() {
+                    return self.raise_error("get_class() without arguments must be called from within a class".into());
+                }
+                text(&f.ctx.class)
+            }
+            "get_class" => {
+                if !matches!(get(0)?, V::Object(_)) {
+                    let actual = self.value_type(get(0)?)?;
+                    return self.native_exception("TypeError", format!("get_class(): Argument #1 ($object) must be of type object, {actual} given"));
+                }
+                text(&self.object_class(get(0)?)?)
+            }
+            "get_called_class" if args.is_empty() => {
+                if f.ctx.called.is_empty() {
+                    return self.raise_error("get_called_class() must be called from within a class".into());
+                }
+                text(&f.ctx.called)
+            }
+            "get_parent_class" if args.len() <= 1 => {
+                let class = if let Some(object) = args.first() {
+                    self.object_class(object)?
+                } else {
+                    self.unit_deprecation_at(f,line,"Calling get_parent_class() without arguments is deprecated")?;
+                    f.ctx.class.clone()
                 };
-                let (_, _, uri) = self.streams.get(o).ok_or("missing stream")?;
-                if name == "get_resource_type" {
-                    return text("stream");
-                }
-                Ok(V::Bool(match uri.as_str() {
-                    "php://stdout" => std::io::stdout().is_terminal(),
-                    "php://stderr" => std::io::stderr().is_terminal(),
-                    _ => false,
-                }))
-            }
-            "fopen" => {
-                if self.streams.len() >= 32 {
-                    return Err("stream limit".into());
-                }
-                if !(matches!(strarg(0)?.as_str(), "php://stdout" | "php://stderr")
-                    && matches!(strarg(1)?.as_str(), "wb" | "w"))
-                    && (!matches!(strarg(0)?.as_str(), "php://temp" | "php://memory")
-                        || !matches!(strarg(1)?.as_str(), "rw+" | "wb+" | "w+" | "r+" | "w+b"))
-                {
-                    return Err("only request-local temporary streams".into());
-                }
-                let id = self.heap.object().map_err(|_| "stream limit")?;
-                self.streams
-                    .insert(id, (std::io::Cursor::new(Vec::new()), false, strarg(0)?));
-                Ok(V::Object(id))
-            }
-            "is_resource" => Ok(V::Bool(
-                matches!(get(0)?,V::Object(id) if self.streams.contains_key(id)),
-            )),
-            "feof"
-            | "fstat"
-            | "rewind"
-            | "ftell"
-            | "fwrite"
-            | "fread"
-            | "stream_get_contents"
-            | "stream_get_meta_data" => {
-                use std::io::{Seek, Write};
-                let V::Object(o) = get(0)? else {
-                    return Err("not a stream".into());
-                };
-                let mut a = self.array();
-                let (file, eof, uri) = self.streams.get_mut(o).ok_or("missing stream")?;
-                let output = matches!(uri.as_str(), "php://stdout" | "php://stderr");
-                if output && !matches!(name, "stream_get_meta_data" | "fwrite") {
-                    return Err("unsupported output stream operation".into());
-                }
-                match name {
-                    "feof" => Ok(V::Bool(*eof)),
-                    "rewind" => {
-                        *eof = false;
-                        Ok(V::Bool(file.rewind().is_ok()))
-                    }
-                    "fstat" => {
-                        let names = [
-                            "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime",
-                            "mtime", "ctime", "blksize", "blocks",
-                        ];
-                        let values = [
-                            12,
-                            0,
-                            0o100666,
-                            1,
-                            0,
-                            0,
-                            -1,
-                            file.get_ref().len() as i64,
-                            0,
-                            0,
-                            0,
-                            -1,
-                            -1,
-                        ];
-                        for n in values {
-                            a.append(V::Int(n)).map_err(|_| "stat")?;
-                        }
-                        for (k, n) in names.into_iter().zip(values) {
-                            a.set(Key::bytes(k.as_bytes()), V::Int(n))
-                                .map_err(|_| "stat")?;
-                        }
-                        Ok(V::Array(a))
-                    }
-                    "ftell" => Ok(V::Int(file.position() as i64)),
-                    "fwrite" => {
-                        let V::Bytes(data) = get(1)? else {
-                            return Err("stream data".into());
-                        };
-                        if file.position() as usize + data.len() > OUTPUT_LIMIT {
-                            return Err("stream size".into());
-                        }
-                        if output {
-                            if uri == "php://stderr" {
-                                return Err("stderr write unsupported".into());
-                            }
-                            crate::memory::reserve(&mut self.output, data.len(), OUTPUT_LIMIT)
-                                .map_err(|_| "output limit")?;
-                            self.output.extend(data.as_bytes());
-                            return Ok(V::Int(data.len() as i64));
-                        }
-                        file.write_all(data.as_bytes()).map_err(|_| "write")?;
-                        Ok(V::Int(data.len() as i64))
-                    }
-                    "stream_get_meta_data" => {
-                        for (k, v) in [
-                            ("wrapper_type", text("PHP")?),
-                            (
-                                "stream_type",
-                                text(if output {
-                                    "STDIO"
-                                } else if uri == "php://temp" {
-                                    "TEMP"
-                                } else {
-                                    "MEMORY"
-                                })?,
-                            ),
-                            ("mode", text(if output { "wb" } else { "w+b" })?),
-                            ("unread_bytes", V::Int(0)),
-                            ("seekable", V::Bool(!output)),
-                            ("uri", text(uri)?),
-                        ] {
-                            a.set(Key::bytes(k.as_bytes()), v).map_err(|_| "metadata")?;
-                        }
-                        Ok(V::Array(a))
-                    }
-                    _ => {
-                        let mut buf = vec![];
-                        let n = if args.len() > 1 { int(1)? } else { -1 };
-                        file.take((n as u64).min(OUTPUT_LIMIT as u64))
-                            .read_to_end(&mut buf)
-                            .map_err(|_| "read")?;
-                        *eof = n < 0 || buf.len() < n as usize;
-                        Ok(V::Bytes(
-                            ByteString::from_bytes(&buf, OUTPUT_LIMIT)
-                                .map_err(|_| "stream bytes")?,
-                        ))
-                    }
+                if let Some(decl) = self.lookup_declared_type(&class).filter(|decl| !decl.base.is_empty()) {
+                    text(&decl.base)
+                } else {
+                    Ok(V::Bool(false))
                 }
             }
-            "get_called_class" => text(&f.ctx.called),
-            "get_class" => text(&self.object_class(get(0)?)?),
             "func_get_args" => self.list(&f.args),
             "func_num_args" => Ok(V::Int(f.args.len() as i64)),
             "get_included_files" | "get_required_files" => self.list(
@@ -1644,11 +1591,24 @@ impl Request {
                         }
                     }
                     "error_reporting" => self.settings.error_reporting.to_string(),
+                    "precision" => self.settings.precision().to_string(),
+                    "zend.assertions" => self.settings.assertions.to_string(),
+                    "assert.exception" => if self.settings.assertion_exceptions { "1" } else { "" }.into(),
                     _ if name == "ini_get" => return Ok(V::Bool(false)),
                     _ => return Err(format!("unknown directive {option}")),
                 };
                 if name == "ini_set" {
-                    self.settings.apply(&format!("{option}={}", strarg(1)?))?
+                    let value = strarg(1)?;
+                    if option == "zend.assertions" {
+                        let Ok(mode) = crate::ini::Settings::assertion_mode(&value) else {
+                            return Ok(V::Bool(false));
+                        };
+                        if mode != self.settings.assertions && (mode < 0 || self.settings.assertions < 0) {
+                            self.unit_warning(f, line, "zend.assertions may be completely enabled or disabled only in php.ini")?;
+                            return Ok(V::Bool(false));
+                        }
+                    }
+                    self.settings.apply(&format!("{option}={value}"))?
                 }
                 text(&old)
             }
@@ -1661,9 +1621,26 @@ impl Request {
                     .constants
                     .argument_name(get(0)?, DEFAULT_LIMITS)
                     .map_err(|_| "constant name")?;
+                let value = get(1)?;
+                if let V::Object(object) = value {
+                    if !self.streams.contains_key(object) {
+                        let key = std::str::from_utf8(name.as_bytes()).map_err(|_| "constant name")?;
+                        if self.declared.contains_key(key)
+                            || self.constants.contains(name.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")?
+                        {
+                            return Err("constant already defined".into());
+                        }
+                        if self.declared.len() >= super::super::global_constants::MAX_ENTRIES || key.len() > 1024 {
+                            return Err("object constant limit".into());
+                        }
+                        // These values retain request identities through the Unit GC roots.
+                        self.declared.insert(key.to_owned(), value.share());
+                        return Ok(V::Bool(true));
+                    }
+                }
                 if !self
                     .constants
-                    .insert(&name, get(1)?, DEFAULT_LIMITS)
+                    .insert(&name, value, DEFAULT_LIMITS)
                     .map_err(|_| "constant value")?
                 {
                     return Err("constant already defined".into());
@@ -1674,6 +1651,14 @@ impl Request {
                 Ok(lookup(&self.declared, &strarg(0)?))
             }
             "defined" if self.declared.contains_key(&strarg(0)?) => Ok(V::Bool(true)),
+            "constant" if strarg(0)?.contains("::") => {
+                let source = strarg(0)?;
+                let (class,constant) = source.split_once("::").ok_or("constant name")?;
+                let class = class.trim_start_matches('\\');
+                let owner = self.static_owner(f,class,constant,true)?;
+                self.deprecated_constant(&owner,constant)?;
+                self.class_constant_value(&owner, constant)
+            }
             "constant" => self
                 .constants
                 .lookup(strarg(0)?.as_bytes(), DEFAULT_LIMITS)
@@ -1736,24 +1721,24 @@ impl Request {
                     _ => Err("non UTF-8 environment".into()),
                 }
             }
-            "get_object_vars" => {
-                let V::Object(id) = get(0)? else {
-                    return Err("expected object".into());
-                };
-                let mut a = self.array();
-                for (k, v) in self
-                    .heap
-                    .comparison_fields(*id)
-                    .map_err(|_| "object fields")?
-                    .1
-                {
-                    let field = std::str::from_utf8(k.as_bytes()).map_err(|_| "field encoding")?;
-                    if !matches!(v, V::Undefined) && self.visible(*id, field, f) {
-                        a.set(Key::bytes(k.as_bytes()), v.share())
-                            .map_err(|_| "property count")?;
-                    }
+            "debug_backtrace" | "debug_print_backtrace" => {
+                let print = name == "debug_print_backtrace";
+                let flags = if args.is_empty() { i64::from(!print) } else { int(0)? };
+                let limit = self.trace_limit(if args.len() < 2 { 0 } else { int(1)? });
+                if print {
+                    self.print_trace(flags, limit)
+                } else {
+                    self.debug_frames(flags, limit)
                 }
-                Ok(V::Array(a))
+            }
+            "serialize" => self.serialize_value(get(0)?),
+            "json_encode" => self.json_encode(&args),
+            "json_decode" => self.json_decode(f, &args, line),
+            "json_last_error" | "json_last_error_msg" => self.json_last_error(name.ends_with("_msg")),
+            "unserialize" => self.unserialize_value(f, &args, line),
+            "get_object_vars" | "get_mangled_object_vars" => {
+                let V::Object(id) = get(0)? else { return Err("expected object".into()); };
+                self.mangled_object_vars(f, *id, name == "get_mangled_object_vars")
             }
             "array_map" if args.len() > 2 => {
                 let lists = args[1..].iter().map(values).collect::<R<Vec<_>>>()?;
@@ -1852,7 +1837,10 @@ impl Request {
                 self.dispatch(f, get(0)?, "count", vec![])
             }
             "count" => Ok(V::Int(values(get(0)?)?.len() as i64)),
-            "strlen" => Ok(V::Int(strarg(0)?.len() as i64)),
+            "strlen" if args.len() == 1 => {
+                let input = self.native_string_argument(f, "strlen", "string", get(0)?, line)?;
+                Ok(V::Int(input.len() as i64))
+            },
             "strtolower" => text(&strarg(0)?.to_ascii_lowercase()),
             "ucwords" => {
                 let str = strarg(0)?;
@@ -2039,8 +2027,10 @@ impl Request {
                 text(&out)
             }
             _ => {
-                let op = super::super::Sequence::named(lower.as_bytes())
-                    .ok_or_else(|| format!("unknown function {name}"))?;
+                let Some(op) = super::super::Sequence::named(lower.as_bytes()) else {
+                    let callee = if imported.is_some() { name.trim_start_matches('\\').into() } else { qualify(&f.ctx.ns, name) };
+                    return self.raise_error(format!("Call to undefined function {callee}()"));
+                };
                 if !op.accepts(args.len()) || op.mutates() {
                     return Err(format!("invalid arguments {name}"));
                 }

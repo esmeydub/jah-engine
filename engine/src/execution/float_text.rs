@@ -15,20 +15,23 @@ impl FloatText {
         self.len = end;
         Ok(())
     }
-    pub(super) fn new(n: f64) -> Result<Self, Error> { Self::render(n, false) }
-    pub(super) fn shortest(n: f64) -> Result<Self, Error> { Self::render(n, true) }
+    pub(super) fn new(n: f64) -> Result<Self, Error> { Self::render(n, 14) }
+    pub(super) fn shortest(n: f64) -> Result<Self, Error> { Self::render(n, -1) }
 
-    fn render(n: f64, shortest: bool) -> Result<Self, Error> {
+    pub(super) fn render(n: f64, precision: i8) -> Result<Self, Error> {
         let mut out = Self::empty();
         if n.is_nan() { out.put(b"NAN")?; return Ok(out); }
         if n.is_sign_negative() { out.put(b"-")?; }
         if n.is_infinite() { out.put(b"INF")?; return Ok(out); }
         if n == 0.0 { out.put(b"0")?; return Ok(out); }
         let mut scratch = Self::empty();
-        if shortest {
+        let significant = precision.max(1) as usize;
+        if precision < 0 {
             write!(&mut scratch, "{:e}", n.abs())
-        } else {
+        } else if precision == 14 {
             write!(&mut scratch, "{:.13e}", n.abs())
+        } else {
+            write!(&mut scratch, "{:.*e}", significant - 1, n.abs())
         }.map_err(|_| Error::ResourceLimit)?;
         let text = std::str::from_utf8(scratch.bytes()).map_err(|_| Error::InvalidProgram)?;
         let (mantissa, exponent) = text.split_once('e').ok_or(Error::InvalidProgram)?;
@@ -43,7 +46,7 @@ impl FloatText {
         if len == 0 || !(-324..=308).contains(&exponent) { return Err(Error::InvalidProgram); }
         while len > 1 && digits[len-1] == b'0' { len -= 1; }
         let d = &digits[..len];
-        let scientific_start = if shortest { 17 } else { 14 };
+        let scientific_start = if precision < 0 { 17 } else { significant as i32 };
         if !(-4..scientific_start).contains(&exponent) {
             out.put(&d[..1])?; out.put(b".")?;
             if len == 1 { out.put(b"0")?; } else { out.put(&d[1..])?; }

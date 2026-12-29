@@ -13,7 +13,7 @@ impl Tree<'_> {
             let prev = self.k(i - 1);
             let next = self.k(i + 1);
             let parent = self.up[i];
-            if k == ConstKeyword && matches!(next, Null | False | True) {
+            if k == ConstKeyword && matches!(next, Null | False | True) && self.k(i + 2) == Assign {
                 return self.fatal(
                     i,
                     &format!("Cannot redeclare constant '{}'", self.name(i + 1)),
@@ -219,6 +219,9 @@ impl Tree<'_> {
                 && matches!(prev, Var(_))
                 && self.k(parent) == Lp
                 && self.k(parent - 1) != Member
+                && !(parent >= 2 && self.is(parent - 1, "__construct")
+                    && self.k(parent - 2) == Function
+                    && self.class(self.header(self.up[parent])))
                 && self.pair[i] + 1 == self.pair[parent]
             {
                 return self.parse(i, r#"syntax error, unexpected token "{", expecting ")""#);

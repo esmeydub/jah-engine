@@ -169,6 +169,10 @@ impl Unit {
     fn expand(&mut self, s: &[u8], file: &Path, depth: usize) -> Result<(Vec<u8>, Vec<u8>)> {
         let (ts, _) = lex_mode(s, true, true)?;
         let t = &ts[..];
+        // A namespace declaration must stay local to the included file.
+        if depth > 0 && ts.iter().any(|t| t.k == Namespace) {
+            return Err(err(0, "separate namespace unit"));
+        }
         let mut out = Vec::new();
         let mut result = b"1".to_vec();
         let mut cursor = 0;
@@ -401,6 +405,7 @@ pub fn link_local_files(source: &[u8], file: &Path) -> Result<Option<Vec<u8>>> {
     if super::document::prepare_all(&docs).is_err() {
         return Ok(None);
     }
+    let namespaced = ts.iter().any(|t| t.k == Namespace);
     drop(ts);
     let root = file
         .parent()
@@ -411,5 +416,9 @@ pub fn link_local_files(source: &[u8], file: &Path) -> Result<Option<Vec<u8>>> {
         remaining: SOURCE_LIMIT - source.len(),
         operations: 0,
     };
-    Ok(Some(unit.expand(source, file, 0)?.0))
+    let expanded = unit.expand(source, file, 0)?.0;
+    if unit.seen.len() > 1 && namespaced {
+        return Err(err(0, "separate namespace unit"));
+    }
+    Ok(Some(expanded))
 }

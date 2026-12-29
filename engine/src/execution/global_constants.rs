@@ -125,6 +125,10 @@ pub(super) struct Registry {
     remaining: usize,
 }
 impl Registry {
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&ByteString, &Value)> {
+        self.entries.iter().map(|entry| (&entry.name, &entry.value))
+    }
+
     pub(super) fn new() -> Self {
         Self { entries: Vec::new(), storage: 0, remaining: TOTAL_WORK }
     }
