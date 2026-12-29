@@ -826,6 +826,7 @@ pub(super) fn prepare<'a>(
     mut ts: Vec<Token<'a>>,
     source: &'a [u8],
     hook_names: &mut Vec<(&'static [u8], crate::ByteString)>,
+    hook_dispatch: &mut bool,
     php_diagnostics: bool,
 ) -> Result<Vec<Token<'a>>> {
     let traits = ts.iter().any(|t| word(t.k, b"trait"));
@@ -835,7 +836,7 @@ pub(super) fn prepare<'a>(
     let constants_present = ts.iter().any(|t| t.k == ConstKeyword)
         && ts.iter().any(|t| matches!(t.k, Class | Interface));
     if !traits && !promoted && !constants_present {
-        return modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?, php_diagnostics);
+        return modules::overload(storage::properties(hooks::lower(ts, hook_names, hook_dispatch)?)?, php_diagnostics);
     }
     if ts.iter().any(|t| t.k == Namespace) {
         if traits {
@@ -898,7 +899,7 @@ pub(super) fn prepare<'a>(
     if constants_present {
         ts = constants(&ts)?
     }
-    modules::overload(storage::properties(hooks::lower(ts, hook_names)?)?, php_diagnostics)
+    modules::overload(storage::properties(hooks::lower(ts, hook_names, hook_dispatch)?)?, php_diagnostics)
 }
 
 #[derive(Default)]

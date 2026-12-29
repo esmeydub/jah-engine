@@ -16,6 +16,8 @@ use std::{
 };
 mod array_object;
 mod object_iterator;
+mod object_walk;
+mod value_export;
 mod array_sort;
 mod multisort;
 mod array_predicates;
@@ -321,6 +323,8 @@ struct Accessor {
     body: Body,
     parameter: String,
     parameter_contract: Option<call_types::Contract>,
+    sensitive_parameter: bool,
+    result_contract: Option<Rc<call_types::ResultContract>>,
     short: bool,
 }
 struct Function {
@@ -365,6 +369,7 @@ struct Class {
     field_contracts: Map<String, (call_types::Contract, Context)>,
     no_field_default: HashSet<String>,
     static_order: Vec<String>,
+    static_contracts: Map<String, static_links::StaticContract>,
     static_defaults: Vars,
     statics: Vars,
     constants: Vars,

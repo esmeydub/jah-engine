@@ -26,6 +26,12 @@ impl Request {
             .map(|_| ())
     }
 
+    pub(super) fn temporary_reference_notice(&mut self, frame: &Frame, assigning: bool) -> R<()> {
+        let verb = if assigning { "assigned" } else { "passed" };
+        self.emit_diagnostic(frame, None, Settings::E_NOTICE, b"\nNotice: ",
+            &format!("Only variables should be {verb} by reference")).map(|_| ())
+    }
+
     pub(super) fn ineffective_import(&mut self, scope: &Context, position: u32, name: &str) -> R<()> {
         if self.settings.displays(Settings::E_COMPILE_WARNING) {
             let line = self.call_trace.line_at(scope, position).unwrap_or(1);

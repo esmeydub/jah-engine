@@ -157,7 +157,7 @@ fn execute(options:&Options, mut session:Option<&mut worker::Session>, stdout:&m
         return run_program(program,&absolute,options,stdout);
     }
     let program = match compile_file(&source, &absolute, DEFAULT_LIMITS, diagnostic_profile) {
-        Ok(program) if !inspect && (program.needs_class_defaults() || program.needs_generator_spread() || program.needs_generator_dispatch() || program.needs_typed_property_aliases() || program.needs_callback_dispatch() || program.needs_nullsafe_unwind()) => {
+        Ok(program) if !inspect && (program.needs_class_defaults() || program.needs_hook_dispatch() || program.needs_generator_spread() || program.needs_generator_dispatch() || program.needs_typed_property_aliases() || program.needs_callback_dispatch() || program.needs_nullsafe_unwind()) => {
             let (output,status)=run_units(source,absolute,session).map_err(|why|format!("execution error: {why}"))?;
             stdout.write_all(&output).map_err(|e|e.to_string())?;
             return Ok(status);

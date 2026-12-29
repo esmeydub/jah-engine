@@ -13,6 +13,7 @@ impl Contract {
             !matches!(
                 token.s(),
                 "[" | "public" | "protected" | "private" | "readonly"
+                    | "abstract" | "final"
             ) && !token.body().first().is_some_and(|inner| inner.s() == "set")
         })?;
         let tokens = &signature[first..];
@@ -178,6 +179,9 @@ impl Request {
     }
 
     fn parameter_label(&self, contract: &Contract, scope: &Context) -> String {
+        if !scope.property.is_empty() {
+            return super::reflection_types::ReflectedType::for_contract(contract, scope).render();
+        }
         let names: Vec<_> = contract
             .groups
             .iter()
@@ -364,8 +368,9 @@ impl Request {
             format!(", called in {file} on line {line}")
         });
         let name_for_error = self.call_trace.callable_label(scope);
+        let parameter = if name.is_empty() { String::new() } else { format!(" ({name})") };
         self.parameter_error(scope,"TypeError",format!(
-            "{name_for_error}(): Argument #{} ({name}) must be of type {expected}, {actual} given{suffix}",
+            "{name_for_error}(): Argument #{}{parameter} must be of type {expected}, {actual} given{suffix}",
             index + 1,
         ))
     }

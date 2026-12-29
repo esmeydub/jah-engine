@@ -100,7 +100,7 @@ impl Request {
             return result;
         }
         let mut cursor = self.foreach_cursor(f, &h[..j], dest)?;
-        while let Some(pair) = self.pull(&mut cursor, None)? {
+        while let Some(pair) = self.pull_foreach(f, keyword, &mut cursor)? {
             self.bind_iteration(f, dest, pair)?;
             match self.block(f, body)? {
                 Flow::Break => break,

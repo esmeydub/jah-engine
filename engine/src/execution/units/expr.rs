@@ -90,45 +90,66 @@ impl Request {
         let mut frame = Frame::for_call(accessor.ctx.clone(), args.into(), capture, 2);
         frame.ctx.called = self.objects.get(&object).ok_or("accessor class")?.clone();
         frame.vars.insert("$this".into(), V::Object(object));
-        if accessor.ctx.function.ends_with("::set") {
-            frame.vars.insert(accessor.parameter.clone(), frame.args.first().map_or(V::Null,V::share));
-        }
         let site = self.call_trace.site;
-        self.call_trace.enter(&frame.ctx, Some(object), frame.args.clone())?;
+        let trace = self.hook_trace_arguments(accessor, &frame.args)?;
+        self.call_trace.enter(&frame.ctx, Some(object), trace)?;
         let result = self.run_hook_body(frame, accessor, object);
         self.call_trace.leave();
         self.call_trace.site = site;
         result
     }
-    fn run_hook_body(&mut self, mut frame: Frame, a: &Accessor, o: ObjectId) -> R<V> {
-        if a.body.is_generator() {
-            return self.generator(frame, a.body.code.clone());
+    fn run_hook_body(&mut self, mut frame: Frame, accessor: &Accessor, object: ObjectId) -> R<V> {
+        let setter = accessor.ctx.function.ends_with("::set");
+        if setter {
+            let Some(value) = frame.args.first() else {
+                return self.missing_parameter(&frame.ctx, 0, 1, 1);
+            };
+            let mut value = self.heap.dereference(value).map_err(|_| "hook argument")?.share();
+            if let Some(contract) = &accessor.parameter_contract {
+                value = self.check_parameter(
+                    &frame.ctx, contract, &accessor.parameter, 0, value, self.call_trace.caller_strict(),
+                )?;
+            }
+            frame.vars.insert(accessor.parameter.clone(), value);
         }
-        if a.short {
-            let result = if frame.capture_return_reference && a.ctx.returns_ref {
-                let body = &a.body.code;
+        let returned = if accessor.body.is_generator() {
+            let scope = frame.ctx.clone();
+            let generated = self.generator(frame, accessor.body.code.clone())?;
+            return match accessor.result_contract.as_deref() {
+                Some(contract) => self.check_result(&scope, contract, Some(generated)),
+                None => Ok(generated),
+            };
+        } else if accessor.short {
+            let result = if frame.capture_return_reference && accessor.ctx.returns_ref {
+                let body = &accessor.body.code;
                 let place = s(body, 0).starts_with('$')
-                    && (body.len() == 1 || s(body, body.len().saturating_sub(2)) == "->" || body.last().is_some_and(|token| token.s() == "["));
+                    && (body.len() == 1 || s(body, body.len().saturating_sub(2)) == "->"
+                        || body.last().is_some_and(|token| token.s() == "["));
                 if place {
                     self.bind_argument(&mut frame, body)
                 } else {
                     self.eval_reference(&mut frame, body)
                 }
             } else {
-                self.eval(&mut frame, &a.body.code)
+                self.eval(&mut frame, &accessor.body.code)
             }?;
-            if !a.ctx.function.ends_with("::set") {
-                return Ok(result);
+            if setter {
+                let value = self.checked_field_value(object, &accessor.ctx.property, result)?;
+                self.heap.set_property(object, &bytes(&accessor.ctx.property)?, &value)
+                    .map_err(|_| "hook write")?;
+                return Ok(V::Null);
             }
-            let value = self.checked_field_value(o, &a.ctx.property, result)?;
-            self.heap.set_property(o, &bytes(&a.ctx.property)?, &value)
-                .map_err(|_| "hook write")?;
-            return Ok(V::Null);
-        }
-        match self.block(&mut frame, &a.body.code)? {
-            Flow::Return(v) => Ok(v),
-            Flow::Next => Ok(V::Null),
-            _ => Err("hook flow".into()),
+            Some(result)
+        } else {
+            match self.block(&mut frame, &accessor.body.code)? {
+                Flow::Return(value) => Some(value),
+                Flow::Next => None,
+                _ => return Err("hook flow".into()),
+            }
+        };
+        match accessor.result_contract.as_deref() {
+            Some(contract) => self.check_result(&frame.ctx, contract, returned),
+            None => Ok(returned.unwrap_or(V::Null)),
         }
     }
     fn property(&mut self, f: &Frame, o: ObjectId, k: &str, access: Access, last: bool) -> R<V> {
@@ -407,6 +428,13 @@ impl Request {
                         _ => {}
                     }
                 }
+                if !is_const && decl.kind == "trait" {
+                    let owner = &decl.declared;
+                    let message = format!(
+                        "Accessing static trait property {owner}::${key} is deprecated, it should only be accessed on a class using the trait"
+                    );
+                    self.unit_deprecation(f, &message)?;
+                }
                 return Ok(id);
             }
             id = decl.base.to_ascii_lowercase()
@@ -612,7 +640,7 @@ impl Request {
                 }
                 dst.insert(k, value);
             }
-            Place::Static(c,k) => self.write_static(&c,&k,value)?,
+            Place::Static(c,k) => { self.write_static(f, &c, &k, value)?; },
             Place::Property(o, k) => self.write_field(f, o, &k, value)?,
         }
         Ok(())
@@ -707,6 +735,10 @@ impl Request {
     }
 
     pub(super) fn bind_argument(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+        self.bind_reference_source(f, t, false)
+    }
+
+    fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
         if t.len() == 1 && s(t, 0) == "$this" {
             let object = self.read_variable(f, "$this")?;
             if !matches!(object, V::Object(_)) {
@@ -734,7 +766,7 @@ impl Request {
             let name = self.static_field_name(f, &t[t.len() - 1])?;
             let class = self.static_class(&receiver)?;
             let owner = self.static_owner(f, &class, &name, false)?;
-            return self.bind_static(&owner, &name);
+            return self.bind_static(f, &owner, &name);
         }
         if t.len() >= 3 && s(t, t.len() - 2) == "->" {
             let V::Object(id) = self.eval(f, &t[..t.len() - 2])? else {
@@ -821,11 +853,17 @@ impl Request {
             self.assign(f, base, V::Array(a))?;
             return Ok(V::Reference(id));
         }
-        if t.len() >= 2 && t.last().is_some_and(|token| token.s() == "(") {
+        if t.len() >= 2 && t.last().is_some_and(|token| token.s() == "(")
+            && mano_amiga::operator(t).is_none()
+            && !matches!(s(t, 0), "array" | "list" | "isset" | "empty" | "eval" | "exit" | "die")
+        {
             let result = self.eval_reference(f, t)?;
             if matches!(result, V::Reference(_)) {
                 return Ok(result);
             }
+            self.temporary_reference_notice(f, assigning)?;
+            let cell = self.heap.reference_for(&result).map_err(|_| "temporary reference")?;
+            return Ok(V::Reference(cell));
         }
         Err("reference argument must be addressable".into())
     }
@@ -1087,7 +1125,7 @@ impl Request {
                 return Ok(V::Bool(!yes(&self.eval(f, &t[1..])?)?));
             }
             if op == "=" && s(b,0)=="&" && (a.last().is_some_and(|v|v.s()=="[") || (a.len()>=3 && s(a,a.len()-2)=="::")) {
-                let reference = self.bind_argument(f, &b[1..])?;
+                let reference = self.bind_reference_source(f, &b[1..], true)?;
                 let result = self
                     .heap
                     .dereference(&reference)
@@ -1102,7 +1140,7 @@ impl Request {
                 && first != "$this"
                 && s(b, 0) == "&"
             {
-                let reference = self.bind_argument(f, &b[1..])?;
+                let reference = self.bind_reference_source(f, &b[1..], true)?;
                 let result = self
                     .heap
                     .dereference(&reference)
@@ -1146,9 +1184,16 @@ impl Request {
                 return self.destructure_expression(f, a, b);
             }
             if op == "=" {
-                let v = self.eval(f, b)?;
-                self.assign(f, a, v.share())?;
-                return Ok(v);
+                let value = self.eval(f, b)?;
+                if a.len() >= 3 && s(a, a.len() - 2) == "::" {
+                    let receiver = self.target(f, &a[..a.len() - 2])?;
+                    let field = self.static_field_name(f, &a[a.len() - 1])?;
+                    let class = self.static_class(&receiver)?;
+                    let owner = self.static_owner(f, &class, &field, false)?;
+                    return self.write_static(f, &owner, &field, value);
+                }
+                self.assign(f, a, value.share())?;
+                return Ok(value);
             }
             let left = if matches!(op, "??" | "??=") {
                 self.access(f, a, Access::Coalesce)?
@@ -1445,12 +1490,14 @@ impl Request {
                         let input = self.eval(f, fields[0])?;
                         let callback = self.eval(f, fields[1])?;
                         let extra = fields.get(2).map(|t| self.eval(f, t)).transpose()?;
-                        let by_ref = match &callback {
-                            V::Object(id) => self.closures.get(id).is_some_and(|fun| {
-                                fun.params.slots().first().is_some_and(|p| p.ampersand)
-                            }),
-                            _ => false,
-                        };
+                        let by_ref = self.callback_function(&callback)?.is_some_and(|function| {
+                            function.params.slots().first().is_some_and(|slot| slot.by_reference)
+                        });
+                        if let V::Object(object) = input {
+                            if self.resource(&V::Object(object)).is_none() {
+                                return self.walk_object_properties(object, &callback, extra.as_ref(), by_ref);
+                            }
+                        }
                         let mut output = self.array();
                         for (key_v, item) in values(&input)? {
                             let cell = if by_ref {
@@ -1981,7 +2028,9 @@ impl Request {
                     i += 2;
                     if stat && x.s() == "{" && s(t, i) != "(" {
                         let class = self.static_class(&v)?;
-                        self.ensure(&class)?;
+                        if !class.eq_ignore_ascii_case(&f.ctx.class) || f.declared_constants.is_empty() {
+                            self.ensure(&class)?;
+                        }
                         let name = self.eval(f, x.body())?;
                         v = self.dynamic_class_constant(f, &class, name)?;
                         continue;
@@ -2059,7 +2108,7 @@ impl Request {
                         } else if name.starts_with('$') {
                             let key = self.static_field_name(f, x)?;
                             match self.static_owner(f, &c, &key, false) {
-                                Ok(id) => self.read(f, &Place::Static(id, key))?,
+                                Ok(id) => self.read_static(&id, &key, how == Access::Read)?,
                                 Err(error) if how != Access::Read
                                     && (matches!(error.as_str(), "private static field" | "protected static field")
                                         || error.starts_with("unknown static ")) => V::Null,

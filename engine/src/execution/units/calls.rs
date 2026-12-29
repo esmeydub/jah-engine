@@ -179,7 +179,11 @@ impl Request {
             }
             let n = a
                 .iter()
-                .position(|v| matches!(v.s(), ";" | "{"))
+                .enumerate()
+                .position(|(index, token)| {
+                    token.s() == ";" || token.s() == "{"
+                        && !matches!(s(a, index.wrapping_sub(1)), "::" | "->" | "?->")
+                })
                 .ok_or("unterminated class member")?;
             let member = &a[..n];
             let attributes_end = member.iter().take_while(|token| token.s() == "[").count();
@@ -282,6 +286,8 @@ impl Request {
                                 body: a.body.clone(),
                                 parameter: a.parameter.clone(),
                                 parameter_contract: a.parameter_contract.clone(),
+                                sensitive_parameter: a.sensitive_parameter,
+                                result_contract: a.result_contract.clone(),
                                 short: a.short,
                             }),
                         );
@@ -309,6 +315,9 @@ impl Request {
                         let v = &base.statics[k];
                         c.static_order.push(k.clone());
                         c.statics.insert(k.clone(), v.share());
+                        if let Some(contract) = base.static_contracts.get(k) {
+                            c.static_contracts.insert(k.clone(), contract.rebind(&env.ctx.class));
+                        }
                     }
                     for (k, v) in &base.visibility {
                         c.visibility.insert(k.clone(), v.clone());
@@ -388,14 +397,15 @@ impl Request {
                         {
                             continue;
                         }
+                        let mut value = super::declarations::default_value(head, value);
                         let fields = if seek(head, "static").is_ok() {
+                            value = self.record_static_contract(&mut c, &env.ctx, head, k, eq < n, value)?;
                             c.static_order.push(k.into());
                             &mut c.statics
                         } else {
                             c.field_order.push(k.into());
                             &mut c.fields
                         };
-                        let value=super::declarations::default_value(head,value);
                         if fields.insert(k.into(), value).is_some() {
                             return Err("duplicate field".into());
                         }
@@ -891,7 +901,8 @@ impl Request {
             let n = fun.params[slot.name.ok_or("parameter name")?].s();
             let checked = |request: &mut Self, value: V, index| {
                 if let Some(contract) = &slot.contract {
-                    request.check_parameter(&f.ctx, contract, n, index, value, strict)
+                    let label = if slot.variadic { "" } else { n };
+                    request.check_parameter(&f.ctx, contract, label, index, value, strict)
                 } else {
                     Ok(value)
                 }

@@ -167,7 +167,7 @@ pub(super) fn record_field_type(class: &mut super::Class, scope: &Context, head:
         class.no_field_default.remove(key);
     }
     let prefix: String = head.iter().map(T::s).take_while(|word| !word.starts_with('$'))
-        .filter(|word| !matches!(*word, "[" | "public" | "protected" | "private" | "readonly" | "var" | "final"))
+        .filter(|word| !matches!(*word, "[" | "public" | "protected" | "private" | "readonly" | "var" | "final" | "abstract"))
         .collect();
     if !prefix.is_empty() {
         class.field_types.insert(key.into(), prefix);

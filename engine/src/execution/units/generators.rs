@@ -54,7 +54,7 @@ impl Cursor {
 }
 enum Step {
     Block(Code, usize),
-    Each(Cursor, Code, Code),
+    Each(Cursor, Code, Code, T),
     Loop(Code, Code, Code),
     Delegate(Cursor, Code),
     Sent(Code),
@@ -75,13 +75,14 @@ pub(super) struct Generator {
     count: usize,
     pub(super) result: Option<V>,
     pub(super) implicit_result: bool,
+    aborted: bool,
     pub(super) fiber_trace_args: Option<Rc<[V]>>,
     pub(super) yields_reference: bool,
     trace_args: Option<Rc<[V]>>,
 }
 impl Generator {
     pub(super) fn fiber(frame: Frame, body: Code, trace_args: Rc<[V]>) -> Self {
-        Self { frame, stack: vec![Step::Block(body, 0)], item: None, index: -1, count: 0, result: None, implicit_result: false, fiber_trace_args: Some(trace_args), yields_reference: false, trace_args: None }
+        Self { frame, stack: vec![Step::Block(body, 0)], item: None, index: -1, count: 0, result: None, implicit_result: false, aborted: false, fiber_trace_args: Some(trace_args), yields_reference: false, trace_args: None }
     }
 
     pub(super) fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
@@ -102,7 +103,7 @@ impl Generator {
         }
         for step in &self.stack {
             match step {
-                Step::Delegate(it, _) | Step::Each(it, _, _) => it.roots(r),
+                Step::Delegate(it, _) | Step::Each(it, ..) => it.roots(r),
                 Step::FiberDelivery(delivery) => delivery.roots(r),
                 Step::FiberCall(call) => call.roots(r),
                 Step::ReRaise(value) | Step::FinishReturn(value) => r.push(value),
@@ -131,6 +132,7 @@ impl Request {
                 count: 0,
                 result: None,
                 implicit_result: false,
+                aborted: false,
                 fiber_trace_args: None,
                 yields_reference,
                 trace_args: self.call_trace.current_args(),
@@ -171,6 +173,16 @@ impl Request {
         }
         Err("recursive aggregate".into())
     }
+    pub(super) fn pull_foreach(&mut self, frame: &Frame, keyword: &T, cursor: &mut Cursor) -> R<Option<Pair>> {
+        if !matches!(cursor, Cursor::Object(V::Object(id), ..) if self.generators.contains_key(id)) {
+            return self.pull(cursor, None);
+        }
+        let previous = self.call_trace.location(frame, keyword);
+        let result = self.pull(cursor, None);
+        self.call_trace.site = previous;
+        result
+    }
+
     pub(super) fn pull(&mut self, cursor: &mut Cursor, sent: Option<V>) -> R<Option<Pair>> {
         self.work = self.work.checked_sub(1).ok_or("iterator work limit")?;
         match cursor {
@@ -329,6 +341,7 @@ impl Request {
         }
         let mut result = self.drive_generator(&mut g,id,method,&name,args,external);
         if result.is_err() && self.thrown.is_some() {
+            g.aborted = true;
             let pending = self.thrown.take();
             match self.gen_return(&mut g, V::Null) {
                 Ok(()) => self.thrown = pending,
@@ -467,8 +480,8 @@ impl Request {
                 })
             }
             "getreturn" => match &g.result {
-                Some(value) => Ok(value.share()),
-                None => self.native_exception("Exception","Cannot get return value of a generator that hasn't returned".into()),
+                Some(value) if !g.aborted => Ok(value.share()),
+                _ => self.native_exception("Exception","Cannot get return value of a generator that hasn't returned".into()),
             },
             _ => Err(format!("unknown generator method {name}")),
         }
@@ -679,10 +692,10 @@ impl Request {
                         self.assign(f, &dest, v)?
                     }
                 }
-                Step::Each(mut cursor, dest, body) => {
-                    if let Some(pair) = self.pull(&mut cursor, None)? {
+                Step::Each(mut cursor, dest, body, keyword) => {
+                    if let Some(pair) = self.pull_foreach(f, &keyword, &mut cursor)? {
                         self.bind_iteration(f, &dest, pair)?;
-                        g.stack.push(Step::Each(cursor, dest, body.clone()));
+                        g.stack.push(Step::Each(cursor, dest, body.clone(), keyword));
                         g.stack.push(Step::Block(body, 0))
                     }
                 }
@@ -742,6 +755,7 @@ impl Request {
                                     self.foreach_cursor(f, &h[..j], &h[j + 1..])?,
                                     h[j + 1..].into(),
                                     body,
+                                    a[0].clone(),
                                 ))
                             } else if s(a, 0) == "for" {
                                 let clauses: Vec<_> = h.split(|x| x.s() == ";").collect();

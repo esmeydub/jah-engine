@@ -30,67 +30,6 @@ impl Request {
         }
         Ok(V::Array(out))
     }
-    pub(super) fn export_value(&mut self, v: &V, depth: usize) -> R<String> {
-        if depth > 32 {
-            return Err("export depth".into());
-        }
-        match v {
-            V::Object(o) if self.is_a(&self.object_class(v)?, "UnitEnum") => {
-                let label = self
-                    .heap
-                    .property(*o, b"name")
-                    .map_err(|_| "enum name")?
-                    .ok_or("case name")?;
-                Ok(format!("\\{}::{}", self.object_class(v)?, string(label)?))
-            }
-            V::Object(object) => {
-                let class = self.object_class(v)?;
-                let id = self.initialize_lazy(*object)?;
-                let fields = self.raw_object_array(id)?;
-                let mut names = self.array();
-                for index in 0..fields.len() {
-                    let (key, value) = fields.entry(index).ok_or("export property")?;
-                    let bytes = key.as_bytes().ok_or("export property key")?;
-                    let name = bytes.rsplit(|byte| *byte == 0).next().unwrap_or(bytes);
-                    names.set(Key::bytes(name), value.share()).map_err(|_| "export property count")?;
-                }
-                let fields = self.export_value(&V::Array(names), depth + 1)?;
-                if class.eq_ignore_ascii_case("stdClass") {
-                    Ok(format!("(object) {fields}"))
-                } else {
-                    Ok(format!("\\{class}::__set_state({fields})"))
-                }
-            }
-            V::Int(n) => Ok(n.to_string()),
-            V::Bool(n) => Ok(n.to_string()),
-            V::Null => Ok("NULL".into()),
-            V::Bytes(_) => Ok(format!(
-                "'{}'",
-                string(v)?.replace('\\', "\\\\").replace('\'', "\\'")
-            )),
-            V::Array(_) => {
-                let space = "  ".repeat(depth);
-                let mut out = String::from("array (\n");
-                for (key, item) in values(v)? {
-                    let sep = if matches!(item, V::Object(_) | V::Array(_)) {
-                        format!("\n{space}  ")
-                    } else {
-                        String::new()
-                    };
-                    out.push_str(&format!(
-                        "{space}  {} => {sep}{},\n",
-                        self.export_value(&key, depth + 1)?,
-                        self.export_value(&item, depth + 1)?
-                    ));
-                    if out.len() > OUTPUT_LIMIT {
-                        return Err("export limit".into());
-                    }
-                }
-                Ok(format!("{out}{space})"))
-            }
-            _ => Err("unsupported export".into()),
-        }
-    }
     fn hex(data: &[u8]) -> R<V> {
         if data.len() > OUTPUT_LIMIT / 2 {
             return Err("encoding length".into());
@@ -559,7 +498,8 @@ impl Request {
                                 } else {
                                     values.get(k)
                                 }.ok_or("property metadata")?;
-                                result.set(Key::bytes(k.as_bytes()), value.share())
+                                let value = if matches!(value, V::Undefined) { V::Null } else { value.share() };
+                                result.set(Key::bytes(k.as_bytes()), value)
                                     .map_err(|_| "property count")?;
                             }
                         }

@@ -18,6 +18,7 @@ struct Hook<'a> {
 pub(super) fn lower<'a>(
     ts: Vec<Token<'a>>,
     names: &mut Vec<(&'static [u8], crate::ByteString)>,
+    unit_dispatch: &mut bool,
 ) -> Result<Vec<Token<'a>>> {
     if !ts
         .windows(2)
@@ -62,9 +63,12 @@ pub(super) fn lower<'a>(
         let Var(field) = ts[var].k else {
             return Err(fail());
         };
+        // Typed accessors require the original property contract at the call
+        // boundary, including setter parameters and implicit getter returns.
         if var > start + 2 || hooks.len() >= GET.len() {
             return Err(fail());
         }
+        *unit_dispatch |= var > start + 1;
         let mut h = Hook {
             field,
             read: false,
@@ -98,6 +102,7 @@ pub(super) fn lower<'a>(
             j += 1;
             if !getter {
                 if token(&ts, j) == Lp {
+                    *unit_dispatch |= ts[j + 1..map[j]].iter().any(|token| token.k == Ls);
                     extend(&mut class, &ts[j + 1..map[j]])?;
                     j = map[j] + 1;
                 } else {
@@ -130,6 +135,8 @@ pub(super) fn lower<'a>(
             };
             for a in j + 1..end {
                 let t = ts[a];
+                *unit_dispatch |= t.k != Var(b"this") && token(&ts, a + 1) == Member
+                    && token(&ts, a + 2) == Name(field);
                 if t.k == Var(b"this")
                     && token(&ts, a + 1) == Member
                     && token(&ts, a + 2) == Name(field)

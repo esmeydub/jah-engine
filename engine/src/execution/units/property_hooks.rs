@@ -115,6 +115,7 @@ impl Request {
             code = &code[1..];
             let mut parameter = "$value".to_owned();
             let mut parameter_contract = None;
+            let mut sensitive_parameter = false;
             if setter {
                 if s(code, 0) == "(" {
                     let signature = code[0].body();
@@ -122,11 +123,20 @@ impl Request {
                         .ok_or("hook parameter")?;
                     parameter = signature[position].s().to_owned();
                     parameter_contract = call_types::Contract::read(&signature[..position], false);
+                    let attribute_end = signature[..position].iter().take_while(|token| token.s() == "[").count();
+                    sensitive_parameter = super::sensitive_arguments::has_sensitive_attribute(ctx, &signature[..attribute_end]);
                     code = &code[1..];
                 } else {
                     parameter_contract = decl.field_contracts.get(name).map(|(ty, _)| ty.clone());
                 }
             }
+            let result_contract = if setter {
+                None
+            } else {
+                decl.field_contracts.get(name).map(|(ty, _)| {
+                    Rc::new(call_types::ResultContract::Value(ty.clone()))
+                })
+            };
             let key = (name.to_owned(), setter);
             if s(code, 0) == ";" {
                 decl.hook_contract.requirements.push(Requirement {
@@ -178,6 +188,8 @@ impl Request {
                         short,
                         parameter,
                         parameter_contract,
+                        sensitive_parameter,
+                        result_contract,
                     }),
                 )
                 .is_some()

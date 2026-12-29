@@ -3,17 +3,16 @@
 use super::*;
 
 fn annotated(function: &Function, slot: &parametros::Slot) -> bool {
-    function.params[slot.attributes.clone()]
-        .iter()
-        .any(|group| {
-            parts(group.body()).any(|attribute| {
-                let end = seek(attribute, "(").unwrap_or(attribute.len());
-                function
-                    .ctx
-                    .resolve(&spelling(&attribute[..end]))
-                    .eq_ignore_ascii_case("SensitiveParameter")
-            })
+    has_sensitive_attribute(&function.ctx, &function.params[slot.attributes.clone()])
+}
+
+pub(super) fn has_sensitive_attribute(scope: &Context, attributes: &Tokens) -> bool {
+    attributes.iter().any(|group| {
+        parts(group.body()).any(|attribute| {
+            let end = seek(attribute, "(").unwrap_or(attribute.len());
+            scope.resolve(&spelling(&attribute[..end])).eq_ignore_ascii_case("SensitiveParameter")
         })
+    })
 }
 
 impl Request {
@@ -61,6 +60,17 @@ impl Request {
             traced.push((name.clone(), value));
         }
         Ok(traced)
+    }
+
+    pub(super) fn hook_trace_arguments(&mut self, accessor: &Accessor, args: &Rc<[V]>) -> R<Rc<[V]>> {
+        if let Some((first, rest)) = args.split_first().filter(|_| accessor.sensitive_parameter) {
+            let object = self.reflect("SensitiveParameterValue", &[])?;
+            let mut trace = Vec::with_capacity(args.len());
+            trace.push(self.wrap_sensitive(object, first)?);
+            trace.extend(rest.iter().map(V::share));
+            return Ok(trace.into());
+        }
+        Ok(args.clone())
     }
 
     pub(super) fn wrap_sensitive(&mut self, object: ObjectId, value: &V) -> R<V> {

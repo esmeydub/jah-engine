@@ -54,9 +54,10 @@ pub struct DeclarationDiagnostic {
 }
 
 #[derive(Debug)]
-pub struct Program { generator_dispatch: bool, nullsafe_unwind: bool, callback_dispatch: bool, spread: bool, class_defaults: bool, typed_property_aliases: bool, code: Vec<I>, slots: usize, functions: Vec<Function>, classes: Vec<execution::Class>, parents: Vec<Option<usize>>, traces: Layout, deprecations: Vec<(u32, &'static [u8])> }
+pub struct Program { hook_dispatch: bool, generator_dispatch: bool, nullsafe_unwind: bool, callback_dispatch: bool, spread: bool, class_defaults: bool, typed_property_aliases: bool, code: Vec<I>, slots: usize, functions: Vec<Function>, classes: Vec<execution::Class>, parents: Vec<Option<usize>>, traces: Layout, deprecations: Vec<(u32, &'static [u8])> }
 impl Program {
     /// The unit interpreter retains declaration order and static defaults.
+    pub fn needs_hook_dispatch(&self) -> bool { self.hook_dispatch }
     pub fn needs_generator_dispatch(&self) -> bool { self.generator_dispatch }
     pub fn needs_generator_spread(&self) -> bool { self.spread }
     pub fn needs_class_defaults(&self) -> bool { self.class_defaults }
@@ -962,6 +963,15 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
                  declaration: &mut Option<DeclarationDiagnostic>, notices:&mut Notices,linking:bool)->Result<Program,CompileError>{
     notices.clear();
     let (mut original,doc_specs)=if linking{lex_mode(source,false,true)?}else{lex(source)?};
+    // The compiled generator's synthetic iterator frame has no original
+    // callable arguments. Retain the unit frame whenever PHP can observe it.
+    let observable_generator_trace = php_diagnostics && (original.iter().any(|token| {
+        token.k == K::Throw || matches!(token.k, K::Name(name) if
+            name.eq_ignore_ascii_case(b"debug_backtrace") || name.eq_ignore_ascii_case(b"debug_print_backtrace"))
+    }) || original.windows(3).any(|call| {
+        call[0].k == K::Member && call[2].k == K::Lp
+            && matches!(call[1].k, K::Name(name) if name.eq_ignore_ascii_case(b"throw"))
+    }));
     let callback_autoload = php_diagnostics && original.iter().any(|token|
         matches!(token.k, K::Name(name) if name.eq_ignore_ascii_case(b"spl_autoload_register")));
     // A dynamic call can receive a native function through a returned value.
@@ -1003,6 +1013,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     // otherwise `class:` would look like a class declaration to classes::plans.
     // Keep original source spelling: named parameter labels are case-sensitive.
     let mut hook_names=Vec::new();
+    let mut hook_dispatch=false;
     let mut enum_types=Vec::new();
     let mut attributes=link::attributes::Attributes::default();
     let mut generator_types=Vec::new();
@@ -1027,7 +1038,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         let raw=link::enums(raw,&mut enum_types,source)?;
         namespaced_link=raw.iter().any(|t|t.k==K::Namespace);
         deferred_traits=namespaced_link && raw.iter().any(|t|matches!(t.k,K::Name(n) if n.eq_ignore_ascii_case(b"trait")));
-        if deferred_traits {raw} else {link::prepare(raw,source,&mut hook_names,php_diagnostics)?}
+        if deferred_traits {raw} else {link::prepare(raw,source,&mut hook_names,&mut hook_dispatch,php_diagnostics)?}
     }else{raw};
     for i in 1..raw.len().saturating_sub(1) {
         if !matches!(raw[i - 1].k, K::Lp | K::Comma) || raw[i + 1].k != K::Colon {
@@ -1057,7 +1068,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         normalized
     } else { raw };
     let ts=if namespaced_link {link::normalized_registry(ts)?}else{ts};
-    let ts=if deferred_traits {link::prepare(ts,source,&mut hook_names,php_diagnostics)?}else{ts};
+    let ts=if deferred_traits {link::prepare(ts,source,&mut hook_names,&mut hook_dispatch,php_diagnostics)?}else{ts};
     let mut global_returns=Vec::new();
     let ts=if linking && php_diagnostics{link::globals::plan(ts,&mut global_returns)?}else{ts};
     let ts=if linking && php_diagnostics{link::late_defaults(ts)?}else{ts};
@@ -1298,10 +1309,10 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     let nullsafe_unwind = php_diagnostics && nullsafe::needs_request_context(&p.ts);
     // The Unit runtime owns a generator passed into its own suspended
     // frame. The bytecode receiver path cannot re-enter that activation.
-    let generator_dispatch = php_diagnostics && !generator_types.is_empty() && p.ts.windows(6).any(|call| {
+    let generator_dispatch = php_diagnostics && !generator_types.is_empty() && (observable_generator_trace || p.ts.windows(6).any(|call| {
         matches!((call[0].k, call[1].k, call[2].k, call[3].k, call[4].k, call[5].k),
             (K::Var(receiver), K::Member, K::Name(method), K::Lp, K::Var(value), K::Rp)
                 if receiver == value && method.eq_ignore_ascii_case(b"send"))
-    });
-    Ok(Program{generator_dispatch,nullsafe_unwind,callback_dispatch,typed_property_aliases,spread:p.spread && !generator_types.is_empty(),class_defaults:p.class_defaults,deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{internal_class,hook_names,strict_types,generators,anonymous:anonymous_classes,enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
+    }));
+    Ok(Program{hook_dispatch,generator_dispatch,nullsafe_unwind,callback_dispatch,typed_property_aliases,spread:p.spread && !generator_types.is_empty(),class_defaults:p.class_defaults,deprecations,code:p.code,slots:p.slots,functions,classes:p.classes,parents,traces:Layout{internal_class,hook_names,strict_types,generators,anonymous:anonymous_classes,enum_mask,main:p.sites,bodies,classes:class_names,variables,authority}})
 }

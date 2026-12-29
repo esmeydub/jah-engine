@@ -4,9 +4,9 @@ use super::*;
 use crate::ReferenceId;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Owner {
-    object: ObjectId,
-    field: String,
+pub(super) enum Owner {
+    Object { object: ObjectId, field: String },
+    Static { class: String, field: String },
 }
 
 impl Request {
@@ -37,41 +37,65 @@ impl Request {
         if self.lazy_type(object, field).is_none() {
             return;
         }
+        self.note_reference(cell, Owner::Object { object, field: field.into() });
+    }
+
+    pub(super) fn note_static_reference(&mut self, class: &str, field: &str, cell: ReferenceId) {
+        if self.static_contract(class, field).is_some() {
+            self.note_reference(cell, Owner::Static { class: class.into(), field: field.into() });
+        }
+    }
+
+    fn note_reference(&mut self, cell: ReferenceId, owner: Owner) {
         let owners = self.property_references.entry(cell).or_default();
-        if !owners
-            .iter()
-            .any(|owner| owner.object == object && owner.field == field)
-        {
-            owners.push(Owner {
-                object,
-                field: field.into(),
-            });
+        if !owners.contains(&owner) {
+            owners.push(owner);
         }
     }
 
     fn reference_owners(&self, cell: ReferenceId) -> Vec<Owner> {
-        self.property_references
-            .get(&cell)
-            .map_or_else(Vec::new, |owners| {
-                owners
-                    .iter()
-                    .filter(|owner| {
-                        self.property_reference_id(owner.object, &owner.field) == Some(cell)
-                    })
-                    .cloned()
-                    .collect()
-            })
+        self.property_references.get(&cell).map_or_else(Vec::new, |owners| {
+            owners.iter().filter(|owner| {
+                match owner {
+                    Owner::Object { object, field } => self.property_reference_id(*object, field) == Some(cell),
+                    Owner::Static { class, field } => matches!(
+                        self.classes.get(class).and_then(|class| class.statics.get(field)),
+                        Some(V::Reference(reference)) if *reference == cell
+                    ),
+                }
+            }).cloned().collect()
+        })
     }
 
     fn property_contract_name(&self, owner: &Owner) -> R<(String, String)> {
-        let class = self.object_class(&V::Object(owner.object))?;
-        let declaration = self
-            .reflected_property_owner(&class, &owner.field)
-            .map_or(class.as_str(), |decl| decl.declared.as_str());
-        let contract = self
-            .lazy_type(owner.object, &owner.field)
-            .ok_or("missing property contract")?;
-        Ok((format!("{declaration}::${}", owner.field), contract.into()))
+        match owner {
+            Owner::Object { object, field } => {
+                let class = self.object_class(&V::Object(*object))?;
+                let declaration = self.reflected_property_owner(&class, field)
+                    .map_or(class.as_str(), |decl| decl.declared.as_str());
+                let contract = self.lazy_type(*object, field).ok_or("missing property contract")?;
+                Ok((format!("{declaration}::${field}"), contract.into()))
+            }
+            Owner::Static { class, field } => {
+                let declaration = &self.classes.get(class).ok_or("static property owner")?.declared;
+                let contract = self.static_contract(class, field).ok_or("missing static contract")?;
+                Ok((format!("{declaration}::${field}"), contract.label()))
+            }
+        }
+    }
+
+    pub(super) fn incompatible_property_value<T>(&mut self, owner: &Owner, original: &V, reference: bool) -> R<T> {
+        let (name, contract) = self.property_contract_name(owner)?;
+        let kind = self.value_type(original)?;
+        let target = if reference { "reference held by property" } else { "property" };
+        self.native_exception("TypeError", format!("Cannot assign {kind} to {target} {name} of type {contract}"))
+    }
+
+    fn reference_conversion(&mut self, owner: &Owner, original: &V) -> R<Option<V>> {
+        match owner {
+            Owner::Object { object, field } => self.convert_field(*object, field, original.share()),
+            Owner::Static { class, field } => self.convert_static(class, field, original, false),
+        }
     }
 
     fn same_scalar(left: &V, right: &V) -> R<bool> {
@@ -100,16 +124,8 @@ impl Request {
         let owners = self.reference_owners(cell);
         let mut checked: Option<(V, &Owner)> = None;
         for owner in &owners {
-            let Some(value) = self.convert_field(owner.object, &owner.field, original.share())?
-            else {
-                let (name, contract) = self.property_contract_name(owner)?;
-                let kind = self.value_type(&original)?;
-                return self.native_exception(
-                    "TypeError",
-                    format!(
-                    "Cannot assign {kind} to reference held by property {name} of type {contract}"
-                ),
-                );
+            let Some(value) = self.reference_conversion(owner, &original)? else {
+                return self.incompatible_property_value(owner, &original, true);
             };
             if let Some((previous, first)) = &checked {
                 if !Self::same_scalar(previous, &value)? {
@@ -142,44 +158,48 @@ impl Request {
             .map_err(|_| "property alias source")?
             .share();
         let normalized = self.checked_field_value(object, field, original.share())?;
-        if !Self::same_scalar(&original, &normalized)? {
-            if let Some(previous) = self.reference_owners(cell).first() {
-                let first = self.property_contract_name(previous)?;
-                let owner = self.property_contract_name(&Owner {
-                    object,
-                    field: field.into(),
-                })?;
-                let actual = self.value_type(&original)?;
-                return self.native_exception("TypeError",format!(
-                    "Reference with value of type {actual} held by property {} of type {} is not compatible with property {} of type {}",
-                    first.0, first.1, owner.0, owner.1
-                ));
-            }
-        }
+        let owner = Owner::Object { object, field: field.into() };
+        let changed = self.check_typed_binding(cell, &owner, &original, &normalized)?;
         let name = bytes(field)?;
         self.heap
             .bind_property(object, &name, cell)
             .map_err(|_| "property alias")?;
         self.note_property_reference(object, field, cell);
-        if !Self::same_scalar(&original, &normalized)? {
-            self.heap
-                .assign_reference(cell, &normalized)
-                .map_err(|_| "property alias coercion")?;
+        if changed {
+            self.heap.assign_reference(cell, &normalized).map_err(|_| "property alias coercion")?;
         }
         Ok(())
     }
 
+    pub(super) fn check_typed_binding(&mut self, cell: ReferenceId, owner: &Owner, original: &V, normalized: &V) -> R<bool> {
+        if Self::same_scalar(original, normalized)? {
+            return Ok(false);
+        }
+        if let Some(previous) = self.reference_owners(cell).first() {
+            let previous = self.property_contract_name(previous)?;
+            let owner = self.property_contract_name(owner)?;
+            let actual = self.value_type(original)?;
+            return self.native_exception("TypeError", format!(
+                "Reference with value of type {actual} held by property {} of type {} is not compatible with property {} of type {}",
+                previous.0, previous.1, owner.0, owner.1,
+            ));
+        }
+        Ok(true)
+    }
+
     pub(super) fn prune_property_references(&mut self) {
         let heap = &self.heap;
+        let classes = &self.classes;
         self.property_references.retain(|cell, owners| {
-            owners.retain(|owner| {
-                heap.comparison_fields(owner.object)
-                    .is_ok_and(|(_, fields)| {
-                        fields.iter().any(|(name, value)| {
-                            name.as_bytes() == owner.field.as_bytes()
-                                && matches!(value,V::Reference(reference) if reference==cell)
-                        })
-                    })
+            owners.retain(|owner| match owner {
+                Owner::Object { object, field } => heap.comparison_fields(*object).is_ok_and(|(_, fields)| {
+                    fields.iter().any(|(name, value)| name.as_bytes() == field.as_bytes()
+                        && matches!(value, V::Reference(reference) if reference == cell))
+                }),
+                Owner::Static { class, field } => matches!(
+                    classes.get(class).and_then(|class| class.statics.get(field)),
+                    Some(V::Reference(reference)) if reference == cell
+                ),
             });
             !owners.is_empty()
         });
