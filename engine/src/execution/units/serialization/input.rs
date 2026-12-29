@@ -3,14 +3,20 @@
 use super::*;
 use crate::ini::Settings;
 
+struct Entry {
+    key: Key,
+    value: usize,
+    offset: usize,
+}
+
 enum Item<'a> {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Bytes(&'a [u8]),
-    Array(Vec<(Key, usize)>),
-    Object(&'a str, Vec<(Key, usize)>),
+    Array(Vec<Entry>),
+    Object(&'a str, Vec<Entry>),
     LegacyObject(&'a str, &'a [u8]),
     Enum(&'a str),
     Link { index: usize, alias: bool },
@@ -56,7 +62,7 @@ impl<'a> Parser<'a> {
         self.expect(tail)?;
         Some(bytes)
     }
-    fn pair_list(&mut self, depth: usize) -> Option<Vec<(Key, usize)>> {
+    fn pair_list(&mut self, depth: usize) -> Option<Vec<Entry>> {
         let len = self.number::<usize>(b':')?;
         self.expect(b"{")?;
         if len > 16384 || len > self.input.len().saturating_sub(self.at) / 4 {
@@ -71,7 +77,9 @@ impl<'a> Parser<'a> {
                 self.expect(b"s:")?;
                 Key::bytes(self.bytes(b"\";")?)
             };
-            pairs.push((key, self.item(depth + 1)?));
+            let offset = self.at;
+            let value = self.item(depth + 1)?;
+            pairs.push(Entry { key, value, offset });
         }
         self.expect(b"}")?;
         Some(pairs)
@@ -203,6 +211,7 @@ struct Decoder<'a> {
     built: Vec<Option<V>>,
     allowed: Allowed,
     callbacks: Vec<(ObjectId, String, Rc<Function>, Vec<V>)>,
+    error_offset: Option<usize>,
 }
 
 impl Decoder<'_> {
@@ -236,7 +245,7 @@ impl Decoder<'_> {
             ),
             Item::Array(pairs) => {
                 let mut out = request.array();
-                for (key, child) in pairs {
+                for Entry { key, value: child, .. } in pairs {
                     let value = self.value(request, child)?;
                     out.set(key, value).map_err(|_| "serialized array")?;
                 }
@@ -299,6 +308,7 @@ impl Decoder<'_> {
         content: &[u8],
     ) -> R<V> {
         if self.allowed.allows(class) {
+            request.validate_serialized_class(class)?;
             request.autoload(class)?;
             if request.is_a(class, "Serializable") && request.lookup_declared_type(class).is_some_and(|decl| decl.kind == "class" && !decl.is_abstract) {
                 if let Some(callback) = request.method(class, "unserialize") {
@@ -334,12 +344,10 @@ impl Decoder<'_> {
         request: &mut Request,
         slot: usize,
         class: &str,
-        pairs: Vec<(Key, usize)>,
+        pairs: Vec<Entry>,
     ) -> R<V> {
         if self.allowed.allows(class) {
-            if class.eq_ignore_ascii_case("SensitiveParameterValue") {
-                return request.native_exception("Exception", "Unserialization of 'SensitiveParameterValue' is not allowed".into());
-            }
+            request.validate_serialized_class(class)?;
             request.autoload(class)?;
         }
         let complete = self.allowed.allows(class)
@@ -368,7 +376,7 @@ impl Decoder<'_> {
             .then(|| request.method(class, "__unserialize"))
             .flatten();
         let mut arguments = request.array();
-        for (key, item) in pairs {
+        for Entry { key, value: item, offset } in pairs {
             let value = self.value(request, item)?;
             if hydrate.is_some() {
                 arguments
@@ -382,18 +390,19 @@ impl Decoder<'_> {
             } else {
                 raw
             };
-            let name =
-                ByteString::from_bytes(raw, OUTPUT_LIMIT).map_err(|_| "serialized property")?;
-            if let V::Reference(cell) = value {
-                request
-                    .heap
-                    .bind_property(id, &name, cell)
-                    .map_err(|_| "serialized property alias")?;
+            if complete {
+                let field = std::str::from_utf8(raw).map_err(|_| "serialized field name")?;
+                if let Err(error) = request.hydrate_property(id, class, field, value) {
+                    self.error_offset = Some(offset);
+                    return Err(error);
+                }
             } else {
-                request
-                    .heap
-                    .set_property(id, &name, &value)
-                    .map_err(|_| "serialized property")?;
+                let name = ByteString::from_bytes(raw, OUTPUT_LIMIT).map_err(|_| "serialized property")?;
+                if let V::Reference(cell) = value {
+                    request.heap.bind_property(id, &name, cell).map_err(|_| "serialized property alias")?;
+                } else {
+                    request.heap.set_property(id, &name, &value).map_err(|_| "serialized property")?;
+                }
             }
         }
         if let Some(callback) = hydrate {
@@ -409,6 +418,29 @@ impl Decoder<'_> {
 }
 
 impl Request {
+    fn validate_serialized_class(&mut self, class: &str) -> R<()> {
+        if let Some(class) = super::prohibited_serialized_class(class) {
+            return self.native_exception("Exception", format!("Unserialization of '{class}' is not allowed"));
+        }
+        Ok(())
+    }
+
+    fn hydrate_property(&mut self, object: ObjectId, class: &str, field: &str, value: V) -> R<()> {
+        if let Some(owner) = self.reflected_property_owner(class, field) {
+            if !owner.fields.contains_key(field) && owner.hooks.keys().any(|(name, _)| name == field) {
+                return Err(format!("Cannot unserialize value for virtual property {}::${field}", owner.declared));
+            }
+        } else if self.lookup_declared_type(class).is_some_and(|owner| owner.readonly_class) {
+            return self.raise_error(format!("Cannot create dynamic property {class}::${field}"));
+        }
+        if let V::Reference(cell) = value {
+            self.bind_tracked_property(object, field, cell)
+        } else {
+            let value = self.checked_field_value(object, field, value)?;
+            self.heap.set_property(object, &bytes(field)?, &value).map_err(|_| "serialized property".into())
+        }
+    }
+
     pub(in crate::execution::units) fn unserialize_value(
         &mut self,
         frame: &Frame,
@@ -463,6 +495,7 @@ impl Request {
             allowed,
             cells,
             callbacks: Vec::new(),
+            error_offset: None,
         };
         let result = match decoder.value(self, top) {
             Ok(value) => value,
@@ -473,7 +506,7 @@ impl Request {
                 {
                     0
                 } else {
-                    parser.at
+                    decoder.error_offset.unwrap_or(parser.at)
                 };
                 self.unserialize_warning(
                     frame,

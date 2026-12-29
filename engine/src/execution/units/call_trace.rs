@@ -164,6 +164,10 @@ impl CallTrace {
         (frame,self.line(site) as u32)
     }
 
+    pub(super) fn site_strict(&self) -> bool {
+        self.site.is_some_and(|site| self.sources[site.source].strict)
+    }
+
     pub(super) fn scope_strict(&self, context: &Context) -> bool {
         context
             .source

@@ -34,7 +34,7 @@ impl Request {
         field: &str,
         cell: ReferenceId,
     ) {
-        if self.lazy_type(object, field).is_none() {
+        if self.declared_field_contract(object, field).is_none() {
             return;
         }
         self.note_reference(cell, Owner::Object { object, field: field.into() });
@@ -69,13 +69,7 @@ impl Request {
 
     fn property_contract_name(&self, owner: &Owner) -> R<(String, String)> {
         match owner {
-            Owner::Object { object, field } => {
-                let class = self.object_class(&V::Object(*object))?;
-                let declaration = self.reflected_property_owner(&class, field)
-                    .map_or(class.as_str(), |decl| decl.declared.as_str());
-                let contract = self.lazy_type(*object, field).ok_or("missing property contract")?;
-                Ok((format!("{declaration}::${field}"), contract.into()))
-            }
+            Owner::Object { object, field } => self.field_contract_label(*object, field),
             Owner::Static { class, field } => {
                 let declaration = &self.classes.get(class).ok_or("static property owner")?.declared;
                 let contract = self.static_contract(class, field).ok_or("missing static contract")?;
@@ -94,7 +88,7 @@ impl Request {
     fn reference_conversion(&mut self, owner: &Owner, original: &V) -> R<Option<V>> {
         match owner {
             Owner::Object { object, field } => self.convert_field(*object, field, original.share()),
-            Owner::Static { class, field } => self.convert_static(class, field, original, false),
+            Owner::Static { class, field } => self.convert_static(class, field, original, self.call_trace.site_strict()),
         }
     }
 

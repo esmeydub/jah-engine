@@ -135,6 +135,7 @@ pub(super) fn lower<'a>(
             };
             for a in j + 1..end {
                 let t = ts[a];
+                *unit_dispatch |= matches!(t.k, Function | Fn);
                 *unit_dispatch |= t.k != Var(b"this") && token(&ts, a + 1) == Member
                     && token(&ts, a + 2) == Name(field);
                 if t.k == Var(b"this")

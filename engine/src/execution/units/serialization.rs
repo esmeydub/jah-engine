@@ -5,6 +5,14 @@ use crate::ReferenceId;
 mod input;
 mod legacy;
 
+const NON_SERIALIZABLE: &[&str] = &[
+    "Closure", "Generator", "WeakReference", "WeakMap", "Fiber", "SensitiveParameterValue",
+];
+
+fn prohibited_serialized_class(class: &str) -> Option<&'static str> {
+    NON_SERIALIZABLE.iter().copied().find(|name| class.eq_ignore_ascii_case(name))
+}
+
 struct Encoder {
     output: Vec<u8>,
     objects: Map<ObjectId, usize>,
@@ -98,10 +106,7 @@ impl Encoder {
             return self.number("r:", previous, b";");
         }
         let class = request.object_class(&V::Object(id))?;
-        if matches!(
-            class.as_str(),
-            "Closure" | "Generator" | "WeakReference" | "WeakMap" | "Fiber" | "SensitiveParameterValue"
-        ) || class.starts_with("class@anonymous")
+        if prohibited_serialized_class(&class).is_some() || class.starts_with("class@anonymous")
         {
             return request.native_exception(
                 "Exception",
@@ -226,7 +231,27 @@ impl Request {
         Ok(out)
     }
 
-    pub(super) fn serialize_value(&mut self, value: &V) -> R<V> {
+    pub(super) fn serialization_builtin(
+        &mut self, frame: &Frame, name: &str, args: &[V], line: Option<u32>,
+    ) -> R<V> {
+        let mut scope = Context::default();
+        scope.function = name.into();
+        let previous = self.call_trace.site;
+        self.call_trace.enter(&scope, None, args.iter().map(V::share).collect())?;
+        let result = if name == "serialize" {
+            match args.first() {
+                Some(value) => self.serialize_value(value),
+                None => self.native_exception("ArgumentCountError", "serialize() expects exactly 1 argument, 0 given".into()),
+            }
+        } else {
+            self.unserialize_value(frame, args, line)
+        };
+        self.call_trace.leave();
+        self.call_trace.site = previous;
+        result
+    }
+
+    fn serialize_value(&mut self, value: &V) -> R<V> {
         let mut encoder = Encoder {
             output: Vec::new(),
             objects: Map::new(),

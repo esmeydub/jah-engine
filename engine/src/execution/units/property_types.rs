@@ -2,90 +2,39 @@
 use super::*;
 
 impl Request {
+    pub(super) fn declared_field_contract(&self, id: ObjectId, field: &str) -> Option<(&call_types::Contract, &Context)> {
+        let class = self.objects.get(&id)?;
+        let owner = self.reflected_property_owner(class, field)?;
+        owner.field_contracts.get(field).map(|(contract, scope)| (contract, scope))
+    }
+
     pub(super) fn convert_field(&mut self, id: ObjectId, field: &str, value: V) -> R<Option<V>> {
-        let Some(contract) = self.lazy_type(id, field).map(str::to_owned) else {
-            return Ok(Some(value));
-        };
         if matches!(value, V::Undefined | V::Reference(_)) {
             return Ok(Some(value));
         }
-        let nullable = contract.starts_with('?');
-        let alternatives = contract
-            .trim_start_matches('?')
-            .split('|')
-            .collect::<Vec<_>>();
-        if nullable && matches!(value, V::Null) {
+        let Some((contract, scope)) = self.declared_field_contract(id, field) else {
             return Ok(Some(value));
-        }
-        for ty in &alternatives {
-            let exact = match (*ty, &value) {
-                ("mixed", _)
-                | ("null", V::Null)
-                | ("int", V::Int(_))
-                | ("float", V::Float(_))
-                | ("bool", V::Bool(_))
-                | ("true", V::Bool(true))
-                | ("false", V::Bool(false))
-                | ("string", V::Bytes(_))
-                | ("array", V::Array(_))
-                | ("object", V::Object(_))
-                | ("iterable", V::Array(_)) => true,
-                ("iterable", V::Object(object)) => {
-                    self.is_a(&self.object_class(&V::Object(*object))?, "Traversable")
-                }
-                (class, V::Object(object)) if self.known(class) => {
-                    self.is_a(&self.object_class(&V::Object(*object))?, class)
-                }
-                // Class aliases, intersections and DNF require the declaration
-                // scope, which only the linking compiler currently retains.
-                (class, _)
-                    if !matches!(
-                        class,
-                        "mixed"
-                            | "null"
-                            | "int"
-                            | "float"
-                            | "bool"
-                            | "true"
-                            | "false"
-                            | "string"
-                            | "array"
-                            | "object"
-                            | "iterable"
-                    ) && !self.known(class) =>
-                {
-                    return Ok(Some(value))
-                }
-                _ => false,
-            };
-            if exact {
-                return Ok(Some(value));
-            }
-        }
-        if let Some(converted) = self.convert_field_scalar(&alternatives, &value)? {
-            return Ok(Some(converted));
-        }
-        Ok(None)
+        };
+        let (contract, scope) = (contract.clone(), scope.clone());
+        self.coerce_call_value(&scope, &contract, &value, self.call_trace.site_strict())
+    }
+
+    pub(super) fn field_contract_label(&self, object: ObjectId, field: &str) -> R<(String, String)> {
+        let class = self.object_class(&V::Object(object))?;
+        let owner = self.reflected_property_owner(&class, field).ok_or("property owner")?;
+        let (contract, scope) = self.declared_field_contract(object, field).ok_or("property contract")?;
+        let name = format!("{}::${field}", owner.declared);
+        let contract = super::reflection_types::ReflectedType::for_contract(contract, scope).render();
+        Ok((name, contract))
     }
 
     pub(super) fn checked_field_value(&mut self, id: ObjectId, field: &str, value: V) -> R<V> {
         if let Some(converted) = self.convert_field(id, field, value.share())? {
             return Ok(converted);
         }
-        let contract = self.lazy_type(id, field).ok_or("property type")?.to_owned();
-        let class = self.object_class(&V::Object(id))?;
-        let kind = match &value {
-            V::Object(object) => self.object_class(&V::Object(*object))?,
-            V::Int(_) => "int".into(),
-            V::Float(_) => "float".into(),
-            V::Bool(_) => "bool".into(),
-            V::Null => "null".into(),
-            other => other.kind().into(),
-        };
-        self.native_exception(
-            "TypeError",
-            format!("Cannot assign {kind} to property {class}::${field} of type {contract}"),
-        )
+        let (name, contract) = self.field_contract_label(id, field)?;
+        let kind = self.value_type(&value)?;
+        self.native_exception("TypeError", format!("Cannot assign {kind} to property {name} of type {contract}"))
     }
 
     pub(super) fn convert_field_scalar(&mut self, allowed: &[&str], value: &V) -> R<Option<V>> {

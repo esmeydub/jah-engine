@@ -18,6 +18,7 @@ mod array_object;
 mod object_iterator;
 mod object_walk;
 mod value_export;
+mod coalesce_locations;
 mod array_sort;
 mod multisort;
 mod array_predicates;
@@ -95,9 +96,11 @@ mod reflection_attributes;
 mod property_metadata;
 mod parent_hooks;
 mod property_hooks;
+mod hook_visibility;
 mod hook_variance;
 mod promoted_properties;
 mod property_types;
+mod field_defaults;
 mod property_references;
 mod property_access;
 mod property_iteration;
@@ -367,6 +370,7 @@ struct Class {
     property_order: Vec<String>,
     field_types: Map<String, String>,
     field_contracts: Map<String, (call_types::Contract, Context)>,
+    field_defaults: Map<String, field_defaults::FieldDefault>,
     no_field_default: HashSet<String>,
     static_order: Vec<String>,
     static_contracts: Map<String, static_links::StaticContract>,
@@ -494,6 +498,7 @@ struct Request {
     globals: symbols::Symbols,
     constants: Registry,
     resolving_constants: Vec<(String, String)>,
+    resolving_field_defaults: Vec<(String, String)>,
     aliases: Map<String, String>,
     classes: Map<String, Class>,
     declared_types: Vec<(String, String)>,
@@ -690,6 +695,7 @@ fn execute_request(
         globals: symbols::Symbols::default(),
         constants: Registry::new(),
         resolving_constants: Vec::new(),
+        resolving_field_defaults: Vec::new(),
         aliases: Map::new(),
         classes: Map::new(),
         declared_types: Vec::new(),
@@ -827,9 +833,9 @@ impl Request {
     fn visible(&self, id: ObjectId, key: &str, f: &Frame) -> bool {
         use super::var_dump::RuntimeNames;
         let table = Names(&self.objects, &self.classes, &self.object_maps, &self.lazy_objects, &self.array_objects, &self.streams);
-        let Some((owner, visibility)) = table.field_owner(id, key.as_bytes()) else {
-            return true;
-        };
+        let visibility = self.hooked_field_visibility(f, id, key)
+            .or_else(|| table.field_owner(id, key.as_bytes()));
+        let Some((owner, visibility)) = visibility else { return true };
         let caller = &f.ctx.class;
         match visibility {
             "private" => owner.eq_ignore_ascii_case(caller),

@@ -326,7 +326,15 @@ impl Request {
                     c.set_visibility.extend(base.set_visibility.clone());
                     c.property_order.extend(base.property_order.iter().cloned());
                     c.field_types.extend(base.field_types.clone());
-                    c.field_contracts.extend(base.field_contracts.clone());
+                    c.field_contracts.extend(base.field_contracts.iter().map(|(name, (contract, scope))| {
+                        let mut scope = scope.clone();
+                        scope.class = env.ctx.class.clone();
+                        scope.called = env.ctx.called.clone();
+                        (name.clone(), (contract.clone(), scope))
+                    }));
+                    c.field_defaults.extend(base.field_defaults.iter().map(|(name, value)| {
+                        (name.clone(), value.rebind(&env.ctx))
+                    }));
                     c.no_field_default.extend(base.no_field_default.iter().cloned());
                     for k in &base.field_order {
                         let v = &base.fields[k];
@@ -346,6 +354,10 @@ impl Request {
                     let n = member.len();
                     let eq = seek(member, "=").unwrap_or(n);
                     let name = at(member, eq.checked_sub(1).ok_or("field")?)?.s();
+                    let typed_field = eq.checked_sub(1).and_then(|position|
+                        call_types::Contract::read(&member[..position], false)).is_some();
+                    let field_default = eq < n && typed_field && name.starts_with('$') && seek(head, "static").is_err()
+                        && super::field_defaults::needs_link(&member[eq + 1..]);
                     let value = match seek(head, "const") {
                         Ok(index) if index + 2 < head.len() => {
                             if eq == n { return Err("missing typed class constant initializer".into()); }
@@ -353,6 +365,7 @@ impl Request {
                                 &mut env, &mut c, name, &head[index + 1..head.len() - 1], &member[eq + 1..]
                             )?
                         }
+                        _ if field_default => V::Undefined,
                         _ if eq < n => self.eval(&mut env, &member[eq + 1..])?,
                         _ => V::Null,
                     };
@@ -391,6 +404,9 @@ impl Request {
                         }
                         if seek(head, "static").is_err() {
                             super::declarations::record_field_type(&mut c, &env.ctx, head, k, eq < n);
+                            if field_default {
+                                c.field_defaults.insert(k.into(), super::field_defaults::FieldDefault::new(&env.ctx, &member[eq + 1..]));
+                            }
                         }
                         if a[member_end].s() == "{"
                             && !self.declare_hooks(&mut c, &env.ctx, k, a[member_end].body(), eq < n)?
@@ -583,6 +599,7 @@ impl Request {
         }
     }
     pub(super) fn init_fields(&mut self, obj: ObjectId, name: &str) -> R<()> {
+        self.initialize_field_defaults(name)?;
         let mut chain = vec![];
         let mut id = name.to_ascii_lowercase();
         while let Some(c) = self.classes.get(&id) {

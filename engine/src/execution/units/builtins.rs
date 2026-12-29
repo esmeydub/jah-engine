@@ -462,6 +462,7 @@ impl Request {
                         "get_class_vars(): Argument #1 ($class) must be a valid class name, {name} given"
                     ));
                 }
+                self.initialize_field_defaults(&id)?;
                 let mut hierarchy = Vec::new();
                 let mut owner = id;
                 loop {
@@ -1671,11 +1672,10 @@ impl Request {
                     self.debug_frames(flags, limit)
                 }
             }
-            "serialize" => self.serialize_value(get(0)?),
+            "serialize" | "unserialize" => self.serialization_builtin(f, name, &args, line),
             "json_encode" => self.json_encode(&args),
             "json_decode" => self.json_decode(f, &args, line),
             "json_last_error" | "json_last_error_msg" => self.json_last_error(name.ends_with("_msg")),
-            "unserialize" => self.unserialize_value(f, &args, line),
             "get_object_vars" | "get_mangled_object_vars" => {
                 let V::Object(id) = get(0)? else { return Err("expected object".into()); };
                 if name == "get_mangled_object_vars" {

@@ -23,12 +23,12 @@ fn global(n: &str) -> bool {
     )
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Access {
+pub(super) enum Access {
     Read,
     Isset,
     Coalesce,
 }
-enum Place {
+pub(super) enum Place {
     Var(String),
     Static(String, String),
     Property(ObjectId, String),
@@ -61,7 +61,17 @@ impl Request {
         if f.ctx.property == k && matches!(f.vars.get("$this"),Some(V::Object(id)) if *id==o) {
             return Ok(None);
         }
-        let mut name = self.objects.get(&o).ok_or("accessor class")?;
+        let class = self.objects.get(&o).ok_or("accessor class")?;
+        let mut name = class.as_str();
+        if let Some(lexical) = self.lexical_private_hook_owner(f, o, k) {
+            let hook = lexical.hooks.get(&(k.to_owned(), write)).cloned();
+            if hook.is_some() || lexical.fields.contains_key(k) {
+                return Ok(hook);
+            }
+            let mode = if write { "read-only" } else { "write-only" };
+            let owner = &lexical.declared;
+            return self.raise_error(format!("Property {owner}::${k} is {mode}"));
+        }
         let mut virtual_field = None;
         while let Some(c) = self.classes.get(&name.to_ascii_lowercase()) {
             if let Some(a) = c.hooks.get(&(k.to_string(), write)) {
@@ -152,7 +162,7 @@ impl Request {
             None => Ok(returned.unwrap_or(V::Null)),
         }
     }
-    fn property(&mut self, f: &Frame, o: ObjectId, k: &str, access: Access, last: bool) -> R<V> {
+    pub(super) fn property(&mut self, f: &Frame, o: ObjectId, k: &str, access: Access, last: bool) -> R<V> {
         if self.pending_lazy(o) && !self.has_backed_field(o, k) {
             if let Some(accessor) = self.accessor(f, o, k, false)? {
                 return self.run_accessor(o, &accessor, None);
@@ -379,7 +389,7 @@ impl Request {
     pub(super) fn read_variable(&mut self, f: &Frame, name: &str) -> R<V> {
         self.read_variable_mode(f, name, Access::Read)
     }
-    fn read_variable_mode(&mut self, f: &Frame, name: &str, access: Access) -> R<V> {
+    pub(super) fn read_variable_mode(&mut self, f: &Frame, name: &str, access: Access) -> R<V> {
         let vars = if global(name) { &self.globals } else { &f.vars };
         if let Some(value) = vars.get(name) {
             let value = self.heap.dereference(value).map_err(|_| "variable reference")?;
@@ -441,17 +451,17 @@ impl Request {
         }
         Err(format!("unknown static {class}::{key}"))
     }
-    fn static_class(&mut self, receiver: &V) -> R<String> {
+    pub(super) fn static_class(&mut self, receiver: &V) -> R<String> {
         if matches!(receiver, V::Bytes(_) | V::Object(_)) && self.resource(receiver).is_none() {
             return self.object_class(receiver);
         }
         self.raise_error("Class name must be a valid object or a string".into())
     }
-    fn static_field_name(&mut self, frame: &mut Frame, field: &T) -> R<String> {
+    pub(super) fn static_field_name(&mut self, frame: &mut Frame, field: &T) -> R<String> {
         let name = self.variable_name(frame, field, false)?;
         name.strip_prefix('$').map(str::to_owned).ok_or("static field".into())
     }
-    fn target(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+    pub(super) fn target(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
         if s(t, 0).starts_with('$') || s(t, 0) == "(" || seek(t, "::").is_ok() {
             self.eval(f, t)
         } else {
@@ -468,7 +478,7 @@ impl Request {
             text(&f.ctx.resolve(&name))
         }
     }
-    fn field_name(&mut self, f: &mut Frame, x: &T) -> R<String> {
+    pub(super) fn field_name(&mut self, f: &mut Frame, x: &T) -> R<String> {
         if x.s() == "{" {
             string(&self.eval(f, x.body())?)
         } else if variable_names::indirect(x.s()) {
@@ -622,6 +632,10 @@ impl Request {
         } else {
             v
         };
+        self.store_place(f, p, value)
+    }
+
+    pub(super) fn store_place(&mut self, f: &mut Frame, p: Place, value: V) -> R<()> {
         match p {
             Place::Var(k) => {
                 let dst = if global(&k) {
@@ -648,7 +662,7 @@ impl Request {
     pub(super) fn interpolation_offset(&mut self, frame: &Frame, value: &V, key: &V) -> R<V> {
         self.read_offset(frame, value, key, Access::Read)
     }
-    fn read_offset(&mut self, frame: &Frame, value: &V, original_key: &V, access: Access) -> R<V> {
+    pub(super) fn read_offset(&mut self, frame: &Frame, value: &V, original_key: &V, access: Access) -> R<V> {
         if matches!(value, V::Array(_) | V::Bytes(_)) && matches!(original_key, V::Array(_) | V::Object(_))
             && !(matches!(value,V::Array(_)) && self.resource(original_key).is_some()) {
             if access != Access::Read {
@@ -1052,9 +1066,10 @@ impl Request {
                     captures.insert(k.clone(), v.share());
                 }
             }
-            let mut ctx=f.ctx.clone();
-            ctx.returns_ref=false;
-            ctx.declaration_line=t.iter().find(|token|token.s()=="fn").and_then(T::source_line);
+            let mut ctx = f.ctx.clone();
+            let arrow = attribute_end + usize::from(callable_static);
+            ctx.returns_ref = s(t, arrow + 1) == "&";
+            ctx.declaration_line = t.get(arrow).and_then(|token| self.call_trace.line_at(&f.ctx, token.pos));
             ctx.closure_container = super::closure_debug::lexical_owner(&f.ctx);
             ctx.function = qualify(&ctx.ns, "{closure}");
             ctx.method = ctx.function.clone();
@@ -1172,7 +1187,9 @@ impl Request {
                     if self.accessor(f, id, &key, true)?.is_some() {
                         return self.raise_error("Cannot assign by reference to overloaded object".into());
                     }
-                    let V::Reference(cell)=self.bind_argument(f,&b[1..])? else{return Err("reference source".into())};
+                    let V::Reference(cell) = self.bind_reference_source(f, &b[1..], true)? else {
+                        return Err("reference source".into());
+                    };
                     self.bind_tracked_property(id,&key,cell)?;
                     return Ok(self.heap.dereference(&V::Reference(cell)).map_err(|_|"reference read")?.share());
                 }
@@ -1194,6 +1211,11 @@ impl Request {
                 }
                 self.assign(f, a, value.share())?;
                 return Ok(value);
+            }
+            if op == "??=" {
+                if let Some(value) = self.coalesce_location(f, a, b)? {
+                    return Ok(value);
+                }
             }
             let left = if matches!(op, "??" | "??=") {
                 self.access(f, a, Access::Coalesce)?
