@@ -737,9 +737,15 @@ impl Request {
             };
             let field = self.field_name(frame, &target[target.len()-1])?;
             let id = self.lazy_property_access(id, &field)?;
-            if !self.visible(id,&field,frame) {
+            let class = self.object_class(&V::Object(id))?;
+            self.check_readonly_indirection(id, &field)?;
+            if self.is_a(&class, "UnitEnum") {
+                return self.raise_error(format!("Cannot indirectly modify readonly property {class}::${field}"));
+            }
+            if !self.visible(id, &field, frame) {
                 return Err("list reference property access".into());
             }
+            self.check_field_write(frame, &class, id, &field, false)?;
             if self.accessor(frame,id,&field,false)?.is_some() || self.accessor(frame,id,&field,true)?.is_some() {
                 return self.raise_error("Cannot assign by reference to overloaded object".into());
             }
@@ -801,8 +807,7 @@ impl Request {
             if self.heap.property(id, name.as_bytes()).is_ok_and(|v| matches!(v, Some(V::Undefined)))
                 && self.lazy_type(id, &name).is_some_and(|kind| !kind.starts_with('?') && !kind.split('|').any(|kind| kind == "null" || kind == "mixed"))
             {
-                let display = class.split_once("\\0").map_or(class.as_str(), |(name, _)| name);
-                let display = anonymous_classes::display(&display).unwrap_or(&display);
+                let display = anonymous_classes::display(&class).unwrap_or(&class);
                 return self.raise_error(format!("Cannot access uninitialized non-nullable property {display}::${name} by reference"));
             }
             if !self.visible(id, &name, f) {
@@ -1031,14 +1036,6 @@ impl Request {
             let next = self.update_number(f, &v, first == "++")?;
             self.assign(f, &t[1..], next.share())?;
             return Ok(next);
-        }
-        if let Some((last, place)) = t.split_last() {
-            if matches!(last.s(), "++" | "--") && place.iter().all(|x| rank(x.s()) == 99) {
-                let v = self.eval(f, place)?;
-                let next = self.update_number(f, &v, last.s() == "++")?;
-                self.assign(f, place, next)?;
-                return Ok(v);
-            }
         }
         if matches!(
             first,
@@ -1301,6 +1298,14 @@ impl Request {
                 cast if cast.starts_with('(') => self.cast_value(f,&cast[1..cast.len()-1],v),
                 _ => Ok(v),
             };
+        }
+        if let Some((last, place)) = t.split_last() {
+            if matches!(last.s(), "++" | "--") && place.iter().all(|x| rank(x.s()) == 99) {
+                let v = self.eval(f, place)?;
+                let next = self.update_number(f, &v, last.s() == "++")?;
+                self.assign(f, place, next)?;
+                return Ok(v);
+            }
         }
         if t.len() == 6 && first.eq_ignore_ascii_case("parent") && s(t, 1) == "::"
             && s(t, 2).starts_with('$') && s(t, 3) == "::" && s(t, 5) == "("
@@ -1901,6 +1906,9 @@ impl Request {
                 }
             } else {
                 match short {
+                    "__COMPILER_HALT_OFFSET__" if name.trim_start_matches('\\') == "__COMPILER_HALT_OFFSET__" => {
+                        self.halt_constant(f)?
+                    }
                     "LC_CTYPE" => V::Int(0),
                     "LC_NUMERIC" => V::Int(1),
                     "LC_TIME" => V::Int(2),

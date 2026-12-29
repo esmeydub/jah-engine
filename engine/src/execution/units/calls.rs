@@ -816,11 +816,14 @@ impl Request {
             }
             self.init_array_object(obj, &[])?;
         }
-        if self.is_a(name, "Throwable") {
-            self.throwable_init(obj, name, &args)?;
+        let throwable = self.is_a(name, "Throwable");
+        if throwable {
+            self.call_trace.note(obj);
         }
         if let Some(fun) = self.method(name, "__construct") {
             self.call_bound(fun, name, Some(obj), call_arguments::Arguments { values: args, named }, false)?;
+        } else if throwable {
+            self.throwable_init(obj, name, call_arguments::Arguments { values: args, named })?;
         } else if self.is_a(name, "DateTimeZone") {
             self.zone_call(obj, "__construct", &args)?;
         } else if self.is_a(name, "DateTimeInterface") {
@@ -1007,12 +1010,20 @@ impl Request {
             fallback = self.object_class(target)?;
             &fallback
         };
-        if name.eq_ignore_ascii_case("__construct") && self.is_a(&class, "Throwable") {
-            if let Some(V::Object(id)) = caller.vars.get("$this") {
-                if self.is_a(&caller.ctx.class, &class) && self.method(&class, name).is_none() {
-                    self.throwable_init(*id, &class, &args)?;
-                    return Ok(V::Null);
-                }
+        if name.eq_ignore_ascii_case("__construct") && self.is_a(&class, "Throwable")
+            && self.method(&class, name).is_none()
+        {
+            let object = match target {
+                V::Object(id) => Some(*id),
+                _ => match caller.vars.get("$this") {
+                    Some(V::Object(id)) if self.is_a(&caller.ctx.class, &class) => Some(*id),
+                    _ => None,
+                },
+            };
+            if let Some(id) = object {
+                let actual = self.object_class(&V::Object(id))?;
+                self.throwable_init(id, &actual, call_arguments::Arguments { values: args, named })?;
+                return Ok(V::Null);
             }
         }
         if class.eq_ignore_ascii_case("Fiber") && !self.classes.contains_key("fiber") {

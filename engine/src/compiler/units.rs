@@ -273,6 +273,7 @@ pub(crate) struct Prepared {
     pub comments: DocComments,
     pub block_ends: Rc<[(u32, u32)]>,
     pub anonymous_classes: Rc<[u32]>,
+    pub halt_offset: Option<u32>,
 }
 
 // Every lookup follows a fresh budgeted read. No paths, scopes, return
@@ -335,8 +336,20 @@ pub(crate) fn scan_prepared(source: &[u8]) -> Result<Prepared, String> {
 
 fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String> {
     let mut comments = Vec::new();
-    let (tokens, docs) = lex_units::<true>(source, true, true, &mut comments)
+    let (mut tokens, docs) = lex_units::<true>(source, true, true, &mut comments)
         .map_err(|e| format!("byte {} {}", e.offset, e.message))?;
+    let halt_offset = tokens.len().checked_sub(5).and_then(|position| {
+        let tail = &tokens[position..];
+        if matches!(tail[0].k, K::Name(word) if word.eq_ignore_ascii_case(b"__halt_compiler"))
+            && matches!((tail[1].k, tail[2].k, tail[3].k, tail[4].k), (K::Lp, K::Rp, K::Semi, K::Eof))
+        {
+            let offset = tail[4].pos as u32;
+            tokens.drain(position..position + 4);
+            Some(offset)
+        } else {
+            None
+        }
+    });
     let comments = comments.into_iter().filter_map(|(index, start, end)|
         tokens.get(index).map(|token| (token.pos as u32, Rc::from(&source[start..end])))
     ).collect();
@@ -549,6 +562,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
         comments,
         block_ends: block_ends.into(),
         anonymous_classes: anonymous_classes.into(),
+        halt_offset,
     })
 }
 pub(crate) fn decode(s: &str, double: bool) -> Result<String, String> {

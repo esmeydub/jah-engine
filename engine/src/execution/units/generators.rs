@@ -262,13 +262,8 @@ impl Request {
         } else {
             dest
         };
-        if s(value, 0) == "&"
-            && value.len() == 2
-            && s(value, 1).starts_with('$')
-            && matches!(val, V::Reference(_))
-        {
-            let V::Reference(cell) = val else { return Err("foreach value reference".into()) };
-            return self.assign_list_reference(f, &value[1..], cell);
+        if let ("&", V::Reference(reference)) = (s(value, 0), &val) {
+            return self.assign_list_reference(f, &value[1..], *reference);
         }
         if destructuring::pattern(value).is_some() && destructuring::references(value) {
             return self.destructure(f, value, &mut val.share(), 0);

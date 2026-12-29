@@ -18,6 +18,7 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
                 b"die",
                 b"goto",
                 b"eval",
+                b"__halt_compiler",
             ]
             .iter()
             .any(|m| name.eq_ignore_ascii_case(m))

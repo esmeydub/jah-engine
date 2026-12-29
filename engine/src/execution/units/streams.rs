@@ -211,6 +211,54 @@ impl Request {
                 Ok(V::Array(a))
             }
             "ftell" => Ok(V::Int(file.position() as i64)),
+            "fseek" => {
+                let offset = int(1)?;
+                let origin = if args.len() > 2 { int(2)? } else { 0 };
+                let base = match origin {
+                    0 => 0,
+                    1 => i128::from(file.position()),
+                    2 => file.get_ref().len() as i128,
+                    _ => return Ok(V::Int(-1)),
+                };
+                let position = base + i128::from(offset);
+                if !(0..=OUTPUT_LIMIT as i128).contains(&position) {
+                    return Ok(V::Int(-1));
+                }
+                file.set_position(position as u64);
+                *eof = false;
+                Ok(V::Int(0))
+            }
+            "fgetc" | "fgets" => {
+                let limit = if name == "fgetc" {
+                    1
+                } else if args.len() < 2 || matches!(args[1], V::Null) {
+                    OUTPUT_LIMIT
+                } else {
+                    let length = int(1)?;
+                    if length < 1 {
+                        return self.native_exception("ValueError",
+                            "fgets(): Argument #2 ($length) must be greater than 0".into());
+                    }
+                    usize::try_from(length - 1).unwrap_or(OUTPUT_LIMIT).min(OUTPUT_LIMIT)
+                };
+                let start = file.position() as usize;
+                let available = file.get_ref().get(start..).unwrap_or(&[]);
+                let input = &available[..available.len().min(limit)];
+                let length = if name == "fgets" {
+                    input.iter().position(|byte| *byte == b'\n').map_or(input.len(), |end| end + 1)
+                } else {
+                    input.len()
+                };
+                let hit_end = length < limit && length == available.len()
+                    && input.last() != Some(&b'\n');
+                *eof |= hit_end;
+                if length == 0 {
+                    return Ok(V::Bool(false));
+                }
+                let result = ByteString::from_bytes(&input[..length], OUTPUT_LIMIT).map_err(|_| "stream bytes")?;
+                file.set_position((start + length) as u64);
+                Ok(V::Bytes(result))
+            }
             "fwrite" => {
                 let V::Bytes(data) = get(1)? else {
                     return Err("stream data".into());

@@ -49,6 +49,7 @@ struct Source {
     block_ends: Rc<[(u32, u32)]>,
     anonymous_classes: Rc<[u32]>,
     first_anonymous: usize,
+    halt_offset: Option<u32>,
 }
 
 #[derive(Default)]
@@ -77,6 +78,7 @@ impl CallTrace {
             block_ends: Default::default(),
             anonymous_classes: Default::default(),
             first_anonymous: 0,
+            halt_offset: None,
         });
         source
     }
@@ -87,6 +89,7 @@ impl CallTrace {
         origin.block_ends = unit.block_ends.clone();
         origin.anonymous_classes = unit.anonymous_classes.clone();
         origin.first_anonymous = self.next_anonymous;
+        origin.halt_offset = unit.halt_offset;
         self.next_anonymous += origin.anonymous_classes.len();
     }
 
@@ -679,5 +682,18 @@ impl Request {
         }
         self.exit_status = Some(255);
         Ok(true)
+    }
+}
+
+
+impl Request {
+    pub(super) fn halt_constant(&mut self, frame: &Frame) -> R<V> {
+        let offset = frame.ctx.source
+            .and_then(|source| self.call_trace.sources.get(source))
+            .and_then(|source| source.halt_offset);
+        match offset {
+            Some(offset) => Ok(V::Int(i64::from(offset))),
+            None => self.raise_error("Undefined constant \"__COMPILER_HALT_OFFSET__\"".into()),
+        }
     }
 }

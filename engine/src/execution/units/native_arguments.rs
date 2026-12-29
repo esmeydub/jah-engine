@@ -21,6 +21,7 @@ enum Signature {
 fn signature(name: &str) -> Option<Signature> {
     Some(match name {
         "array_slice" => Signature::Fixed(&[("array", Required), ("offset", Required), ("length", Null), ("preserve_keys", Bool(false))]),
+        "array_unique" => Signature::Fixed(&[("array", Required), ("flags", Int(2))]),
         "array_keys" => Signature::Fixed(&[("array", Required), ("filter_value", Explicit), ("strict", Bool(false))]),
         "str_pad" => Signature::Fixed(&[("string", Required), ("length", Required), ("pad_string", Text(" ")), ("pad_type", Int(1))]),
         "strlen" => Signature::Fixed(&[("string", Required)]),

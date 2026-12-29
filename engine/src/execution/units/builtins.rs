@@ -1395,7 +1395,7 @@ impl Request {
                 Ok(V::Bool(true))
             }
             "get_resource_type" | "get_resource_id" | "is_resource" | "stream_isatty"
-            | "fopen" | "fclose" | "feof" | "fstat" | "rewind" | "ftell"
+            | "fopen" | "fclose" | "feof" | "fstat" | "rewind" | "ftell" | "fseek" | "fgets" | "fgetc"
             | "fwrite" | "fread" | "stream_get_contents" | "stream_get_meta_data" =>
                 self.stream_operation(f, name, &args),
             "gettype" | "get_debug_type" => {
@@ -1569,6 +1569,10 @@ impl Request {
                 Err(_) => Ok(V::Bool(false)),
             },
             "define" if args.len() == 2 || (args.len() == 3 && !yes(get(2)?)?) => {
+                if matches!(get(0)?, V::Bytes(name) if name.as_bytes() == b"__COMPILER_HALT_OFFSET__") {
+                    self.unit_warning(f, line, "Constant __COMPILER_HALT_OFFSET__ already defined")?;
+                    return Ok(V::Bool(false));
+                }
                 let name = self
                     .constants
                     .argument_name(get(0)?, DEFAULT_LIMITS)
@@ -1599,6 +1603,7 @@ impl Request {
                 }
                 Ok(V::Bool(true))
             }
+            "constant" if strarg(0)? == "__COMPILER_HALT_OFFSET__" => self.halt_constant(f),
             "constant" if self.declared.contains_key(&strarg(0)?) => {
                 Ok(lookup(&self.declared, &strarg(0)?))
             }
@@ -1790,16 +1795,7 @@ impl Request {
                 }
                 Ok(V::Array(out))
             }
-            "array_unique" if args.len() == 1 => {
-                let mut seen = HashSet::new();
-                let mut out = self.array();
-                for (k, v) in values(get(0)?)? {
-                    if seen.insert(string(&v)?) {
-                        out.set(key(&k)?, v).map_err(|_| "array_unique")?;
-                    }
-                }
-                Ok(V::Array(out))
-            }
+            "array_unique" if (1..=2).contains(&args.len()) => self.unique_array(f, get(0)?, args.get(1)),
             "in_array" => Ok(V::Bool(
                 values(get(1)?)?.iter().any(|(_, v)| same(v, &args[0])),
             )),

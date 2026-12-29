@@ -25,6 +25,7 @@ mod string_natives;
 mod value_export;
 mod coalesce_locations;
 mod array_sort;
+mod array_unique;
 mod multisort;
 mod array_predicates;
 mod arithmetic;
