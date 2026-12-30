@@ -17,6 +17,8 @@ bash tools/verify-r105.sh --rust-tests
 
 Both commands use a temporary build directory, verify the engine manifest before and after the build, and check exit status, stdout and stderr for each CLI example in both array modes. The second command also runs the public Rust suite in Release. The executable SHA-256 identifies that particular build. It can vary with the toolchain and build environment.
 
+In a separate run with Rust and Cargo 1.99.0, the original public commit and the corrected checkout each passed the six CLI checks. The corrected checkout also passed 2,765 public Rust tests in Release. With `transformer-lab` enabled in a laboratory copy, 2,781 Rust tests passed in Release.
+
 The independent review covered the CLI. The 3,446 of 4,920 PHPT passes, 2,781 Rust tests, 72 framework checks and CLI performance comparisons are results from the maintainer's laboratory. [R105 laboratory report](r105-php-compatibility.md#english)
 
 ## Español
@@ -33,5 +35,7 @@ bash tools/verify-r105.sh --rust-tests
 ```
 
 Ambos comandos usan un directorio temporal, verifican el manifiesto del motor antes y después de compilar y comprueban el estado de salida, stdout y stderr de cada ejemplo de CLI en ambos modos de arrays. El segundo comando también ejecuta la suite pública de Rust en Release. El SHA-256 del ejecutable identifica esa compilación concreta. Puede variar con la cadena de herramientas y el entorno.
+
+En una ejecución aparte con Rust y Cargo 1.99.0, el commit público original y la copia corregida superaron las seis comprobaciones de CLI. La copia corregida también superó 2.765 pruebas públicas de Rust en Release. Con `transformer-lab` habilitado en una copia de laboratorio, pasaron 2.781 pruebas de Rust en Release.
 
 La revisión independiente abarcó la CLI. Los 3.446 de 4.920 PHPT aprobados, las 2.781 pruebas de Rust, las 72 comprobaciones de frameworks y las comparaciones de rendimiento de la CLI son resultados del laboratorio del mantenedor. [Informe de laboratorio de R105](r105-php-compatibility.md#español)
