@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 /// Four tokens. Each contains a count bucket and a fraction in sixteenths.
 /// No site, identifier, payload, pointer or exact counter crosses the boundary.
-pub use super::optimization::Outcome;
-pub use crate::transformer::Signals;
+pub use super::optimization::{Outcome, Signals};
 
 #[derive(Default)]
 pub struct Measurement {

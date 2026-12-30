@@ -1,10 +1,13 @@
 use super::*;
+#[cfg(feature = "transformer-lab")]
 use crate::transformer::{self, Advice};
 
+#[cfg(feature = "transformer-lab")]
 fn teacher(input: Signals) -> bool {
     transformer::observe(input) == Advice::ReplacementPressure
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn closed_catalog() {
     for kind in [
@@ -25,6 +28,7 @@ fn independent_raw_floor() {
     assert!(validate(true, 32, 128).is_some());
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn disabled_never_samples() {
     let mut p = Policy::default();
@@ -33,6 +37,7 @@ fn disabled_never_samples() {
     assert_eq!(p.outcome, Outcome::Idle);
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn decline_is_bounded() {
     let mut p = Policy::new(true);
@@ -53,6 +58,7 @@ fn decline_is_bounded() {
     assert!(!p.active());
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn expiry_is_final() {
     let mut p = Policy::new(true);
@@ -68,6 +74,7 @@ fn expiry_is_final() {
     assert_eq!(p.outcome, Outcome::Approved);
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn cannot_force_plan_with_forged_share() {
     let mut p = Policy::new(true);
@@ -75,6 +82,7 @@ fn cannot_force_plan_with_forged_share() {
     assert!(!p.active());
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn independent_sites_do_not_pool_evidence() {
     let mut p = Policy::new(true);
@@ -90,6 +98,7 @@ fn independent_sites_do_not_pool_evidence() {
     assert!(!p.matches(2, "other"));
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn low_yield_retires_plan() {
     let mut p = Policy::new(true);
@@ -109,6 +118,7 @@ fn low_yield_retires_plan() {
     assert!(!p.active());
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn useful_plan_survives_window() {
     let mut p = Policy::new(true);
@@ -122,6 +132,7 @@ fn useful_plan_survives_window() {
     assert_eq!(p.outcome, Outcome::Reused);
 }
 
+#[cfg(feature = "transformer-lab")]
 #[test]
 fn candidate_capacity_is_bounded() {
     let mut p = Policy::new(true);

@@ -1,5 +1,5 @@
 //! Request-local Predictor policy over a static, validated decision table.
-type Signals = [[u8; 2]; 4];
+pub type Signals = [[u8; 2]; 4];
 mod learned;
 pub(super) const LEARNED_ENABLED: bool = learned::HAS_APPROVALS;
 

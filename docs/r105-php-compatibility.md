@@ -1,18 +1,20 @@
 # R105 · Compatibility checkpoints / Avances de compatibilidad
 
-Base R104 `09766d9` · R105 `686f974`
-
 ## English
+
+Laboratory revisions are R104 `09766d9` and R105 `686f974`. The public snapshot has its own commit. [Public verification](r105-public-verification.md#english)
 
 **3,446 of 4,920 PHPT pass (70.04%).** This Release checkpoint adds 490 cases. All 2,956 R104 passes were retained by identity and array mode. The 70% goal requires 3,444 passes. The 70% target is verified.
 
-The unit runtime checks callable arguments, preserves suspended fiber and generator frames, and follows PHP warning and exception dispatch. Reflection reads declaration metadata for classes and callables. R105 still passes all 72 framework observations. The Release Rust suite passed 2781 tests.
+The unit runtime checks callable arguments, preserves suspended fiber and generator frames, and follows PHP warning and exception dispatch. Reflection reads declaration metadata for classes and callables. R105 still passes all 72 framework observations. The laboratory's Release Rust suite passed 2,781 tests.
 
 ## Español
 
-**3446 de 4920 PHPT aprobados (70.04 %).** Este corte Release suma 490 casos y conserva los 2956 de R104 por identidad y modo de arrays. Se verificó la meta del 70 %.
+Las revisiones del laboratorio son R104 `09766d9` y R105 `686f974`. El corte público tiene su propio commit. [Verificación pública](r105-public-verification.md#español)
 
-El runtime de unidades comprueba argumentos, conserva los marcos suspendidos de fibras y generadores y aplica los avisos y excepciones de PHP. La reflexión lee los metadatos de clases y funciones. Pasaron las 72 comprobaciones de frameworks y 2781 pruebas en Rust Release.
+**3.446 de 4.920 PHPT aprobados (70,04 %).** Este corte Release suma 490 casos y conserva los 2.956 de R104 por identidad y modo de arrays. Se verificó la meta del 70 %.
+
+El runtime de unidades comprueba argumentos, conserva los marcos suspendidos de fibras y generadores y aplica los avisos y excepciones de PHP. La reflexión lee los metadatos de clases y funciones. En el laboratorio pasaron las 72 comprobaciones de frameworks y 2.781 pruebas de Rust en Release.
 
 ## Assertion settings / Configuración de aserciones
 

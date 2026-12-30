@@ -18,6 +18,6 @@ pub mod execution;
 pub mod ini;
 
 pub mod compiler;
-#[cfg(any(test, feature = "transformer-lab"))]
+#[cfg(feature = "transformer-lab")]
 #[path = "../../laboratory/transformer/mod.rs"]
 pub mod transformer;

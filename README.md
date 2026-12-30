@@ -18,23 +18,22 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 
 ### R105 results
 
-R105 passes **3,446 of 4,920 PHPT cases (70.04%)** with PHP 8.4.27 expectations in both array modes. It adds 490 cases over R104 and preserves all 2,956 R104 passes. The Release suite passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight.
+In the maintainer's laboratory, R105 passes **3,446 of 4,920 PHPT cases (70.04%)** with PHP 8.4.27 expectations in both array modes. It adds 490 cases over R104 and preserves all 2,956 R104 passes. The laboratory also recorded 2,781 Rust tests in Release and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight.
 
 The compatibility total uses the fixed catalog, which includes 310 cases awaiting test harness support. The report contains median CLI times for 17 workloads compared with R104 and PHP 8.4.27. [R105 compatibility and performance report](docs/r105-php-compatibility.md#english)
 
 ### Tests and documentation
 
 ```sh
-cd engine
-export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 LC_ALL=C
-export RUSTFLAGS='-Dunsafe-code -Dwarnings'
-cargo test --release --offline --locked --no-fail-fast
+bash tools/verify-r105.sh --rust-tests
 ```
 
-For incremental development, run `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` in `engine`. Use `python3 tools/group_tests.py` to verify the integration test inventory. Reproducing the PHPT and framework results requires the external laboratory, applications and reference binaries.
+From the repository root, the command runs the public Rust suite and verifies exact CLI output for three PHP programs in both array modes. Run it without `--rust-tests` for the CLI checks alone. [Public R105 verification](docs/r105-public-verification.md#english)
+
+For incremental development, run `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` in `engine`. Use `python3 tools/group_tests.py` to verify the integration test inventory. Reproducing the PHPT, framework and performance results requires the external laboratory with its pinned inputs and reference binaries.
 
 - [Source](engine/src) · [Tests](engine/tests) · [Fixtures](engine/fixtures) · [Technical notes](docs/README.md)
-- [Benchmark results](benchmark/INFORME.md#english) · [Protocol](benchmark/PROTOCOLO.md#english) · [PHP workloads](benchmark)
+- [Historical R87 benchmarks](benchmark/INFORME.md#english) · [R87 protocol](benchmark/PROTOCOLO.md#english) · [PHP workloads](benchmark)
 - [Project rules](REGLAS_DE_TRABAJO_PHP_RUST.md#english) · [MIT license](LICENSE)
 
 **Author** — Victor Manuel Gutierrez Flores ([@esmeydub](https://github.com/esmeydub))
@@ -59,23 +58,22 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 
 ### Resultados de R105
 
-R105 aprueba **3.446 de 4.920 PHPT (70,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Suma 490 casos frente a R104 y conserva sus 2.956 aprobaciones. La compilación Release superó 2.781 pruebas de Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight.
+En el laboratorio del mantenedor, R105 aprueba **3.446 de 4.920 PHPT (70,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Suma 490 casos frente a R104 y conserva sus 2.956 aprobaciones. El laboratorio también registró 2.781 pruebas de Rust en Release y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight.
 
 El catálogo fijo incluye 310 casos pendientes de soporte en el arnés. El informe recoge las medianas de 17 cargas CLI comparadas con R104 y PHP 8.4.27. [Informe de compatibilidad y rendimiento de R105](docs/r105-php-compatibility.md#español)
 
 ### Pruebas y documentación
 
 ```sh
-cd engine
-export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 LC_ALL=C
-export RUSTFLAGS='-Dunsafe-code -Dwarnings'
-cargo test --release --offline --locked --no-fail-fast
+bash tools/verify-r105.sh --rust-tests
 ```
 
-Para desarrollo incremental, ejecuta `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` en `engine`. Usa `python3 tools/group_tests.py` para comprobar el inventario de pruebas de integración. Reproducir los resultados PHPT y de frameworks requiere el laboratorio externo, las aplicaciones y los binarios de referencia.
+Desde la raíz del repositorio, el comando ejecuta la suite pública de Rust y comprueba la salida exacta de tres programas PHP por CLI en ambos modos de arrays. Ejecútalo sin `--rust-tests` si solo necesitas las comprobaciones de CLI. [Verificación pública de R105](docs/r105-public-verification.md#español)
+
+Para desarrollo incremental, ejecuta `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` en `engine`. Usa `python3 tools/group_tests.py` para comprobar el inventario de pruebas de integración. Reproducir los resultados de PHPT, frameworks y rendimiento requiere el laboratorio externo con sus entradas y binarios de referencia fijados.
 
 - [Código](engine/src) · [Pruebas](engine/tests) · [Ejemplos](engine/fixtures) · [Notas técnicas](docs/README.md)
-- [Resultados de rendimiento](benchmark/INFORME.md#español) · [Protocolo](benchmark/PROTOCOLO.md#español) · [Cargas PHP](benchmark)
+- [Rendimiento histórico de R87](benchmark/INFORME.md#español) · [Protocolo de R87](benchmark/PROTOCOLO.md#español) · [Cargas PHP](benchmark)
 - [Reglas del proyecto](REGLAS_DE_TRABAJO_PHP_RUST.md#español) · [Licencia MIT](LICENSE)
 
 **Autor** — Victor Manuel Gutierrez Flores ([@esmeydub](https://github.com/esmeydub))

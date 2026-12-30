@@ -16,7 +16,7 @@
 5. Identify the parent using its source manifest, Release CLI SHA-256 and PHPT report. Use a fresh staging directory. Preserve the parent, published tree and official tests.
 6. Group PHPT cases by the first blocker and read representative examples. Choose a capability shared by several cases. Track gains, regressions and changes of blocker in a fixed cohort. Confirm the total against the full catalog.
 7. Integrate all changes before the official build. When working in parallel, assign separate responsibilities. The coordinator builds Release once and runs one official validation round with that CLI. In the laboratory acquire `parallel/.benchmark.lock` first, then `results/.engine-update.lock`.
-8. Use Cargo `--offline --locked` with the project's Release profile. Validate with `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` and `RUSTFLAGS='-Dunsafe-code -Dwarnings'`. In an integrated round, `cargo test --release --offline --locked --no-fail-fast` runs the Rust suite and produces the CLI used for differential and PHPT checks.
+8. Use Cargo `--offline --locked` with the project's Release profile. Validate with `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` and `RUSTFLAGS='-Dunsafe-code -Dwarnings'`. In an integrated round, `cargo test --release --offline --locked --no-fail-fast` runs the Rust suite and produces the CLI used for differential and PHPT checks. Add `--features transformer-lab` in the laboratory when validating Transformer and the tests that depend on it.
 
 #### Fast development and infrastructure changes
 
@@ -50,7 +50,7 @@ Record all three measures with the same verified Release CLI in each round. Repo
 
 ### Validation outside the laboratory
 
-The R84 manifest covers the engine and its tests. The [README](README.md#english) contains build and test commands. Reproducing PHPT and performance comparisons also requires the pinned catalog, harness and reference binaries from the laboratory.
+For public R105 verification, run `bash tools/verify-r105.sh --rust-tests` with stable Rust on Linux. It verifies the engine manifest before and after the public Rust suite and CLI checks in both array modes. The PHPT, framework and performance comparisons require the pinned inputs and reference binaries from the laboratory. [Public verification](docs/r105-public-verification.md#english)
 
 ---
 
@@ -68,7 +68,7 @@ The R84 manifest covers the engine and its tests. The [README](README.md#english
 5. Identificar la candidata padre por su manifiesto de fuentes, el SHA-256 de la CLI Release y su informe PHPT. Trabajar en un staging nuevo y conservar intactos el padre, el árbol publicado y las pruebas oficiales.
 6. Agrupar los PHPT por primer bloqueo y leer casos representativos. Elegir una capacidad compartida. Usar una cohorte fija para distinguir casos ganados, regresiones y casos que alcanzaron otro bloqueo. La corrida del catálogo completo confirma el total.
 7. Integrar todos los cambios de la ronda antes de la compilación oficial. Cuando se trabaja en paralelo, asignar responsabilidades separadas y hacer que el coordinador compile una sola vez en Release y ejecute una sola tanda con esa CLI. En el laboratorio, tomar primero `parallel/.benchmark.lock` y después `results/.engine-update.lock`.
-8. Compilar con Cargo `--offline --locked`, mantener el perfil Release del proyecto y usar `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` y `RUSTFLAGS='-Dunsafe-code -Dwarnings'` para la validación. En una ronda integrada, `cargo test --release --offline --locked --no-fail-fast` ejecuta la suite Rust y genera la CLI para los diferenciales y PHPT.
+8. Compilar con Cargo `--offline --locked`, mantener el perfil Release del proyecto y usar `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` y `RUSTFLAGS='-Dunsafe-code -Dwarnings'` para la validación. En una ronda integrada, `cargo test --release --offline --locked --no-fail-fast` ejecuta la suite Rust y genera la CLI para los diferenciales y PHPT. En el laboratorio, agrega `--features transformer-lab` para validar Transformer y las pruebas que dependen de él.
 
 #### Desarrollo rápido y cambios de infraestructura
 
@@ -102,4 +102,4 @@ Registrar los tres indicadores en cada ronda con la misma CLI Release verificada
 
 ### Validación fuera del laboratorio
 
-El manifiesto de R84 cubre el motor y sus pruebas. Los comandos de compilación y pruebas se encuentran en el [README](README.md#español). Para repetir la comparación PHPT y las mediciones de velocidad se necesitan además el catálogo fijado, el arnés y los binarios de referencia del laboratorio.
+Para verificar R105 fuera del laboratorio, ejecuta `bash tools/verify-r105.sh --rust-tests` con Rust estable en Linux. Comprueba el manifiesto del motor antes y después de la suite pública de Rust y las pruebas de CLI en ambos modos de arrays. Las comparaciones de PHPT, frameworks y rendimiento requieren las entradas y los binarios de referencia fijados en el laboratorio. [Verificación pública](docs/r105-public-verification.md#español)
