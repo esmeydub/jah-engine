@@ -143,8 +143,7 @@ pub(super) fn evaluate(
         },
         Ord => {
             let Value::Bytes(bytes) = value else { return Err(Error::UnsupportedOperands); };
-            let Some(&first) = bytes.as_bytes().first() else { return Err(Error::UnsupportedOperands); };
-            return Ok(Value::Int(i64::from(first)));
+            return Ok(Value::Int(i64::from(bytes.as_bytes().first().copied().unwrap_or(0))));
         },
         // Declaration lookup is source-linked. The VM handles these branches;
         // the borrowed-value evaluator is deliberately unable to synthesize a

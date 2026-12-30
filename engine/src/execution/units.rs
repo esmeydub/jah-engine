@@ -31,6 +31,7 @@ mod array_unique;
 mod multisort;
 mod multiple_iterator;
 mod array_predicates;
+mod array_callbacks;
 mod arithmetic;
 mod builtins;
 mod calls;
@@ -111,6 +112,7 @@ mod parent_hooks;
 mod property_hooks;
 mod hook_visibility;
 mod hook_variance;
+mod highlight_source;
 mod promoted_properties;
 mod property_types;
 mod field_defaults;
@@ -317,6 +319,7 @@ impl Context {
 }
 #[derive(Default)]
 struct Frame {
+    entry: bool,
     live: iteration::Positions,
     suppression: usize,
     capture_return_reference: bool,
@@ -330,6 +333,7 @@ struct Frame {
 impl Frame {
     fn for_call(ctx: Context, args: Rc<[V]>, capture_return_reference: bool, capacity: usize) -> Self {
         Self {
+            entry: false,
             live: iteration::Positions::default(),
             suppression: 0,
             capture_return_reference,
@@ -805,7 +809,7 @@ fn execute_request(
     ] {
         req.globals.insert(k.into(), V::Array(req.array()));
     }
-    let mut frame = Frame::default();
+    let mut frame = Frame { entry: true, ..Frame::default() };
     let origin = req.call_trace.source(file.clone(), &source);
     frame.ctx.source = Some(origin);
     frame.ctx.file = file;
@@ -911,7 +915,7 @@ impl Request {
     // temporaries. Keep captured values alive until their closures are retired.
     fn bind_imports(&mut self, frame: &mut Frame, code: &Tokens) -> R<()> {
         // Bind imported globals to the same cells as the entry frame.
-        fn imports(t: &Tokens, out: &mut HashSet<String>) {
+        fn imports(t: &Tokens, out: &mut HashSet<String>, dimensions: &mut HashSet<String>) {
             for (i, x) in t.iter().enumerate() {
                 if x.s() == "global" {
                     for p in parts(&t[i + 1..i + 1 + seek(&t[i + 1..], ";").unwrap_or(0)]) {
@@ -920,23 +924,35 @@ impl Request {
                         }
                     }
                 }
+                if x.s() == "$GLOBALS" && s(t, i + 1) == "[" {
+                    if let Some(name) = variable_names::literal_global_name(t[i + 1].body()) {
+                        dimensions.insert(name);
+                    }
+                }
                 if !x.body().is_empty() {
-                    imports(x.body(), out)
+                    imports(x.body(), out, dimensions)
                 }
             }
         }
         let mut keys = HashSet::new();
-        imports(code, &mut keys);
-        for k in keys {
-            if self.globals.contains_key(&k) {
+        let mut dimensions = HashSet::new();
+        imports(code, &mut keys, &mut dimensions);
+        for k in keys.union(&dimensions) {
+            if self.globals.contains_key(k) {
                 continue;
             }
-            let id = self
-                .heap
-                .reference_for(&frame.vars.snapshot(&k))
-                .map_err(|_| "global limit")?;
+            let initial = frame.vars.get(k).map_or_else(
+                || if keys.contains(k) { V::Null } else { V::Undefined },
+                V::share,
+            );
+            if matches!(initial, V::Undefined) {
+                self.globals.insert(k.clone(), V::Undefined);
+                frame.vars.insert(k.clone(), V::Undefined);
+                continue;
+            }
+            let id = self.heap.reference_for(&initial).map_err(|_| "global limit")?;
             self.globals.insert(k.clone(), V::Reference(id));
-            frame.vars.insert(k, V::Reference(id));
+            frame.vars.insert(k.clone(), V::Reference(id));
         }
         Ok(())
     }

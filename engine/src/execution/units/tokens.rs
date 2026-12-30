@@ -69,6 +69,52 @@ fn name(s: &[u8]) -> usize {
         .take_while(|&&b| ident(b) || b.is_ascii_digit())
         .count()
 }
+pub(super) fn next_highlight(s: &str, php: &mut bool) -> R<(usize, i64)> {
+    if *php {
+        let raw = s.as_bytes();
+        if matches!(raw[0], b'\'' | b'"' | b'`') {
+            let quote = raw[0];
+            let mut index = 1;
+            while index < raw.len() {
+                if raw[index] == quote {
+                    return Ok((index + 1, 269));
+                }
+                index += 1 + usize::from(raw[index] == b'\\');
+            }
+            return Ok((raw.len(), 269));
+        }
+        if raw[0].is_ascii_digit() || raw[0] == b'.' && raw.get(1).is_some_and(u8::is_ascii_digit) {
+            return Ok((highlight_number(raw), 260));
+        }
+    }
+    next(s, php)
+}
+
+fn highlight_number(raw: &[u8]) -> usize {
+    let digits = |bytes: &[u8]| bytes.iter().take_while(|byte| byte.is_ascii_digit() || **byte == b'_').count();
+    if raw.first() == Some(&b'0') {
+        if let Some(radix) = raw.get(1).map(u8::to_ascii_lowercase) {
+            let limit = match radix { b'b' => 2, b'o' => 8, b'x' => 16, _ => 0 };
+            if limit > 0 {
+                let length = raw[2..].iter().take_while(|byte| {
+                    **byte == b'_' || char::from(**byte).is_digit(limit)
+                }).count();
+                if length > 0 { return length + 2; }
+            }
+        }
+    }
+    let mut end = digits(raw);
+    if raw.get(end) == Some(&b'.') {
+        end += digits(&raw[end + 1..]) + 1;
+    }
+    if matches!(raw.get(end), Some(b'e' | b'E')) {
+        let start = end + 1 + usize::from(matches!(raw.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(&raw[start..]);
+        if exponent != 0 { end = start + exponent; }
+    }
+    end
+}
+
 fn next(s: &str, php: &mut bool) -> R<(usize, i64)> {
     let b = s.as_bytes();
     if !*php {

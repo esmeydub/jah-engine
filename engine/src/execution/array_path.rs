@@ -18,6 +18,20 @@ impl std::ops::Deref for PathKeys {
     }
 }
 
+pub(super) fn false_on_write_path(mut target: &Value, parents: &[ArrayKey]) -> bool {
+    for key in parents {
+        match target {
+            Value::Bool(false) => return true,
+            Value::Array(array) => {
+                let Some(child) = array.get(key) else { return false };
+                target = child;
+            }
+            _ => return false,
+        }
+    }
+    matches!(target, Value::Bool(false))
+}
+
 // Rebuild only the selected path; publish a child after its write succeeds.
 pub(super) fn empty_array(mode: ArrayMode) -> PhpArray {
     match mode {
@@ -54,7 +68,7 @@ fn set_path_rebuild(
                 return Err(Error::StringAppend)
             }
             Some(Value::Array(child)) => child.share(),
-            None | Some(Value::Null) => empty_array(mode),
+            None | Some(Value::Null | Value::Bool(false)) => empty_array(mode),
             _ => return Err(Error::UnsupportedOperands),
         };
         set_path_rebuild(&mut child, rest, key, v, mode)?;
@@ -77,7 +91,7 @@ pub(super) fn set_array_value(
     match target {
         Value::Array(a) => set_path(a, parents, key, v, mode),
         Value::Bytes(_) if parents.is_empty() && key.is_none() => Err(Error::StringAppend),
-        Value::Undefined | Value::Null => {
+        Value::Undefined | Value::Null | Value::Bool(false) => {
             let mut a = empty_array(mode);
             set_path(&mut a, parents, key, v, mode)?;
             *target = Value::Array(a);
@@ -104,7 +118,7 @@ fn unset_path_rebuild(a: &mut PhpArray, keys: &[ArrayKey]) -> Result<bool, Error
     }
     let mut child = match a.get(first) {
         Some(Value::Array(child)) => child.share(),
-        None | Some(Value::Null) => return Ok(false),
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(false),
         _ => return Err(Error::UnsupportedOperands),
     };
     if !unset_path_rebuild(&mut child, rest)? {
@@ -120,7 +134,7 @@ pub(super) fn unset_array_value(target: &mut Value, keys: &[ArrayKey]) -> Result
             unset_path(a, keys)?;
             Ok(())
         }
-        Value::Null | Value::Undefined => Ok(()),
+        Value::Null | Value::Undefined | Value::Bool(false) => Ok(()),
         _ => Err(Error::UnsupportedOperands),
     }
 }

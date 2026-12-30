@@ -151,6 +151,12 @@ impl Context<'_> {
         Ok(())
     }
 
+    pub(super) fn automatic_array_conversion(
+        self, output: &mut Vec<u8>, limit: usize,
+    ) -> Result<(), Error> {
+        self.deprecated(output, limit, &[b"Automatic conversion of false to array is deprecated"])
+    }
+
     fn deprecated(self, output: &mut Vec<u8>, limit: usize, message: &[&[u8]]) -> Result<(), Error> {
         self.render(output, limit, b"\nDeprecated: ", message)
     }

@@ -639,11 +639,14 @@ impl Request {
                         .count() as i64,
                 ))
             }
-            "ord" if args.len() == 1 => {
-                let V::Bytes(v) = get(0)? else {
-                    return Err("byte required".into());
+            "ord" => {
+                let [character] = args.as_slice() else {
+                    return self.native_exception("ArgumentCountError", format!(
+                        "ord() expects exactly 1 argument, {} given", args.len(),
+                    ));
                 };
-                Ok(V::Int(v.as_bytes().first().copied().unwrap_or(0) as i64))
+                let bytes = self.native_string_argument(f, "ord", "character", character, line)?;
+                Ok(V::Int(bytes.as_bytes().first().copied().unwrap_or(0) as i64))
             }
             "str_repeat" if args.len() == 2 => {
                 let V::Bytes(v) = get(0)? else {
@@ -1524,6 +1527,9 @@ impl Request {
                     ByteString::from_bytes(&data, SOURCE_LIMIT).map_err(|_| "file size")?,
                 ))
             }
+            "highlight_string" if (1..=2).contains(&args.len()) => {
+                self.highlight_source(f, &strarg(0)?, args.get(1).map(yes).transpose()?.unwrap_or(false))
+            }
             "token_get_all" if args.len() == 1 => self.tokenize(&strarg(0)?),
             "ini_set" | "ini_get" => {
                 let option = strarg(0)?;
@@ -1725,28 +1731,8 @@ impl Request {
                     self.get_object_properties(f, *id)
                 }
             }
-            "array_map" if args.len() > 2 => {
-                let lists = args[1..].iter().map(values).collect::<R<Vec<_>>>()?;
-                let size = lists.iter().map(Vec::len).max().unwrap_or(0);
-                let mut out = self.array();
-                self.work = self
-                    .work
-                    .checked_sub(size.saturating_mul(lists.len()))
-                    .ok_or("map budget")?;
-                for i in 0..size {
-                    let row: Vec<_> = lists
-                        .iter()
-                        .map(|v| v.get(i).map_or(V::Null, |p| p.1.share()))
-                        .collect();
-                    let v = if matches!(get(0)?, V::Null) {
-                        self.list(&row)?
-                    } else {
-                        self.invoke(get(0)?, row)?
-                    };
-                    out.append(v).map_err(|_| "array map")?;
-                }
-                Ok(V::Array(out))
-            }
+            "array_map" => self.map_array(f, &args, line),
+            "array_filter" => self.filter_array(f, &args, line),
             "array_diff_key" | "array_intersect_key" if args.len() > 1 => {
                 let mut result = self.array();
                 for (k, v) in values(get(0)?)? {
@@ -1776,23 +1762,6 @@ impl Request {
                 let mut out = self.array();
                 for ((_, k), (_, v)) in keys.into_iter().zip(vals) {
                     out.set(key(&k)?, v).map_err(|_| "combine limit")?;
-                }
-                Ok(V::Array(out))
-            }
-            "array_filter" | "array_map"
-                if args.len() == 2 || (name == "array_filter" && args.len() == 1) =>
-            {
-                let map = name == "array_map";
-                let mut out = self.array();
-                for (k, v) in values(get(usize::from(map))?)? {
-                    let result = match args.get(usize::from(!map)) {
-                        None | Some(V::Null) => v.share(),
-                        Some(cb) => self.invoke(cb, vec![v.share()])?,
-                    };
-                    if map || yes(&result)? {
-                        out.set(key(&k)?, if map { result } else { v })
-                            .map_err(|_| "array result")?;
-                    }
                 }
                 Ok(V::Array(out))
             }

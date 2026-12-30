@@ -115,6 +115,9 @@ impl Request {
         if let Some(cell) = super::aliases::leaf(&self.heap, &root, &keys, last.as_ref()) {
             self.assign_tracked_reference(cell, &value)?;
         } else {
+            if super::super::array_path::false_on_write_path(&root, &keys) {
+                self.false_array_deprecation(frame)?;
+            }
             super::super::set_array_value(&mut root, &keys, last, value.share(), self.mode)
                 .map_err(|error| format!("array assignment {error:?}"))?;
             self.store_place(frame, place, root)?;

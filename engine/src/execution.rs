@@ -42,6 +42,8 @@ mod var_dump;
 pub mod units;
 mod comparison_work;
 mod string_operation_work;
+mod native_strings;
+use native_strings::string_argument_type_error;
 mod diagnostics;
 pub(crate) mod global_constants;
 mod string_offset;
@@ -850,6 +852,16 @@ fn execute_into<'a>(
         }};
     }
 
+    macro_rules! warn_false_array {
+        ($target:expr, $parents:expr) => {
+            if let Some(source) = warning_source.filter(|source| source.settings.is_some_and(|settings| settings.displays(crate::ini::Settings::E_DEPRECATED))) {
+                if array_path::false_on_write_path($target, $parents) {
+                    diagnostics::Context { source, body: trace_body, pc }.automatic_array_conversion(output, output_limit)?;
+                }
+            }
+        };
+    }
+
     macro_rules! dimension_store_result {
         ($label:lifetime, $result:expr) => {
             match $result {
@@ -1385,6 +1397,26 @@ fn execute_into<'a>(
             Instruction::TypeInspect { dst, src, op } => {
                 let value = read_value!(*src)?;
                 let result = match (*op, value) {
+                    (TypeOperation::Ord, Value::Null) if warning_source.is_some_and(|s| !s.layout.strict_types) => {
+                        let context = diagnostics::Context { source: warning_source.ok_or(Error::InvalidProgram)?, body: trace_body, pc };
+                        context.null_builtin_argument(b"ord", b"1", b"character", b"string", output, output_limit)?;
+                        Value::Int(0)
+                    },
+                    (TypeOperation::Ord, Value::Int(_) | Value::Bool(_) | Value::Float(_))
+                        if !source.is_some_and(|s| s.layout.strict_types) => {
+                        let precision = source.and_then(|source| source.settings).map_or(14, |settings| settings.precision());
+                        let bytes = scalar_cast::scalar_text(value, limits.string_bytes, precision)?;
+                        Value::Int(i64::from(bytes.as_bytes().first().copied().unwrap_or(0)))
+                    },
+                    (TypeOperation::Ord, value) if !matches!(value, Value::Bytes(_)) && (php_fatal || has_handlers) => {
+                        let message = string_argument_type_error(
+                            b"ord", b"character", value, &heap, source, classes, limits.string_bytes,
+                        )?;
+                        route_exception!('dispatch, Raised::Described {
+                            class: ThrowableClass::TypeError, terminal: Error::UncaughtThrown(ThrowableClass::TypeError),
+                            message, trace: None,
+                        }, Some((b"ord".as_slice(), &[value])));
+                    },
                     (TypeOperation::ClassExists | TypeOperation::InterfaceExists | TypeOperation::FunctionExists, Value::Bytes(name)) => {
                         Value::Bool(type_inspection::declaration_exists(*op, name.as_bytes(), classes, source)?)
                     },
@@ -2885,6 +2917,7 @@ fn execute_into<'a>(
                     let meta=writable_field!('dispatch,id,name,b"indirectly modify");
                     if meta.is_some_and(|f|f.contract.is_some_and(|c| c.kind != ParameterKind::Array)) { return Err(Error::UnsupportedOperands); }
                     if let Some(target)=heap.property_value_mut(id,name.as_bytes(),meta.map(|f|f.slot))? {
+                        warn_false_array!(&*target, &path);
                         context.assign_optional_result(target,&path,&k,v,result.is_some())?
                     } else {
                         let mut target=Value::Null;
@@ -2894,6 +2927,7 @@ fn execute_into<'a>(
                     }
                 } else {
                     let target=mutable_target(&mut heap,&mut slots,*root)?;
+                    warn_false_array!(&*target, &path);
                     context.assign_optional_result(target,&path,&k,v,result.is_some())?
                 };
                 if let (Some(dst),Some(value))=(result,assigned){write(&mut heap,&mut slots,*dst,value)?;}
@@ -2915,6 +2949,7 @@ fn execute_into<'a>(
                     }
                 } else {
                     let target = mutable_target(&mut heap,&mut slots,*array)?;
+                    warn_false_array!(&*target, &[]);
                     dimension_store_result!('dispatch, set_array_value(target,&[],k,v,mode));
                 }
             },
@@ -2932,6 +2967,7 @@ fn execute_into<'a>(
                     let path=read_keys(&heap,&slots,parents)?;
                     let k=match key { Some(k)=>Some(array_key(read_value!(*k)?)?),None=>None };
                     let target=mutable_target(&mut heap,&mut slots,*array)?;
+                    warn_false_array!(&*target, &path);
                     dimension_store_result!('dispatch, set_array_value(target,&path,k,v,mode));
                 }
             },
@@ -2945,6 +2981,9 @@ fn execute_into<'a>(
                 }else{
                     let path=read_keys(&heap,&slots,keys)?;
                     let target=mutable_target(&mut heap,&mut slots,*array)?;
+                    if let Some((_, parents)) = path.split_last() {
+                        warn_false_array!(&*target, parents);
+                    }
                     unset_array_value(target,&path)?;
                 }
             },
@@ -2959,6 +2998,7 @@ fn execute_into<'a>(
                 let meta=writable_field!('dispatch,id,name,b"indirectly modify");
                 if meta.is_some_and(|f|f.contract.is_some_and(|c|c.kind!=ParameterKind::Array)) { return Err(Error::UnsupportedOperands); }
                 if let Some(target)=heap.property_value_mut(id,name.as_bytes(),meta.map(|f|f.slot))? {
+                    warn_false_array!(&*target, &path);
                     dimension_store_result!('dispatch, set_array_value(target,&path,k,v,mode));
                 } else {
                     let mut target=Value::Null;
@@ -3706,8 +3746,9 @@ fn execute_into<'a>(
                     diagnostics::Context{source,body:trace_body,pc}.null_builtin_argument(b"strlen",b"1",b"string",b"string",output,output_limit)?;
                     0
                 }else if source.is_some_and(|s|s.layout.strict_types) && !matches!(value,Value::Bytes(_)){
-                    let actual=match value {Value::Array(_)=>b"array".as_slice(),Value::Null=>b"null",Value::Bool(_)=>b"bool",Value::Int(_)=>b"int",Value::Float(_)=>b"float",Value::Object(id)=>trace::object_name(&heap,*id,source.map(|s|s.layout),classes)?,_=>return Err(Error::UnsupportedOperands)};
-                    let message=ByteString::from_slices(&[b"strlen(): Argument #1 ($string) must be of type string, ",actual,b" given"],limits.string_bytes,limits.string_bytes)?;
+                    let message = string_argument_type_error(
+                        b"strlen", b"string", value, &heap, source, classes, limits.string_bytes,
+                    )?;
                     route_exception!('dispatch,Raised::Described{class:ThrowableClass::TypeError,terminal:Error::UncaughtThrown(ThrowableClass::TypeError),message,trace:None},Some((b"strlen".as_slice(),&[value])));
                 }else{scalar_cast::string_length(value)?};
                 write(&mut heap, &mut slots, *dst, Value::Int(len))?;

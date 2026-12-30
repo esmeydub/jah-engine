@@ -1729,6 +1729,12 @@ impl Parser<'_> {
                 self.emit(I::Clear { slot: src })?;
             }
         } else if name.eq_ignore_ascii_case(b"array_map") {
+            // The bytecode loop assumes a resolvable callback. Literal
+            // invalid shapes require the request's preflight validation,
+            // which raises even when the traversal has no elements.
+            if super::native_array_arguments::invalid_literal_callback(&self.ts[self.at..]) {
+                return Err(fail());
+            }
             let [Some(callback), Some(input), ..] = self.bind_arguments(
                 &[Some(b"callback".as_slice()), Some(b"array")],
                 0,

@@ -2,6 +2,15 @@
 //! with the request's declaration and method tables.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct CallbackParameter<'a> {
+    pub(super) function: &'a str,
+    pub(super) index: u8,
+    pub(super) nullable: bool,
+}
+
+pub(super) type CallbackReceiver = Option<(V, String, bool)>;
+
 impl Request {
     pub(super) fn callable_with_name(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
         let mut operands = parts(tokens);
@@ -60,7 +69,20 @@ impl Request {
         line: Option<u32>,
         builtin: &str,
     ) -> R<V> {
-        let callback_receiver = self.validate_callback(caller, callback, builtin, line)?;
+        let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
+        let receiver = self.validate_callback(caller, callback, parameter, line)?;
+        self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
+    }
+
+    pub(super) fn invoke_validated_callback(
+        &mut self,
+        caller: &Frame,
+        callback: &V,
+        args: call_arguments::Arguments,
+        line: Option<u32>,
+        builtin: &str,
+        receiver: &CallbackReceiver,
+    ) -> R<V> {
         if let Some(function) = self.callback_function(callback)? {
             let label = if matches!(callback, V::Array(_)) && self.is_closure_callback(callback) {
                 "Closure::__invoke".into()
@@ -116,12 +138,12 @@ impl Request {
             internal.ctx.file = caller.ctx.file.clone();
             internal.suppression = caller.suppression;
             self.invoke_named_native(&internal, &string(callback)?, args, line)
-        } else if let Some((target, method, forwards)) = callback_receiver {
-            let forwards = forwards || builtin == "forward_static_call"
+        } else if let Some((target, method, forwards)) = receiver {
+            let forwards = *forwards || builtin == "forward_static_call"
                 && matches!(target, V::Bytes(_))
-                && self.object_class(&target).is_ok_and(|class| self.is_a(&caller.ctx.called, &class));
+                && self.object_class(target).is_ok_and(|class| self.is_a(&caller.ctx.called, &class));
             self.dispatch_bound(
-                caller, &target, &method, args, forwards, None, None, line, false,
+                caller, target, method, args, forwards, None, None, line, false,
             )
         } else {
             self.invoke_bound(callback, args, false)
@@ -189,31 +211,31 @@ impl Request {
         matches!(callback, V::Array(array) if array.get(&Key::int(0)).is_some_and(|value| self.is_closure(value)))
     }
 
-    fn validate_callback(
+    pub(super) fn validate_callback(
         &mut self,
         caller: &Frame,
         callback: &V,
-        builtin: &str,
+        parameter: CallbackParameter<'_>,
         line: Option<u32>,
-    ) -> R<Option<(V, String, bool)>> {
+    ) -> R<CallbackReceiver> {
         let (mut target, mut method) = match callback {
             V::Array(array) => {
                 if array.len() != 2 {
                     return self
-                        .invalid_callback(builtin, "array callback must have exactly two members");
+                        .invalid_callback(parameter, "array callback must have exactly two members");
                 }
                 let Some(target) = array
                     .get(&Key::int(0))
                     .filter(|value| matches!(value, V::Bytes(_) | V::Object(_)))
                 else {
                     return self.invalid_callback(
-                        builtin,
+                        parameter,
                         "first array member is not a valid class name or object",
                     );
                 };
                 let Some(method @ V::Bytes(_)) = array.get(&Key::int(1)) else {
                     return self
-                        .invalid_callback(builtin, "second array member is not a valid method");
+                        .invalid_callback(parameter, "second array member is not a valid method");
                 };
                 (target.share(), string(method)?)
             }
@@ -224,7 +246,7 @@ impl Request {
                 } else {
                     if !self.has_function(&name.trim_start_matches('\\').to_ascii_lowercase()) {
                         return self.invalid_callback(
-                            builtin,
+                            parameter,
                             &format!("function \"{name}\" not found or invalid function name"),
                         );
                     }
@@ -232,7 +254,7 @@ impl Request {
                 }
             }
             V::Object(_) if self.callable(callback) => return Ok(None),
-            _ => return self.invalid_callback(builtin, "no array or string given"),
+            _ => return self.invalid_callback(parameter, "no array or string given"),
         };
         let raw_class = self.object_class(&target)?;
         let scope = raw_class.to_ascii_lowercase();
@@ -268,7 +290,7 @@ impl Request {
             self.autoload(&class)?;
         }
         if !self.known(&class) {
-            return self.invalid_callback(builtin, &format!("class \"{class}\" not found"));
+            return self.invalid_callback(parameter, &format!("class \"{class}\" not found"));
         }
         if self.is_closure(&target) && method.eq_ignore_ascii_case("__invoke") {
             return Ok(None);
@@ -286,7 +308,7 @@ impl Request {
                         || self.is_a(&function.ctx.class, scope));
             if !visible {
                 return self.invalid_callback(
-                    builtin,
+                    parameter,
                     &format!(
                         "cannot access {} method {class}::{method}()",
                         function.visibility
@@ -295,7 +317,7 @@ impl Request {
             }
             if matches!(&target, V::Bytes(_)) && !function.ctx.static_function {
                 return self.invalid_callback(
-                    builtin,
+                    parameter,
                     &format!("non-static method {class}::{method}() cannot be called statically"),
                 );
             }
@@ -309,7 +331,7 @@ impl Request {
                 && self.method(&class, magic).is_none()
             {
                 return self.invalid_callback(
-                    builtin,
+                    parameter,
                     &format!("class {class} does not have a method \"{method}\""),
                 );
             }
@@ -333,10 +355,11 @@ impl Request {
         }
     }
 
-    fn invalid_callback<T>(&mut self, function: &str, reason: &str) -> R<T> {
-        self.native_exception(
-            "TypeError",
-            format!("{function}(): Argument #1 ($callback) must be a valid callback, {reason}",),
-        )
+    fn invalid_callback<T>(&mut self, parameter: CallbackParameter<'_>, reason: &str) -> R<T> {
+        let CallbackParameter { function, index, nullable } = parameter;
+        let alternative = if nullable { " or null" } else { "" };
+        self.native_exception("TypeError", format!(
+            "{function}(): Argument #{index} ($callback) must be a valid callback{alternative}, {reason}",
+        ))
     }
 }

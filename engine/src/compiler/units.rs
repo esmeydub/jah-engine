@@ -538,6 +538,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                 }
             }
             K::Var(v) => {
+                globals |= v == b"GLOBALS";
                 let size = v.len()+1;
                 if let Some(text) = owner {
                     span(text, t.pos, size)?

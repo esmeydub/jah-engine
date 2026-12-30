@@ -1,8 +1,115 @@
 //! Normalize array keys and string offsets according to their distinct PHP rules.
 use super::super::numeric_string::{classify, NumericString};
+use super::expr::Access;
 use super::*;
 
 impl Request {
+    pub(super) fn false_array_deprecation(&mut self, frame: &Frame) -> R<()> {
+        self.unit_deprecation(frame, "Automatic conversion of false to array is deprecated")
+    }
+
+    pub(super) fn update_appended_value(
+        &mut self, frame: &mut Frame, target: &Tokens, operator: &str, source: &Tokens,
+    ) -> R<V> {
+        let base = &target[..target.len() - 1];
+        let computed = base.len() != 1 || !s(base, 0).starts_with('$');
+        let receiver = if computed { Some(self.eval(frame, base)?) } else { None };
+        // The append slot is allocated after evaluating the RHS, even if the
+        // operation itself later fails.
+        let rhs = self.eval(frame, source)?;
+        let receiver = match receiver {
+            Some(receiver) => receiver,
+            None => self.reference_offset_base(frame, base)?,
+        };
+        let offset = target.last().ok_or("compound append offset")?.body();
+        let overloaded = if matches!(receiver, V::Object(_)) {
+            let class = self.object_class(&receiver)?;
+            !class.eq_ignore_ascii_case("WeakMap") && self.is_a(&class, "ArrayAccess")
+        } else {
+            false
+        };
+        let (lhs, cell) = if overloaded {
+            (self.dispatch(frame, &receiver, "offsetGet", vec![V::Null])?, None)
+        } else {
+            let V::Reference(cell) = self.bind_offset_reference(frame, base, offset, receiver.share())? else {
+                return Err("compound append destination".into());
+            };
+            (self.dynamic_return(V::Reference(cell))?, Some(cell))
+        };
+        let value = if operator == ".=" {
+            self.concat_values(frame, lhs, rhs)?
+        } else {
+            self.binary_value(frame, operator.trim_end_matches('='), &lhs, &rhs)?
+        };
+        if let Some(cell) = cell {
+            self.assign_tracked_reference(cell, &value)?;
+        } else {
+            self.dispatch(frame, &receiver, "offsetSet", vec![V::Null, value.share()])?;
+        }
+        Ok(value)
+    }
+
+    pub(super) fn reference_offset_base(&mut self, frame: &mut Frame, base: &Tokens) -> R<V> {
+        if base.len() == 1 && s(base, 0).starts_with('$') {
+            let name = self.variable_name(frame, &base[0], true)?;
+            self.read_variable_mode(frame, &name, Access::Coalesce)
+        } else {
+            self.eval(frame, base)
+        }
+    }
+
+    pub(super) fn bind_offset_reference(
+        &mut self, f: &mut Frame, base: &Tokens, offset: &Tokens, input: V,
+    ) -> R<V> {
+        let mut a = match input {
+            V::Array(a) => a,
+            V::Null => self.array(),
+            V::Bool(false) => {
+                self.false_array_deprecation(f)?;
+                self.array()
+            }
+            V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
+            V::Object(object) if self.object_class(&V::Object(object))?.eq_ignore_ascii_case("WeakMap") => {
+                let key = self.map_write_offset(f, &V::Object(object), offset)?;
+                return self.bind_weak_map_value(object, key).map(V::Reference);
+            }
+            obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
+                let key = self.eval(f, offset)?;
+                let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;
+                if !matches!(value, V::Object(_) | V::Reference(_)) {
+                    return Err("non-addressable overloaded offset".into());
+                }
+                // A by-value offsetGet returning an object preserves its
+                // identity. Rebinding the local cell cannot replace the offset.
+                return Ok(V::Reference(
+                    self.heap
+                        .reference_for(&value)
+                        .map_err(|_| "overloaded offset")?,
+                ));
+            }
+            _ => return Err("expected reference array".into()),
+        };
+        if offset.is_empty() {
+            let id = self
+                .heap
+                .reference_for(&V::Null)
+                .map_err(|_| "append reference")?;
+            a.append(V::Reference(id))
+                .map_err(|_| "array append reference")?;
+            self.assign(f, base, V::Array(a))?;
+            return Ok(V::Reference(id));
+        }
+        let key = key(&self.eval(f, offset)?)?;
+        let id = self
+            .heap
+            .reference_for(a.get(&key).unwrap_or(&V::Null))
+            .map_err(|_| "offset reference")?;
+        a.set(key, V::Reference(id))
+            .map_err(|_| "array reference")?;
+        self.assign(f, base, V::Array(a))?;
+        Ok(V::Reference(id))
+    }
+
     pub(super) fn array_key(&mut self, frame: &Frame, value: &V) -> R<Key> {
         if let Some((number, _)) = self.resource(value) {
             self.unit_warning(

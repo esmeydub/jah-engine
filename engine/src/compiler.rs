@@ -520,6 +520,8 @@ fn integer_constant(name: &[u8]) -> Option<i64> {
         b"INI_PERDIR" => Some(2),
         b"INI_SYSTEM" => Some(4),
         b"INI_ALL" => Some(7),
+        b"ARRAY_FILTER_USE_BOTH" => Some(1),
+        b"ARRAY_FILTER_USE_KEY" => Some(2),
         _ => execution::global_constants::version_number(name).or_else(||crate::ini::Settings::error_constant(name).map(i64::from)),
     }
 }
@@ -602,6 +604,7 @@ mod expressions;
 mod objects;
 mod calls;
 mod functions;
+mod native_array_arguments;
 mod closures;
 mod declarations;
 mod assignments;

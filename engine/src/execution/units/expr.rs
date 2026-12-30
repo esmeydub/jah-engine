@@ -30,6 +30,7 @@ pub(super) enum Access {
 }
 pub(super) enum Place {
     Var(String),
+    Global(String),
     Static(String, String),
     Property(ObjectId, String),
 }
@@ -389,8 +390,12 @@ impl Request {
     pub(super) fn read_variable(&mut self, f: &Frame, name: &str) -> R<V> {
         self.read_variable_mode(f, name, Access::Read)
     }
+    fn uses_global_slot(&self, frame: &Frame, name: &str) -> bool {
+        global(name) || frame.entry && self.globals.contains_key(name)
+    }
+
     pub(super) fn read_variable_mode(&mut self, f: &Frame, name: &str, access: Access) -> R<V> {
-        let vars = if global(name) { &self.globals } else { &f.vars };
+        let vars = if self.uses_global_slot(f, name) { &self.globals } else { &f.vars };
         if let Some(value) = vars.get(name) {
             let value = self.heap.dereference(value).map_err(|_| "variable reference")?;
             if !matches!(value, V::Undefined) {
@@ -405,9 +410,22 @@ impl Request {
         }
         Ok(V::Null)
     }
+    fn read_global_slot(&mut self, frame: &Frame, name: &str, access: Access) -> R<V> {
+        let value = self.globals.get(name).map_or(V::Undefined, V::share);
+        let value = self.dynamic_return(value)?;
+        if !matches!(value, V::Undefined) {
+            return Ok(value);
+        }
+        if access == Access::Read {
+            self.unit_warning(frame, None, &format!("Undefined global variable {name}"))?;
+        }
+        Ok(V::Null)
+    }
+
     fn read(&mut self, f: &Frame, p: &Place) -> R<V> {
         Ok(match p {
             Place::Var(k) => self.read_variable(f, k)?,
+            Place::Global(k) => self.read_global_slot(f, k, Access::Read)?,
             Place::Property(o, k) => self.property(f, *o, k, Access::Read, true)?,
             Place::Static(c, k) => self.static_value(c,k)?,
         })
@@ -503,7 +521,13 @@ impl Request {
         while end > 0 && s(t, end - 1) == "[" {
             end -= 1
         }
-        let p = if end == 1 && s(t, 0).starts_with('$') {
+        let p = if end == 1 && s(t, 0) == "$GLOBALS" && s(t, 1) == "[" {
+            if t[1].body().is_empty() {
+                return self.raise_error("Cannot append to $GLOBALS".into());
+            }
+            end += 1;
+            Place::Global(self.global_name(f, t[1].body())?)
+        } else if end == 1 && s(t, 0).starts_with('$') {
             Place::Var(self.variable_name(f, &t[0], true)?)
         } else if end >= 3 && s(t, end - 2) == "->" {
             let V::Object(id) = self.eval(f, &t[..end - 2])? else {
@@ -525,6 +549,7 @@ impl Request {
             let mut hook_cell = None;
             let mut root = match &p {
                 Place::Var(name) => self.read_variable_mode(f, name, Access::Coalesce)?,
+                Place::Global(name) => self.read_global_slot(f, name, Access::Coalesce)?,
                 Place::Property(object, field) => {
                     let object = self.lazy_property_access(*object, field)?;
                     self.check_readonly_indirection(object, field)?;
@@ -605,6 +630,11 @@ impl Request {
                 if keys.len() != t.len() - end {
                     return Err("missing unset key".into());
                 }
+                if let Some((_, parents)) = keys.split_last() {
+                    if super::super::array_path::false_on_write_path(&root, parents) {
+                        self.false_array_deprecation(f)?;
+                    }
+                }
                 if let V::Array(a) = &mut root {
                     if let Place::Var(name) = &p {
                         if keys.len() == 1 && f.live.active(name) {
@@ -626,6 +656,9 @@ impl Request {
                     if let Some(id) = super::aliases::leaf(&self.heap, &root, &keys, last.as_ref()) {
                         return self.assign_tracked_reference(id,&v).map(|()| None);
                     }
+                }
+                if super::super::array_path::false_on_write_path(&root, &keys) {
+                    self.false_array_deprecation(f)?;
                 }
                 // Drop the temporary read handle before updating an unchanged
                 // local slot. Shared arrays still use DataCore copy-on-write.
@@ -656,7 +689,11 @@ impl Request {
 
     pub(super) fn store_place(&mut self, f: &mut Frame, p: Place, value: V) -> R<()> {
         match p {
+            Place::Global(k) => return self.write_global_slot(f, k, value),
             Place::Var(k) => {
+                if f.entry && self.globals.contains_key(&k) {
+                    return self.write_global_slot(f, k, value);
+                }
                 let dst = if global(&k) {
                     &mut self.globals
                 } else {
@@ -746,7 +783,7 @@ impl Request {
             if name == "$this" {
                 return self.raise_error("Cannot re-assign $this".into());
             }
-            let vars = if global(&name) { &mut self.globals } else { &mut frame.vars };
+            let vars = if self.uses_global_slot(frame, &name) { &mut self.globals } else { &mut frame.vars };
             vars.insert(name,V::Reference(reference));
             return Ok(());
         }
@@ -778,6 +815,13 @@ impl Request {
     }
 
     fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
+        if t.len() == 2 && s(t, 0) == "$GLOBALS" && s(t, 1) == "[" {
+            let name = self.global_name(f, t[1].body())?;
+            let value = self.globals.get(&name).map_or(V::Null, V::share);
+            let cell = self.heap.reference_for(&value).map_err(|_| "global reference capacity")?;
+            self.write_global_slot(f, name, V::Reference(cell))?;
+            return Ok(V::Reference(cell));
+        }
         if t.len() == 1 && s(t, 0) == "$this" {
             let object = self.read_variable(f, "$this")?;
             if !matches!(object, V::Object(_)) {
@@ -788,7 +832,7 @@ impl Request {
         }
         if t.len() == 1 && s(t, 0).starts_with('$') && s(t, 0) != "$this" {
             let k = self.variable_name(f, &t[0], true)?;
-            let vars = if global(&k) {
+            let vars = if self.uses_global_slot(f, &k) {
                 &mut self.globals
             } else {
                 &mut f.vars
@@ -850,55 +894,8 @@ impl Request {
         }
         if t.len() > 1 && s(t, t.len() - 1) == "[" {
             let base = &t[..t.len() - 1];
-            let input = if base.len() == 1 && s(base, 0).starts_with('$') {
-                let name = self.variable_name(f, &base[0], true)?;
-                self.read_variable_mode(f, &name, Access::Coalesce)?
-            } else {
-                self.eval(f, base)?
-            };
-            let mut a = match input {
-                V::Array(a) => a,
-                V::Null => self.array(),
-                V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
-                V::Object(object) if self.object_class(&V::Object(object))?.eq_ignore_ascii_case("WeakMap") => {
-                    let key = self.map_write_offset(f, &V::Object(object), t[t.len() - 1].body())?;
-                    return self.bind_weak_map_value(object, key).map(V::Reference);
-                }
-                obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
-                    let key = self.eval(f, t[t.len() - 1].body())?;
-                    let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;
-                    if !matches!(value, V::Object(_) | V::Reference(_)) {
-                        return Err("non-addressable overloaded offset".into());
-                    }
-                    // A by-value offsetGet returning an object preserves its
-                    // identity. Rebinding the local cell cannot replace the offset.
-                    return Ok(V::Reference(
-                        self.heap
-                            .reference_for(&value)
-                            .map_err(|_| "overloaded offset")?,
-                    ));
-                }
-                _ => return Err("expected reference array".into()),
-            };
-            if t[t.len() - 1].body().is_empty() {
-                let id = self
-                    .heap
-                    .reference_for(&V::Null)
-                    .map_err(|_| "append reference")?;
-                a.append(V::Reference(id))
-                    .map_err(|_| "array append reference")?;
-                self.assign(f, base, V::Array(a))?;
-                return Ok(V::Reference(id));
-            }
-            let key = key(&self.eval(f, t[t.len() - 1].body())?)?;
-            let id = self
-                .heap
-                .reference_for(a.get(&key).unwrap_or(&V::Null))
-                .map_err(|_| "offset reference")?;
-            a.set(key, V::Reference(id))
-                .map_err(|_| "array reference")?;
-            self.assign(f, base, V::Array(a))?;
-            return Ok(V::Reference(id));
+            let input = self.reference_offset_base(f, base)?;
+            return self.bind_offset_reference(f, base, t[t.len() - 1].body(), input);
         }
         if t.len() >= 2 && t.last().is_some_and(|token| token.s() == "(")
             && mano_amiga::operator(t).is_none()
@@ -1189,12 +1186,11 @@ impl Request {
                     .map_err(|_| "reference")?
                     .share();
                 let name = self.variable_name(f, &a[0], true)?;
-                let vars = if global(&name) {
-                    &mut self.globals
+                if self.uses_global_slot(f, &name) {
+                    self.write_global_slot(f, name, reference)?;
                 } else {
-                    &mut f.vars
-                };
-                vars.insert(name, reference);
+                    f.vars.insert(name, reference);
+                }
                 return Ok(result);
             }
             if op == "=" && a.len() >= 3 && s(a, a.len() - 2) == "->" {
@@ -1237,6 +1233,11 @@ impl Request {
                     return self.write_static(f, &owner, &field, value);
                 }
                 return self.assign_value(f, a, value.share()).map(|assigned| assigned.unwrap_or(value));
+            }
+            if rank(op) == 1 && op != "??="
+                && a.len() > 1 && a.last().is_some_and(|token| token.s() == "[" && token.body().is_empty())
+            {
+                return self.update_appended_value(f, a, op, b);
             }
             if op == "??=" {
                 if let Some(value) = self.coalesce_location(f, a, b)? {
@@ -1456,6 +1457,10 @@ impl Request {
             literal(raw)?
         } else if let Some(raw) = first.strip_prefix('"') {
             self.interpolate(f, raw)?
+        } else if first == "$GLOBALS" && s(t, 1) == "[" {
+            let name = self.global_name(f, t[1].body())?;
+            i = 2;
+            self.read_global_slot(f, &name, how)?
         } else if first.starts_with('$') {
             let name = self.variable_name(f, &t[0], false)?;
             self.read_variable_mode(f, &name, how)?
@@ -1944,6 +1949,8 @@ impl Request {
                     "LC_MONETARY" => V::Int(4),
                     "LC_MESSAGES" => V::Int(5),
                     "LC_ALL" => V::Int(6),
+                    "ARRAY_FILTER_USE_BOTH" => V::Int(1),
+                    "ARRAY_FILTER_USE_KEY" => V::Int(2),
                     "SORT_REGULAR" => V::Int(0),
                     "SORT_NUMERIC" => V::Int(1),
                     "SORT_STRING" => V::Int(2),

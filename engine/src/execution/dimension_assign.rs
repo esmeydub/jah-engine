@@ -47,14 +47,14 @@ impl Context<'_> {
                 Value::Array(a) => {
                     let mut child=match a.get(first) {
                         Some(v @ (Value::Array(_) | Value::Bytes(_))) => v.share(),
-                        None | Some(Value::Null) => Value::Array(empty_array(self.mode)),
+                        None | Some(Value::Null | Value::Bool(false)) => Value::Array(empty_array(self.mode)),
                         _ => return Err(Error::UnsupportedOperands),
                     };
                     self.assign_rebuild(&mut child,rest,key,rhs)?;
                     a.set(first.clone(),child).map_err(|(e,_)|Error::Data(e))?;
                     Ok(())
                 },
-                Value::Null | Value::Undefined => {
+                Value::Null | Value::Undefined | Value::Bool(false) => {
                     let mut next=Value::Array(empty_array(self.mode));
                     self.assign_rebuild(&mut next,parents,key,rhs)?;
                     *target=next;

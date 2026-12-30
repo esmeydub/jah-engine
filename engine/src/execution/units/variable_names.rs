@@ -5,7 +5,45 @@ pub(super) fn indirect(spelling: &str) -> bool {
     spelling.starts_with("$$") || spelling == "${"
 }
 
+pub(super) fn literal_global_name(key: &Tokens) -> Option<String> {
+    let [token] = key else { return None; };
+    let raw = token.s();
+    let double = raw.starts_with('"');
+    if double && raw.contains('$') {
+        return None;
+    }
+    if double || raw.starts_with('\'') {
+        let decoded = crate::compiler::units::decode(raw.get(1..)?, double).ok()?;
+        return Some(format!("${decoded}"));
+    }
+    None
+}
+
 impl Request {
+    pub(super) fn global_name(&mut self, frame: &mut Frame, key: &Tokens) -> R<String> {
+        let value = self.eval(frame, key)?;
+        let name = self.variable_key(frame, value)?;
+        Ok(format!("${name}"))
+    }
+
+    pub(super) fn write_global_slot(&mut self, frame: &mut Frame, name: String, value: V) -> R<()> {
+        if name == "$GLOBALS" {
+            return self.raise_error("Cannot re-assign $GLOBALS".into());
+        }
+        if !matches!(value, V::Undefined | V::Reference(_)) {
+            if let Some(V::Reference(cell)) = self.globals.get(&name) {
+                let cell = *cell;
+                self.assign_tracked_reference(cell, &value)?;
+                return Ok(());
+            }
+        }
+        if frame.entry {
+            frame.vars.insert(name.clone(), value.share());
+        }
+        self.globals.insert(name, value);
+        Ok(())
+    }
+
     pub(super) fn variable_key(&mut self, frame: &Frame, value: V) -> R<String> {
         let value = self.cast_value(frame, "string", value)?;
         let key = string(&value)?;
