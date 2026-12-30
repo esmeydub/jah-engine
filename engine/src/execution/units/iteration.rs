@@ -122,6 +122,9 @@ impl Request {
         let target = seek(destination, "=>").map_or(destination, |index| &destination[index + 1..]);
         let by_reference = s(target, 0) == "&" || super::destructuring::references(target);
         if let V::Object(object) = &value {
+            if self.object_maps.contains_key(object) {
+                return self.object_map_cursor(*object, by_reference);
+            }
             let class = self.object_class(&value)?;
             if !self.is_a(&class, "Traversable") {
                 return self.property_cursor(frame, *object, by_reference)

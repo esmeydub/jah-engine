@@ -3,10 +3,8 @@ use super::*;
 
 pub(super) fn encode(request: &mut Request, id: ObjectId) -> R<PhpArray> {
     let map = request.object_maps.get(&id).ok_or("uninitialized object storage")?;
-    let mut items: Vec<_> = map.values().collect();
-    items.sort_unstable_by_key(|(_, _, order)| *order);
     let mut pairs = request.array();
-    for (key, value, _) in items {
+    for (_, key, value) in map.entries() {
         pairs.append(key.share()).map_err(|_| "object storage payload limit")?;
         pairs.append(value.share()).map_err(|_| "object storage payload limit")?;
     }
@@ -26,7 +24,7 @@ impl Request {
         if pairs.len() % 2 != 0 {
             return self.native_exception("UnexpectedValueException", "Incomplete or ill-typed serialization data".into());
         }
-        let mut map = Map::new();
+        let mut map = object_map_store::Store::default();
         for index in (0..pairs.len()).step_by(2) {
             let key = pairs.get(&Key::int(index as i64));
             let value = pairs.get(&Key::int((index + 1) as i64));
@@ -36,8 +34,7 @@ impl Request {
             let V::Object(key) = self.heap.dereference(key).map_err(|_| "object storage key")? else {
                 return self.native_exception("UnexpectedValueException", "Non-object key".into());
             };
-            let order = map.get(key).map_or(index, |entry: &(V, V, usize)| entry.2);
-            map.insert(*key, (V::Object(*key), value.share(), order));
+            map.set(*key, value.share())?;
         }
         for index in 0..properties.len() {
             let (key, value) = properties.entry(index).ok_or("object storage property")?;

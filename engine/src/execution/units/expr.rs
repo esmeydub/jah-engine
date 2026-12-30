@@ -528,6 +528,10 @@ impl Request {
                 Place::Property(object, field) => {
                     let object = self.lazy_property_access(*object, field)?;
                     self.check_readonly_indirection(object, field)?;
+                    let class = self.object_class(&V::Object(object))?;
+                    if object_map_contracts::rejects_dynamic_properties(&class) {
+                        return self.raise_error(format!("Cannot create dynamic property {class}::${field}"));
+                    }
                     if self.visible(object, field, f) {
                         if let Some(hook) = self.accessor(f, object, field, false)? {
                             let result = self.run_accessor_result(object, &hook, None, hook.ctx.returns_ref)?;
@@ -561,14 +565,18 @@ impl Request {
                 }
                 return Ok(Some(assigned));
             }
-            if let V::Object(_) = root {
+            if let V::Object(object) = root {
+                if t.len() - end > 1 && self.object_class(&root)?.eq_ignore_ascii_case("WeakMap") {
+                    self.write_weak_map_dimensions(f, object, &t[end..], v)?;
+                    return Ok(None);
+                }
                 for x in &t[end..t.len() - 1] {
                     if !matches!(root, V::Object(_))
                         || !self.is_a(&self.object_class(&root)?, "ArrayAccess")
                     {
                         return Err("indirect modification".into());
                     }
-                    let offset = self.eval(f, x.body())?;
+                    let offset = self.map_write_offset(f, &root, x.body())?;
                     root = self.dispatch(f, &root, "offsetGet", vec![offset])?;
                 }
                 let end = t.len() - 1;
@@ -577,11 +585,7 @@ impl Request {
                 {
                     return Err("indirect offset write".into());
                 }
-                let offset = if t[end].body().is_empty() {
-                    V::Null
-                } else {
-                    self.eval(f, t[end].body())?
-                };
+                let offset = self.map_write_offset(f, &root, t[end].body())?;
                 if matches!(v, V::Undefined) {
                     self.dispatch(f, &root, "offsetUnset", vec![offset])?;
                 } else {
@@ -810,6 +814,9 @@ impl Request {
             let name = self.field_name(f, &t[t.len() - 1])?;
             let id = self.lazy_property_access(id, &name)?;
             let class = self.object_class(&V::Object(id))?;
+            if object_map_contracts::rejects_dynamic_properties(&class) {
+                return self.raise_error(format!("Cannot create dynamic property {class}::${name}"));
+            }
             if let Some(reference) = self.check_field_reference(f,&class,id,&name)? {
                 return Ok(reference);
             }
@@ -853,6 +860,10 @@ impl Request {
                 V::Array(a) => a,
                 V::Null => self.array(),
                 V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
+                V::Object(object) if self.object_class(&V::Object(object))?.eq_ignore_ascii_case("WeakMap") => {
+                    let key = self.map_write_offset(f, &V::Object(object), t[t.len() - 1].body())?;
+                    return self.bind_weak_map_value(object, key).map(V::Reference);
+                }
                 obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
                     let key = self.eval(f, t[t.len() - 1].body())?;
                     let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;

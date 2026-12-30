@@ -141,6 +141,9 @@ impl Request {
             .property(object, name.as_bytes())
             .map_err(|_| "property write access")?;
         let Some(owner) = self.reflected_property_owner(class, name) else {
+            if !removing && object_map_contracts::rejects_dynamic_properties(class) {
+                return self.raise_error(format!("Cannot create dynamic property {class}::${name}"));
+            }
             if !removing && value.is_none() && !self.is_a(class, "stdClass") {
                 let mut ancestor = class;
                 let mut ordinary = false;

@@ -16,6 +16,8 @@ use std::{
 };
 mod array_object;
 mod object_iterator;
+mod object_map_contracts;
+mod object_map_store;
 mod object_walk;
 mod array_cursor;
 mod anonymous_classes;
@@ -428,7 +430,7 @@ struct Class {
 struct Names<'a>(
     &'a Map<ObjectId, String>,
     &'a Map<String, Class>,
-    &'a Map<ObjectId, Map<ObjectId, (V, V, usize)>>,
+    &'a Map<ObjectId, object_map_store::Store>,
     &'a Map<ObjectId, lazy_objects::State>,
     &'a Map<ObjectId, array_object::Storage>,
     &'a Map<ObjectId, streams::Stream>,
@@ -467,9 +469,7 @@ impl super::var_dump::RuntimeNames for Names<'_> {
         if !self.0.get(&id)?.eq_ignore_ascii_case("WeakMap") {
             return None;
         }
-        let mut entries: Vec<_> = self.2.get(&id)?.values().collect();
-        entries.sort_by_key(|(_, _, order)| *order);
-        Some(entries.into_iter().map(|(k, v, _)| (k, v)).collect())
+        Some(self.2.get(&id)?.entries().map(|(_, key, value)| (key, value)).collect())
     }
     fn class_name(&self, id: ObjectId) -> Option<&str> {
         let name = self.0.get(&id)?;
@@ -517,7 +517,7 @@ struct Request {
     lazy_objects: Map<ObjectId, lazy_objects::State>,
     debug_active: HashSet<ObjectId>,
     json_error: Option<json_values::Failure>,
-    object_maps: Map<ObjectId, Map<ObjectId, (V, V, usize)>>,
+    object_maps: Map<ObjectId, object_map_store::Store>,
     array_objects: Map<ObjectId, array_object::Storage>,
     generators: Map<ObjectId, generators::Generator>,
     fibers: Map<ObjectId, fibers::State>,
@@ -1009,13 +1009,13 @@ impl Request {
                 }
             }
             for (id, map) in &self.object_maps {
-                for (key, (k, v, _)) in map {
+                for (key, k, v) in map.entries() {
                     if self
                         .objects
                         .get(id)
                         .is_some_and(|n| n.eq_ignore_ascii_case("WeakMap"))
                     {
-                        entries.push((*id, *key, v))
+                        entries.push((*id, key, v))
                     } else {
                         entries.push((*id, *id, k));
                         entries.push((*id, *id, v))
@@ -1093,7 +1093,7 @@ impl Request {
         self.lazy_objects.retain(|id, _| self.heap.is_live(*id));
         self.array_objects.retain(|id, _| self.heap.is_live(*id));
         self.object_maps.retain(|id, map| {
-            map.retain(|key, _| self.heap.is_live(*key));
+            map.retain(|key| self.heap.is_live(key));
             self.heap.is_live(*id)
         });
         self.spl.retain(|id, _| self.heap.is_live(*id));

@@ -70,7 +70,9 @@ const INTERFACES: &[&str] = &[
 
 pub(super) fn builtin_parents(name: &str) -> &'static [&'static str] {
     match name {
-        "weakmap" | "splobjectstorage" | "splfixedarray" => &["ArrayAccess", "Countable"],
+        "weakmap" => &["ArrayAccess", "Countable", "IteratorAggregate"],
+        "splobjectstorage" => &["ArrayAccess", "Countable", "Iterator"],
+        "splfixedarray" => &["ArrayAccess", "Countable"],
         "arrayobject" => &["ArrayAccess", "Countable", "IteratorAggregate"],
         "datetime" | "datetimeimmutable" => &["DateTimeInterface"],
         "reflectionfunction" | "reflectionmethod" => &["ReflectionFunctionAbstract"],

@@ -580,7 +580,7 @@ impl Request {
             return self.wrap_sensitive(obj, args.first().ok_or("sensitive parameter value is required")?);
         }
         if name.eq_ignore_ascii_case("WeakReference") {
-            return Err("weak references require create".into());
+            return self.reject_weak_reference_constructor(obj);
         }
         if name.eq_ignore_ascii_case("SplFixedArray") {
             let size = match args.first() {
@@ -593,7 +593,7 @@ impl Request {
             return Ok(V::Object(obj));
         }
         if name.eq_ignore_ascii_case("WeakMap") || name.eq_ignore_ascii_case("SplObjectStorage") {
-            self.object_maps.insert(obj, Map::new());
+            self.object_maps.insert(obj, object_map_store::Store::default());
             return Ok(V::Object(obj));
         }
         if name.eq_ignore_ascii_case("ArrayIterator") && matches!(args.first(), Some(V::Object(_))) {
@@ -987,10 +987,17 @@ impl Request {
             }
         }
         if class.eq_ignore_ascii_case("WeakReference") {
-            if name == "create" {
-                let Some(V::Object(id)) = args.first() else {
-                    return Err("weak target".into());
+            if name.eq_ignore_ascii_case("create") {
+                let Some(value) = args.first() else {
+                    return self.native_exception("ArgumentCountError", "WeakReference::create() expects exactly 1 argument, 0 given".into());
                 };
+                let V::Object(id) = value else {
+                    let kind = self.value_type(value)?;
+                    return self.native_exception("TypeError", format!("WeakReference::create(): Argument #1 ($object) must be of type object, {kind} given"));
+                };
+                if self.resource(value).is_some() {
+                    return self.native_exception("TypeError", "WeakReference::create(): Argument #1 ($object) must be of type object, resource given".into());
+                }
                 if let Some((r, _)) = self.weak_refs.iter().find(|(_, v)| *v == id) {
                     return Ok(V::Object(*r));
                 }
@@ -998,7 +1005,7 @@ impl Request {
                 self.weak_refs.insert(r, *id);
                 return Ok(V::Object(r));
             }
-            if name == "get" {
+            if name.eq_ignore_ascii_case("get") {
                 let V::Object(o) = target else {
                     return Err("weak receiver".into());
                 };
@@ -1013,31 +1020,8 @@ impl Request {
             if class.eq_ignore_ascii_case("SensitiveParameterValue") {
                 return self.sensitive_method(*o, name);
             }
-            if let Some(map) = self.object_maps.get_mut(o) {
-                if name == "count" {
-                    return Ok(V::Int(map.len() as i64));
-                }
-                let Some(V::Object(k)) = args.first() else {
-                    return Err("expected weak key".into());
-                };
-                return match name {
-                    "offsetGet" => map
-                        .get(k)
-                        .map(|(_, v, _)| v.share())
-                        .ok_or_else(|| "missing weak key".into()),
-                    "offsetExists" | "contains" => Ok(V::Bool(map.contains_key(k))),
-                    "offsetSet" | "attach" => {
-                        let key = V::Object(*k);
-                        let order = map.get(k).map_or(usize::MAX - self.work, |v| v.2);
-                        map.insert(*k, (key, args.get(1).map_or(V::Null, V::share), order));
-                        Ok(V::Null)
-                    }
-                    "offsetUnset" | "detach" => {
-                        map.remove(k);
-                        Ok(V::Null)
-                    }
-                    _ => Err("weak map method".into()),
-                };
+            if self.object_maps.contains_key(o) {
+                return self.call_object_map(*o, class, name, &args);
             }
             if matches!(name, "getTrace" | "getTraceAsString" | "getLine" | "getFile" | "getCode" | "getPrevious" | "getSeverity" | "__toString")
                 && self.is_a(&class, "Throwable") && self.method(&class, name).is_none()

@@ -37,6 +37,7 @@ pub(super) enum Cursor {
     Array(std::vec::IntoIter<Pair>),
     Object(V, bool, bool, bool),
     Properties(Box<property_iteration::PropertyCursor>),
+    Map(object_map_store::Cursor),
 }
 impl Cursor {
     fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
@@ -48,6 +49,7 @@ impl Cursor {
                 }
             }
             Self::Object(o, ..) => r.push(o),
+            Self::Map(cursor) => r.push(&cursor.owner),
             Self::Properties(cursor) => cursor.roots(r),
         }
     }
@@ -148,6 +150,9 @@ impl Request {
             let V::Object(id) = source else {
                 return Err("expected iterable".into());
             };
+            if self.object_maps.contains_key(&id) {
+                return self.object_map_cursor(id, false);
+            }
             let name = self.objects.get(&id).ok_or("iterator object")?;
             if self.is_a(name, "IteratorAggregate") {
                 let class = name.clone();
@@ -188,6 +193,7 @@ impl Request {
         match cursor {
             Cursor::Array(it) => Ok(it.next()),
             Cursor::Properties(cursor) => self.pull_property(cursor),
+            Cursor::Map(cursor) => self.pull_object_map(cursor),
             Cursor::Object(obj, started, delegate, reference) => {
                 let backing_iterator = match &*obj {
                     V::Object(iterator) if *reference => Some(*iterator),
