@@ -2785,7 +2785,7 @@ fn execute_into<'a>(
             Instruction::DimensionAssign { root, property, parents, key, src, result } => {
                 let v=read_value!(*src)?;
                 if !compound_value(v) {return Err(Error::UnsupportedValue);}
-                let v=v.share();
+                let mut v=v.share();
                 let path=if element_domain{array_path::PathKeys::Empty}else{read_keys(&heap,&slots,parents)?};
                 // Preserve the raw final offset: array keys and string offsets differ.
                 let mut k=read_value!(*key)?.share();
@@ -2793,25 +2793,70 @@ fn execute_into<'a>(
                     if matches!(k,Value::Bytes(_)|Value::Object(_)|Value::Array(_)) && source.is_some_and(|s|s.settings.is_some()) && matches!(read_raw(&heap,&slots,*root)?,Value::Bytes(_)) {
                         k=checked_string_key!('dispatch,&k);
                     }
-                    if let Value::Float(number) = &k {
-                        if source.is_some_and(|s|s.settings.is_some()) {
-                            match read_raw(&heap,&slots,*root)? {
-                                Value::Array(_)|Value::Undefined|Value::Null => k = Value::Int(float_offset!(*number)),
-                                Value::Bytes(_) => k = string_index!(*number),
+                    if let Value::Float(number) = k {
+                        if source.is_some_and(|source| source.settings.is_some()) {
+                            match read_raw(&heap, &slots, *root)? {
+                                Value::Array(_) | Value::Undefined | Value::Null => k = Value::Int(float_offset!(number)),
+                                Value::Bytes(_) => k = string_index!(number),
                                 _ => {}
                             }
                         }
                     }
-                    match read_raw(&heap,&slots,*root)? {
-                        Value::Bytes(s) if (php_fatal || has_handlers)
-                            && matches!(&k,Value::Int(i) if *i>=0 || i.unsigned_abs()<=s.len() as u64)
-                            && matches!(&v,Value::Bytes(b) if b.len()==0) => {
-                            let class = ThrowableClass::Error;
-                            let message = ByteString::from_bytes(
-                                b"Cannot assign an empty string to a string offset", limits.string_bytes)?;
-                            route_exception!('dispatch,Raised::Described {
-                                class, terminal:Error::UncaughtThrown(class), message, trace:None
-                            },None);
+                    if source.is_some_and(|source| source.settings.is_some())
+                        && matches!(read_raw(&heap, &slots, *root)?, Value::Bytes(_))
+                        && matches!(k, Value::Null | Value::Undefined | Value::Bool(_))
+                    {
+                        if let Some(source) = warning_source.filter(|_| show_warnings) {
+                            diagnostics::Context { source, body: trace_body, pc }.warning(
+                                output, output_limit, &[b"String offset cast occurred"],
+                            )?;
+                        }
+                        k = Value::Int(i64::from(matches!(k, Value::Bool(true))));
+                    }
+                    match read_raw(&heap, &slots, *root)? {
+                        Value::Bytes(s) if warning_source.is_some() || php_fatal || has_handlers => {
+                            if let Value::Int(index) = &k {
+                                let index = *index;
+                                if string_offset::before_start(s, index) {
+                                    if let Some(source) = warning_source.filter(|_| show_warnings) {
+                                        diagnostics::Context { source, body: trace_body, pc }
+                                            .warning(output, output_limit, &[format!("Illegal string offset {index}").as_bytes()])?;
+                                    }
+                                    if let Some(destination) = result {
+                                        write(&mut heap, &mut slots, *destination, Value::Null)?;
+                                    }
+                                    pc = pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                                    continue 'dispatch;
+                                }
+                                if string_offset::rhs_byte(&v).is_err() {
+                                    let precision = source.and_then(|source| source.settings)
+                                        .map_or(14, |settings| settings.precision());
+                                    let rhs = string_offset::diagnostic_rhs(&v, limits.string_bytes, precision)?;
+                                    if rhs.array_cast {
+                                        if let Some(source) = warning_source.filter(|_| show_warnings) {
+                                            diagnostics::Context { source, body: trace_body, pc }.warning(
+                                                output, output_limit, &[b"Array to string conversion"],
+                                            )?;
+                                        }
+                                    }
+                                    let Some(first_byte) = rhs.first_byte else {
+                                        let class = ThrowableClass::Error;
+                                        let message = ByteString::from_bytes(
+                                            b"Cannot assign an empty string to a string offset", limits.string_bytes)?;
+                                        route_exception!('dispatch, Raised::Described {
+                                            class, terminal: Error::UncaughtThrown(class), message, trace: None
+                                        }, None);
+                                    };
+                                    if rhs.truncated {
+                                        if let Some(source) = warning_source.filter(|_| show_warnings) {
+                                            diagnostics::Context { source, body: trace_body, pc }.warning(
+                                                output, output_limit, &[b"Only the first byte will be assigned to the string offset"],
+                                            )?;
+                                        }
+                                    }
+                                    v = Value::Bytes(first_byte);
+                                }
+                            }
                         }
                         Value::Object(id)=>object_offset!('dispatch,id),
                         Value::Array(_)|Value::Undefined|Value::Null if matches!(k,Value::Object(_)|Value::Array(_))=>{

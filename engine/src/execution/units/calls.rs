@@ -1047,10 +1047,7 @@ impl Request {
                 }
             }
             if name == "getMessage" && self.is_a(&class, "Throwable") {
-                return match self.heap.property(*o, b"message").map_err(|_| "message")? {
-                    Some(v) => Ok(v.share()),
-                    None => text(""),
-                };
+                return self.native_throwable_message(*o, caller);
             }
             if class == "ReflectionClassConstant" {
                 return self.reflected_class_constant(*o, name, &args);

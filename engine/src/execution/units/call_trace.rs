@@ -1,5 +1,6 @@
-//! Source locations, stack inspection and uncaught Throwable rendering.
+//! Source locations and stack inspection.
 use super::*;
+mod throwable_display;
 
 #[derive(Clone, Copy)]
 pub(super) struct Site {
@@ -196,6 +197,9 @@ impl CallTrace {
         if let Some(prefix) = context.function.strip_suffix("{closure}") {
             let line = context.declaration_line.unwrap_or(1);
             format!("{prefix}{{closure:{}:{line}}}", context.file.display())
+        } else if let Some(alias) = &context.alias_name {
+            let class = anonymous_classes::display(&context.class).unwrap_or(&context.class);
+            format!("{class}::{alias}")
         } else if let Some(class) = anonymous_classes::display(&context.class) {
             context.method.strip_prefix(&context.class)
                 .map_or_else(|| context.method.clone(), |method| format!("{class}{method}"))
@@ -372,13 +376,13 @@ impl Request {
             return format!("{prefix}{{closure:{}:{line}}}", context.file.display());
         }
         if !qualified || frame.context.class.is_empty() {
-            return frame.context.function.clone();
+            return frame.context.exposed_function_name().into();
         }
         format!(
             "{}{}{}",
             frame.context.class,
             if frame.is_instance_call() { "->" } else { "::" },
-            frame.context.function
+            frame.context.exposed_function_name()
         )
     }
 
@@ -500,146 +504,6 @@ impl Request {
         Ok(V::Null)
     }
 
-    pub(super) fn throwable_detail(&self, object: ObjectId, name: &str) -> Option<R<V>> {
-        if !matches!(
-            name,
-            "getTrace"
-                | "getTraceAsString"
-                | "getLine"
-                | "getFile"
-                | "getCode"
-                | "getPrevious"
-                | "getSeverity"
-                | "__toString"
-        ) {
-            return None;
-        }
-        Some((|| {
-            let record = self.call_trace.raised.get(&object);
-            let origin = record.and_then(|entry| entry.origin.as_ref());
-            let frames = record.map_or(&[][..], |entry| entry.trace.as_slice());
-            match name {
-                "getTrace" => self.frames_array(
-                    frames,
-                    if self.settings.ignores_exception_arguments() {
-                        2
-                    } else {
-                        0
-                    },
-                    usize::MAX,
-                ),
-                "getTraceAsString" => text(&self.stack_text(frames)),
-                "getLine" => Ok(V::Int(self.throwable_location(object)?.map_or_else(
-                    || origin.map_or(0, |site| self.call_trace.line(site) as i64),
-                    |(_, line)| line,
-                ))),
-                "getFile" => text(&self.throwable_location(object)?.map_or_else(
-                    || {
-                        origin.map_or_else(String::new, |site| {
-                            self.call_trace.file(site).to_string_lossy().into_owned()
-                        })
-                    },
-                    |(file, _)| file,
-                )),
-                "getSeverity" => self
-                    .heap
-                    .property(object, b"severity")
-                    .map_err(|_| "exception severity".into())
-                    .and_then(|severity| {
-                        severity
-                            .map(V::share)
-                            .ok_or_else(|| "exception has no severity".into())
-                    }),
-                "getCode" | "getPrevious" => {
-                    let key = if name == "getCode" {
-                        "code"
-                    } else {
-                        "previous"
-                    };
-                    Ok(self
-                        .heap
-                        .property(object, key.as_bytes())
-                        .map_err(|_| "exception field")?
-                        .map_or(
-                            if name == "getCode" {
-                                V::Int(0)
-                            } else {
-                                V::Null
-                            },
-                            V::share,
-                        ))
-                }
-                "__toString" => text(&self.throwable_text(object, false)?),
-                _ => Err("exception method".into()),
-            }
-        })())
-    }
-
-    fn throwable_text(&self, object: ObjectId, fatal: bool) -> R<String> {
-        let mut chain = vec![object];
-        while let Some(&current) = chain.last() {
-            let previous = self
-                .heap
-                .property(current, b"previous")
-                .map_err(|_| "previous exception")?;
-            let Some(V::Object(previous)) = previous else {
-                break;
-            };
-            if chain.len() >= 128 || chain.contains(previous) {
-                break;
-            }
-            chain.push(*previous);
-        }
-        let mut output = String::new();
-        let prefix = if fatal {
-            "\nFatal error: Uncaught "
-        } else {
-            ""
-        };
-        output.push_str(prefix);
-        for id in chain.into_iter().rev() {
-            let class = self.object_class(&V::Object(id))?;
-            let message = self
-                .heap
-                .property(id, b"message")
-                .map_err(|_| "exception message")?
-                .map(string)
-                .transpose()?
-                .unwrap_or_default();
-            let record = self.call_trace.raised.get(&id);
-            let origin = record.and_then(|entry| entry.origin.as_ref());
-            let frames = record.map_or(&[][..], |entry| entry.trace.as_slice());
-            let (file, line) = self.throwable_location(id)?.unwrap_or_else(|| {
-                (
-                    origin.map_or_else(
-                        || "[no active file]".into(),
-                        |site| self.call_trace.file(site).to_string_lossy().into_owned(),
-                    ),
-                    origin.map_or(0, |site| self.call_trace.line(site) as i64),
-                )
-            });
-            if output.len() != prefix.len() {
-                output.push_str("\n\nNext ");
-            }
-            let detail = if message.is_empty() {
-                String::new()
-            } else {
-                format!(": {message}")
-            };
-            let stack = self.stack_text(frames);
-            output.push_str(&format!(
-                "{class}{detail} in {file}:{line}\nStack trace:\n{stack}"
-            ));
-            if fatal && id == object {
-                output.push_str(&format!("\n  thrown in {file} on line {line}\n"));
-            }
-            if output.len() > OUTPUT_LIMIT {
-                return Err("exception trace output limit".into());
-            }
-        }
-        Ok(output)
-    }
-
     pub(super) fn complete_phase<T>(&mut self, result: R<T>) -> R<()> {
         let Err(error) = result else {
             return Ok(());
@@ -667,22 +531,7 @@ impl Request {
         }
     }
 
-    fn finish_uncaught(&mut self) -> R<bool> {
-        if !self.settings.uses_native_fatal() {
-            return Ok(false);
-        }
-        let Some(V::Object(object)) = self.thrown.take() else {
-            return Ok(false);
-        };
-        if self.settings.displays(crate::ini::Settings::E_ERROR) {
-            let message = self.throwable_text(object, true)?;
-            crate::memory::reserve(&mut self.output, message.len(), OUTPUT_LIMIT)
-                .map_err(|_| "fatal output limit")?;
-            self.output.extend(message.as_bytes());
-        }
-        self.exit_status = Some(255);
-        Ok(true)
-    }
+
 }
 
 

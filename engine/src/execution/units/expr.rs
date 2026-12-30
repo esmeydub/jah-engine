@@ -492,8 +492,12 @@ impl Request {
         }
     }
     pub(super) fn assign(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<()> {
+        self.assign_value(f, t, v).map(|_| ())
+    }
+
+    fn assign_value(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<Option<V>> {
         if destructuring::pattern(t).is_some() {
-            return self.destructure(f, t, &mut v.share(), 0);
+            return self.destructure(f, t, &mut v.share(), 0).map(|()| None);
         }
         let mut end = t.len();
         while end > 0 && s(t, end - 1) == "[" {
@@ -546,6 +550,17 @@ impl Request {
                 }
                 _ => self.read(f, &p)?,
             };
+            if let V::Bytes(bytes) = root {
+                let (updated, assigned) = self.write_string_dimension(f, bytes, &t[end..], v)?;
+                if let Some(bytes) = updated {
+                    if let Some(cell) = hook_cell {
+                        self.assign_tracked_reference(cell, &V::Bytes(bytes))?;
+                    } else {
+                        self.store_place(f, p, V::Bytes(bytes))?;
+                    }
+                }
+                return Ok(Some(assigned));
+            }
             if let V::Object(_) = root {
                 for x in &t[end..t.len() - 1] {
                     if !matches!(root, V::Object(_))
@@ -572,7 +587,7 @@ impl Request {
                 } else {
                     self.dispatch(f, &root, "offsetSet", vec![offset, v])?;
                 }
-                return Ok(());
+                return Ok(None);
             }
             let mut keys = Vec::new();
             for (i, x) in t[end..].iter().enumerate() {
@@ -605,7 +620,7 @@ impl Request {
                 };
                 if !matches!(v, V::Reference(_)) {
                     if let Some(id) = super::aliases::leaf(&self.heap, &root, &keys, last.as_ref()) {
-                        return self.assign_tracked_reference(id,&v);
+                        return self.assign_tracked_reference(id,&v).map(|()| None);
                     }
                 }
                 // Drop the temporary read handle before updating an unchanged
@@ -617,7 +632,7 @@ impl Request {
                             if matches!(&*slot,V::Array(current) if current.shares_storage(snapshot)){
                                 drop(root);
                                 return super::super::set_array_value(slot,&keys,last,v,self.mode)
-                                    .map_err(|e|format!("array assignment {e:?}"));
+                                    .map(|()| None).map_err(|e|format!("array assignment {e:?}"));
                             }
                         }
                     }
@@ -626,13 +641,13 @@ impl Request {
                     .map_err(|e| format!("array assignment {e:?}"))?;
             }
             if let Some(cell) = hook_cell {
-                return self.assign_tracked_reference(cell, &root);
+                return self.assign_tracked_reference(cell, &root).map(|()| None);
             }
             root
         } else {
             v
         };
-        self.store_place(f, p, value)
+        self.store_place(f, p, value).map(|()| None)
     }
 
     pub(super) fn store_place(&mut self, f: &mut Frame, p: Place, value: V) -> R<()> {
@@ -837,6 +852,7 @@ impl Request {
             let mut a = match input {
                 V::Array(a) => a,
                 V::Null => self.array(),
+                V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
                 obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
                     let key = self.eval(f, t[t.len() - 1].body())?;
                     let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;
@@ -1209,8 +1225,7 @@ impl Request {
                     let owner = self.static_owner(f, &class, &field, false)?;
                     return self.write_static(f, &owner, &field, value);
                 }
-                self.assign(f, a, value.share())?;
-                return Ok(value);
+                return self.assign_value(f, a, value.share()).map(|assigned| assigned.unwrap_or(value));
             }
             if op == "??=" {
                 if let Some(value) = self.coalesce_location(f, a, b)? {

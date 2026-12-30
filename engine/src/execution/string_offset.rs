@@ -61,6 +61,28 @@ pub(super) fn rhs_byte(rhs:&Value)->Result<u8,Error>{
     })
 }
 
+pub(super) fn before_start(bytes: &ByteString, index: i64) -> bool {
+    index < 0 && index.unsigned_abs() > bytes.len() as u64
+}
+
+pub(super) struct DiagnosticRhs {
+    pub(super) first_byte: Option<ByteString>,
+    pub(super) truncated: bool,
+    pub(super) array_cast: bool,
+}
+
+pub(super) fn diagnostic_rhs(value: &Value, limit: usize, precision: i8) -> Result<DiagnosticRhs, Error> {
+    let array_cast = matches!(value, Value::Array(_));
+    let text = if array_cast {
+        ByteString::from_bytes(b"Array", limit)?
+    } else {
+        super::scalar_cast::scalar_text(value, limit, precision)?
+    };
+    let first_byte = text.as_bytes().first()
+        .map(|byte| ByteString::from_bytes(&[*byte], limit)).transpose()?;
+    Ok(DiagnosticRhs { first_byte, truncated: text.len() > 1, array_cast })
+}
+
 /// Only exact one-byte RHS (including diagnostic-free scalar conversion).
 /// Reject unsupported diagnostics before altering the destination.
 pub(super) fn write(s: &mut ByteString, key: &Value, rhs: &Value, limit: usize, remaining: &mut usize) -> Result<(), Error> {
