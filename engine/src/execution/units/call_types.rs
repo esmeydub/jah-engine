@@ -196,39 +196,21 @@ impl Request {
         }
     }
 
-    fn parameter_label(&self, contract: &Contract, scope: &Context) -> String {
+    pub(super) fn parameter_label(&self, contract: &Contract, scope: &Context) -> String {
+        let reflected = super::reflection_types::ReflectedType::for_contract(contract, scope);
         if !scope.property.is_empty() {
-            return super::reflection_types::ReflectedType::for_contract(contract, scope).render();
+            return reflected.render();
         }
-        let names: Vec<_> = contract
-            .groups
-            .iter()
-            .map(|clause| {
-                let group = clause
-                    .iter()
-                    .map(|ty| {
-                        if ty.eq_ignore_ascii_case("iterable") {
-                            "Traversable|array".into()
-                        } else {
-                            let name = self.scoped_type(scope, ty);
-                            match anonymous_classes::display(&name) { Some(display) => display.to_owned(), None => name }
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
-                if clause.len() > 1 && contract.groups.len() > 1 {
-                    format!("({group})")
-                } else {
-                    group
-                }
-            })
-            .collect();
-        if let [first, last] = names.as_slice() {
-            if last == "null" && !first.contains(['&', '(', '|']) {
-                return format!("?{first}");
-            }
-        }
-        names.join("|")
+        reflected.render_with(&|name| {
+            let resolved = match name {
+                "iterable" => return "Traversable|array".into(),
+                "static" if !scope.called.is_empty() => &scope.called,
+                "self" if !scope.class.is_empty() => &scope.class,
+                "parent" => return self.scoped_type(scope, name),
+                _ => name,
+            };
+            anonymous_classes::display(resolved).unwrap_or(resolved).to_owned()
+        })
     }
 
     pub(super) fn coerce_call_value(

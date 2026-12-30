@@ -86,6 +86,7 @@ impl Request {
             }
             self.signature_notices(&ctx,&t[..left],t[left].body(),label)?;
         }
+        self.validate_literal_defaults(&ctx, t[left].body())?;
         ctx.deprecated = deprecation::declaration(&attributes,&ctx);
         let result_contract = call_types::ResultContract::read(&t[left + 1..body]);
         if let Some(contract @ (call_types::ResultContract::Void | call_types::ResultContract::Never)) = &result_contract {

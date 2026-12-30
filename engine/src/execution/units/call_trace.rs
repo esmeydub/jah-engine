@@ -197,14 +197,8 @@ impl CallTrace {
         if let Some(prefix) = context.function.strip_suffix("{closure}") {
             let line = context.declaration_line.unwrap_or(1);
             format!("{prefix}{{closure:{}:{line}}}", context.file.display())
-        } else if let Some(alias) = &context.alias_name {
-            let class = anonymous_classes::display(&context.class).unwrap_or(&context.class);
-            format!("{class}::{alias}")
-        } else if let Some(class) = anonymous_classes::display(&context.class) {
-            context.method.strip_prefix(&context.class)
-                .map_or_else(|| context.method.clone(), |method| format!("{class}{method}"))
         } else {
-            context.method.clone()
+            method_label(context)
         }
     }
 
@@ -214,7 +208,7 @@ impl CallTrace {
         } else if context.method.is_empty() {
             context.function.clone()
         } else {
-            context.method.clone()
+            method_label(context)
         }
     }
 
@@ -300,6 +294,21 @@ impl CallTrace {
             }
         }
     }
+}
+
+// A trait copy retains its lexical magic constant but runs as a method of
+// the class that imported it. Diagnostics use the installed declaration.
+fn method_label(context: &Context) -> String {
+    let class = anonymous_classes::display(&context.class).unwrap_or(&context.class);
+    if let Some(alias) = &context.alias_name {
+        return format!("{class}::{alias}");
+    }
+    if !class.is_empty() {
+        if let Some((_, member)) = context.method.split_once("::") {
+            return format!("{class}::{member}");
+        }
+    }
+    context.method.clone()
 }
 
 impl Request {

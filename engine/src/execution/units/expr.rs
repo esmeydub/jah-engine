@@ -224,6 +224,26 @@ impl Request {
         self.unit_warning(f, None, &format!("Undefined property: {class}::${k}"))?;
         Ok(V::Null)
     }
+    pub(super) fn read_indirect_property(
+        &mut self, frame: &Frame, object: ObjectId, name: &str, mode: Access,
+    ) -> R<V> {
+        let object = self.lazy_property_access(object, name)?;
+        let class = self.object_class(&V::Object(object))?;
+        let stored = self.heap.property(object, name.as_bytes()).map_err(|_| "property")?;
+        let backing = stored.is_some_and(|value| !matches!(value, V::Undefined));
+        if backing || self.reflected_property_owner(&class, name).is_some()
+            || self.method(&class, "__get").is_some() || !self.visible(object, name, frame)
+        {
+            let value = self.property(frame, object, name, Access::Read, true)?;
+            return self.dynamic_return(value);
+        }
+        if mode == Access::Read {
+            self.unit_warning(frame, None, &format!("Undefined property: {class}::${name}"))?;
+        }
+        self.write_field(frame, object, name, V::Null)?;
+        Ok(V::Null)
+    }
+
     pub(super) fn read_iterated_property(
         &mut self, frame: &Frame, object: ObjectId, name: &str, by_reference: bool,
     ) -> R<Option<V>> {

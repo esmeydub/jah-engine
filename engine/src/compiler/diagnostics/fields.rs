@@ -9,6 +9,8 @@ struct Field<'a> {
     final_: bool,
     private: bool,
     at: usize,
+    type_start: usize,
+    type_end: usize,
     hook: Option<usize>,
 }
 impl Tree<'_> {
@@ -87,6 +89,8 @@ impl Tree<'_> {
                         final_: (start..j).any(|p| self.k(p) == Final),
                         private: (start..j).any(|p| self.k(p) == Private),
                         at,
+                        type_start: j,
+                        type_end: key,
                         hook: (self.k(stop) == Lb).then_some(stop),
                     });
                     let Some(comma) =
@@ -116,6 +120,11 @@ impl Tree<'_> {
         for f in &fields {
             let n = f.name;
             let ty = f.ty.as_str();
+            if !f.constant {
+                if let Some(position) = (f.type_start..f.type_end).find(|&position| self.k(position) == Static) {
+                    return self.parse(position, r#"syntax error, unexpected token "static""#);
+                }
+            }
             if f.constant && matches!(ty, "void" | "never" | "callable") {
                 return self.fatal(
                     f.at,

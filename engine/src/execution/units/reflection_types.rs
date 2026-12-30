@@ -104,21 +104,30 @@ impl ReflectedType {
     }
 
     pub(super) fn render(&self) -> String {
+        self.render_with(&str::to_owned)
+    }
+
+    pub(super) fn render_with(&self, display_name: &impl Fn(&str) -> String) -> String {
         match self {
             Self::Named { name, nullable, .. } => {
+                let display = display_name(name);
                 if *nullable && !matches!(name.as_str(), "mixed" | "null") {
-                    format!("?{name}")
+                    if display.contains('|') {
+                        format!("{display}|null")
+                    } else {
+                        format!("?{display}")
+                    }
                 } else {
-                    name.clone()
+                    display
                 }
             }
-            Self::Intersection(types) => {
-                types.iter().map(Self::render).collect::<Vec<_>>().join("&")
-            }
-            Self::Union(types) => types
-                .iter()
+            Self::Intersection(types) => types.iter()
+                .map(|ty| ty.render_with(display_name))
+                .collect::<Vec<_>>()
+                .join("&"),
+            Self::Union(types) => types.iter()
                 .map(|ty| {
-                    let label = ty.render();
+                    let label = ty.render_with(display_name);
                     if matches!(ty, Self::Intersection(_)) {
                         format!("({label})")
                     } else {

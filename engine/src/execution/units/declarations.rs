@@ -42,6 +42,39 @@ fn implicit(p: &Tokens, i: usize) -> bool {
     }
     typed
 }
+fn literal_default_kind(tokens: &Tokens) -> Option<&'static str> {
+    let atom = match tokens {
+        [item] => item,
+        [sign, item] if matches!(sign.s(), "+" | "-")
+            && item.s().as_bytes().first().is_some_and(u8::is_ascii_digit) => item,
+        [name, group] if name.s().eq_ignore_ascii_case("array") && group.s() == "(" => return Some("array"),
+        _ => return None,
+    };
+    let text = atom.s();
+    if atom.binary().is_some() || text.starts_with(['\'', '"']) {
+        return Some("string");
+    }
+    if text == "[" {
+        return Some("array");
+    }
+    if text.eq_ignore_ascii_case("true") {
+        return Some("true");
+    }
+    if text.eq_ignore_ascii_case("false") {
+        return Some("false");
+    }
+    if text.as_bytes().first().is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.') {
+        let number = text.replace('_', "");
+        if number.parse::<i64>().is_ok() {
+            return Some("int");
+        }
+        if number.parse::<f64>().is_ok() {
+            return Some("float");
+        }
+    }
+    None
+}
+
 impl Request {
     pub(super) fn private_final_method_warning(&mut self, context: &Context, line: u32) -> R<()> {
         self.declaration_message(context, line, Settings::E_WARNING,
@@ -85,6 +118,36 @@ impl Request {
             format!("Using \"_\" as {what} name is deprecated since 8.4"),
         )
     }
+    pub(super) fn validate_literal_defaults(&mut self, context: &Context, parameters: &Tokens) -> R<()> {
+        for argument in parts(parameters) {
+            let Some((at, name)) = param(argument) else { continue; };
+            if s(argument, at + 1) != "=" {
+                continue;
+            }
+            let Some(kind) = literal_default_kind(&argument[at + 2..]) else { continue; };
+            let mut annotation = &argument[..at];
+            if annotation.last().is_some_and(|token| token.s() == "&") {
+                annotation = &annotation[..annotation.len() - 1];
+            }
+            let Some(contract) = super::call_types::Contract::read(annotation, false) else { continue; };
+            let accepted = contract.groups.iter().any(|group| {
+                let [type_name] = group.as_slice() else { return false; };
+                let lower = type_name.to_ascii_lowercase();
+                lower == kind || lower == "mixed" || match (lower.as_str(), kind) {
+                    ("bool", "true" | "false") | ("float", "int") | ("iterable", "array") => true,
+                    _ => false,
+                }
+            });
+            if !accepted {
+                let expected = self.parameter_label(&contract, context);
+                let found = if matches!(kind, "true" | "false") { "bool" } else { kind };
+                return self.composition_error(context, context.declaration_line.unwrap_or(1),
+                    format!("Cannot use {found} as default value for parameter {name} of type {expected}"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn signature_notices(
         &mut self,
         ctx: &Context,

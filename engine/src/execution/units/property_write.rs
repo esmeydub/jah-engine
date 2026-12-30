@@ -7,6 +7,7 @@ pub(super) enum WriteReceiver {
     Variable(String),
     Temporary(V),
     ArrayElement(ArrayPropertyReceiver),
+    Member { receiver: Box<Self>, name: String },
 }
 
 impl WriteReceiver {
@@ -20,6 +21,11 @@ impl WriteReceiver {
             Self::Variable(name) => request.read_variable_mode(frame, name, mode),
             Self::Temporary(value) => Ok(value.share()),
             Self::ArrayElement(location) => location.read(request, frame),
+            Self::Member { receiver, name } => {
+                let value = receiver.read_mode(request, frame, mode)?;
+                let object = request.property_write_object(value, name, "modify")?;
+                request.read_indirect_property(frame, object, name, mode)
+            }
         }
     }
 }
@@ -38,11 +44,30 @@ impl Request {
         }
     }
 
-    pub(super) fn property_receiver(&mut self, frame: &mut Frame, source: &Tokens) -> R<WriteReceiver> {
-        if let Some(location) = self.array_property_receiver(frame, source)? {
-            return Ok(WriteReceiver::ArrayElement(location));
+    pub(super) fn property_receiver(
+        &mut self, frame: &mut Frame, source: &Tokens,
+    ) -> R<WriteReceiver> {
+        let mut base = source;
+        let mut members = Vec::new();
+        while let [parent @ .., operator, member] = base {
+            if parent.is_empty() || operator.s() != "->" || matches!(member.s(), "(" | "[") {
+                break;
+            }
+            if members.len() >= 32 {
+                return Err("property path depth".into());
+            }
+            members.push(member);
+            base = parent;
         }
-        self.write_receiver(frame, source, false)
+        let mut receiver = match self.array_property_receiver(frame, base)? {
+            Some(location) => WriteReceiver::ArrayElement(location),
+            None => self.write_receiver(frame, base, false)?,
+        };
+        for member in members.into_iter().rev() {
+            let name = self.field_name(frame, member)?;
+            receiver = WriteReceiver::Member { receiver: Box::new(receiver), name };
+        }
+        Ok(receiver)
     }
 
     pub(super) fn write_property_expression(
