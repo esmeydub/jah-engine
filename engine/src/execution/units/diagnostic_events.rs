@@ -26,10 +26,14 @@ impl Request {
             .map(|_| ())
     }
 
+    pub(super) fn unit_notice(&mut self, frame: &Frame, message: &str) -> R<()> {
+        self.emit_diagnostic(frame, None, Settings::E_NOTICE, b"\nNotice: ", message)
+            .map(|_| ())
+    }
+
     pub(super) fn temporary_reference_notice(&mut self, frame: &Frame, assigning: bool) -> R<()> {
         let verb = if assigning { "assigned" } else { "passed" };
-        self.emit_diagnostic(frame, None, Settings::E_NOTICE, b"\nNotice: ",
-            &format!("Only variables should be {verb} by reference")).map(|_| ())
+        self.unit_notice(frame, &format!("Only variables should be {verb} by reference"))
     }
 
     pub(super) fn ineffective_import(&mut self, scope: &Context, position: u32, name: &str) -> R<()> {

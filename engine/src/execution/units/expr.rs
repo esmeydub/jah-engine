@@ -530,10 +530,11 @@ impl Request {
         } else if end == 1 && s(t, 0).starts_with('$') {
             Place::Var(self.variable_name(f, &t[0], true)?)
         } else if end >= 3 && s(t, end - 2) == "->" {
-            let V::Object(id) = self.eval(f, &t[..end - 2])? else {
-                return Err("property assignment".into());
-            };
-            Place::Property(id, self.field_name(f, &t[end - 1])?)
+            let receiver = self.property_receiver(f, &t[..end - 2])?;
+            let name = self.field_name(f, &t[end - 1])?;
+            let target = receiver.read_mode(self, f, Access::Coalesce)?;
+            let action = if end < t.len() { "modify" } else { "assign" };
+            Place::Property(self.property_write_object(target, &name, action)?, name)
         } else if end >= 3 && s(t, end - 2) == "::" {
             let target = self.target(f, &t[..end - 2])?;
             let key = self.static_field_name(f, &t[end - 1])?;
@@ -615,6 +616,19 @@ impl Request {
                     self.dispatch(f, &root, "offsetUnset", vec![offset])?;
                 } else {
                     self.dispatch(f, &root, "offsetSet", vec![offset, v])?;
+                }
+                return Ok(None);
+            }
+            let dimensions = &t[end..];
+            if !matches!(v, V::Undefined)
+                && dimensions[..dimensions.len() - 1].iter().any(|dimension| dimension.body().is_empty())
+            {
+                let path = self.capture_array_keys(f, dimensions)?;
+                self.write_array_elements(f, &mut root, &path, &v)?;
+                if let Some(cell) = hook_cell {
+                    self.assign_tracked_reference(cell, &root)?;
+                } else {
+                    self.store_place(f, p, root)?;
                 }
                 return Ok(None);
             }
@@ -814,7 +828,25 @@ impl Request {
         self.bind_reference_source(f, t, false)
     }
 
-    fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
+    pub(super) fn assign_property_reference(
+        &mut self, frame: &mut Frame, object: ObjectId, name: &str, cell: crate::lifecycle::ReferenceId,
+    ) -> R<V> {
+        self.check_readonly_indirection(object, name)?;
+        if !self.visible(object, name, frame) {
+            return Err("invalid property reference".into());
+        }
+        if let Some(hook) = self.accessor(frame, object, name, false)? {
+            self.run_accessor_result(object, &hook, None, hook.ctx.returns_ref)?;
+            return self.raise_error("Cannot assign by reference to overloaded object".into());
+        }
+        if self.accessor(frame, object, name, true)?.is_some() {
+            return self.raise_error("Cannot assign by reference to overloaded object".into());
+        }
+        self.bind_tracked_property(object, name, cell)?;
+        self.dynamic_return(V::Reference(cell))
+    }
+
+    pub(super) fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
         if t.len() == 2 && s(t, 0) == "$GLOBALS" && s(t, 1) == "[" {
             let name = self.global_name(f, t[1].body())?;
             let value = self.globals.get(&name).map_or(V::Null, V::share);
@@ -1058,6 +1090,9 @@ impl Request {
             return Ok(V::Bool(!yes(&self.eval(f, &t[1..])?)?));
         }
         if matches!(first, "++" | "--") && t[1..].iter().all(|x| rank(x.s()) == 99) {
+            if let Some(result) = self.update_property_number(f, &t[1..], first == "++", true)? {
+                return Ok(result);
+            }
             let v = self.eval(f, &t[1..])?;
             let next = self.update_number(f, &v, first == "++")?;
             self.assign(f, &t[1..], next.share())?;
@@ -1193,32 +1228,10 @@ impl Request {
                 }
                 return Ok(result);
             }
-            if op == "=" && a.len() >= 3 && s(a, a.len() - 2) == "->" {
-                let V::Object(id) = self.eval(f, &a[..a.len() - 2])? else {
-                    return Err("property assignment".into());
-                };
-                let key = self.field_name(f, &a[a.len() - 1])?;
-                if s(b,0)=="&" {
-                    self.check_readonly_indirection(id, &key)?;
-                    if !self.visible(id, &key, f) {
-                        return Err("invalid property reference".into());
-                    }
-                    if let Some(hook) = self.accessor(f, id, &key, false)? {
-                        self.run_accessor_result(id, &hook, None, hook.ctx.returns_ref)?;
-                        return self.raise_error("Cannot assign by reference to overloaded object".into());
-                    }
-                    if self.accessor(f, id, &key, true)?.is_some() {
-                        return self.raise_error("Cannot assign by reference to overloaded object".into());
-                    }
-                    let V::Reference(cell) = self.bind_reference_source(f, &b[1..], true)? else {
-                        return Err("reference source".into());
-                    };
-                    self.bind_tracked_property(id,&key,cell)?;
-                    return Ok(self.heap.dereference(&V::Reference(cell)).map_err(|_|"reference read")?.share());
-                }
-                let value = self.eval(f, b)?;
-                self.write_field(f, id, &key, value.share())?;
-                return Ok(value);
+            if rank(op) == 1 && op != "??="
+                && a.len() >= 3 && s(a, a.len() - 2) == "->"
+            {
+                return self.write_property_expression(f, &a[..a.len() - 2], &a[a.len() - 1], op, b);
             }
             if op == "=" && destructuring::pattern(a).is_some() {
                 return self.destructure_expression(f, a, b);
@@ -1330,6 +1343,9 @@ impl Request {
         }
         if let Some((last, place)) = t.split_last() {
             if matches!(last.s(), "++" | "--") && place.iter().all(|x| rank(x.s()) == 99) {
+                if let Some(result) = self.update_property_number(f, place, last.s() == "++", false)? {
+                    return Ok(result);
+                }
                 let v = self.eval(f, place)?;
                 let next = self.update_number(f, &v, last.s() == "++")?;
                 self.assign(f, place, next)?;

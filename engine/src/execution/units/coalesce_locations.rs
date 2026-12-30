@@ -3,34 +3,7 @@
 use super::*;
 use super::expr::{Access, Place};
 
-enum Receiver {
-    Variable(String),
-    Temporary(V),
-}
-
-impl Receiver {
-    fn read(&self, request: &mut Request, frame: &Frame) -> R<V> {
-        match self {
-            Self::Variable(name) => request.read_variable(frame, name),
-            Self::Temporary(value) => Ok(value.share()),
-        }
-    }
-}
-
 impl Request {
-    fn coalesce_receiver(&mut self, frame: &mut Frame, source: &Tokens, static_access: bool) -> R<Receiver> {
-        if let [item] = source {
-            if item.s().starts_with('$') {
-                return self.variable_name(frame, item, false).map(Receiver::Variable);
-            }
-        }
-        if static_access {
-            self.target(frame, source).map(Receiver::Temporary)
-        } else {
-            self.eval(frame, source).map(Receiver::Temporary)
-        }
-    }
-
     pub(super) fn coalesce_location(&mut self, frame: &mut Frame, lhs: &Tokens, rhs: &Tokens) -> R<Option<V>> {
         match lhs {
             [variable, dimensions @ ..] if variable.s().starts_with('$')
@@ -45,7 +18,7 @@ impl Request {
             {
                 let static_access = operator.s() == "::";
                 if static_access && !member.s().starts_with('$') { return Ok(None); }
-                let receiver = self.coalesce_receiver(frame, head, static_access)?;
+                let receiver = self.write_receiver(frame, head, static_access)?;
                 let initial = receiver.read(self, frame)?;
                 if static_access {
                     let name = self.static_field_name(frame, member)?;

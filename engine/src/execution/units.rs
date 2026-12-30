@@ -119,6 +119,8 @@ mod field_defaults;
 mod frame_arguments;
 mod property_references;
 mod property_access;
+mod property_write;
+mod array_write_locations;
 mod property_iteration;
 mod variable_names;
 mod dynamic_constants;
