@@ -119,6 +119,10 @@ impl Request {
             )?;
             return Ok(Key::int(number));
         }
+        if matches!(value, V::Array(_) | V::Object(_)) {
+            let kind = self.value_type(value)?;
+            return self.native_exception("TypeError", format!("Cannot access offset of type {kind} on array"));
+        }
         if let V::Float(value) = value {
             let integer = super::super::integer_coercion::native_integer(*value);
             if integer as f64 != *value {

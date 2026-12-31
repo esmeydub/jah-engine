@@ -517,18 +517,17 @@ impl Request {
         }
     }
     pub(super) fn field_name(&mut self, f: &mut Frame, x: &T) -> R<String> {
-        if x.s() == "{" {
-            string(&self.eval(f, x.body())?)
-        } else if variable_names::indirect(x.s()) {
-            let name = self.variable_name(f, x, false)?;
-            let value = self.read_variable(f, &name)?;
-            self.variable_key(f, value)
+        let value = if x.s() == "{" {
+            self.eval(f, x.body())?
         } else if x.s().starts_with('$') {
-            string(&f.vars.snapshot(x.s()))
+            let name = self.variable_name(f, x, false)?;
+            self.read_variable(f, &name)?
         } else {
-            Ok(x.s().into())
-        }
+            return Ok(x.s().into());
+        };
+        self.variable_key(f, value)
     }
+
     pub(super) fn assign(&mut self, f: &mut Frame, t: &Tokens, v: V) -> R<()> {
         self.assign_value(f, t, v).map(|_| ())
     }
@@ -611,6 +610,19 @@ impl Request {
                 }
                 return Ok(Some(assigned));
             }
+            let dimensions = &t[end..];
+            if !matches!(v, V::Undefined)
+                && dimensions[..dimensions.len() - 1].iter().any(|dimension| dimension.body().is_empty())
+            {
+                let path = self.capture_array_keys(f, dimensions)?;
+                self.write_array_elements(f, &mut root, &path, &v)?;
+                if let Some(cell) = hook_cell {
+                    self.assign_tracked_reference(cell, &root)?;
+                } else {
+                    self.store_place(f, p, root)?;
+                }
+                return Ok(None);
+            }
             if let V::Object(object) = root {
                 if t.len() - end > 1 && self.object_class(&root)?.eq_ignore_ascii_case("WeakMap") {
                     self.write_weak_map_dimensions(f, object, &t[end..], v)?;
@@ -636,19 +648,6 @@ impl Request {
                     self.dispatch(f, &root, "offsetUnset", vec![offset])?;
                 } else {
                     self.dispatch(f, &root, "offsetSet", vec![offset, v])?;
-                }
-                return Ok(None);
-            }
-            let dimensions = &t[end..];
-            if !matches!(v, V::Undefined)
-                && dimensions[..dimensions.len() - 1].iter().any(|dimension| dimension.body().is_empty())
-            {
-                let path = self.capture_array_keys(f, dimensions)?;
-                self.write_array_elements(f, &mut root, &path, &v)?;
-                if let Some(cell) = hook_cell {
-                    self.assign_tracked_reference(cell, &root)?;
-                } else {
-                    self.store_place(f, p, root)?;
                 }
                 return Ok(None);
             }
@@ -867,6 +866,16 @@ impl Request {
     }
 
     pub(super) fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
+        let mut t = t;
+        while let [group] = t {
+            if group.s() != "(" {
+                break;
+            }
+            t = group.body();
+        }
+        if matches!(t, [token] if token.s() == "$GLOBALS") || mano_amiga::operator(t).is_some() {
+            return Err("reference argument must be addressable".into());
+        }
         if t.len() == 2 && s(t, 0) == "$GLOBALS" && s(t, 1) == "[" {
             let name = self.global_name(f, t[1].body())?;
             let value = self.globals.get(&name).map_or(V::Null, V::share);
@@ -2083,11 +2092,10 @@ impl Request {
             }
             match t[i].s() {
                 "[" => {
-                    let k = if t[i].body().is_empty() && matches!(v, V::Object(_)) {
-                        V::Null
-                    } else {
-                        self.eval(f, t[i].body())?
-                    };
+                    if t[i].body().is_empty() {
+                        return self.raise_error("Cannot use [] for reading".into());
+                    }
+                    let k = self.eval(f, t[i].body())?;
                     if matches!(v, V::Object(_))
                         && self.is_a(&self.object_class(&v)?, "ArrayAccess")
                     {

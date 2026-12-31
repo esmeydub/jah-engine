@@ -264,18 +264,10 @@ impl Request {
             let (index, by_reference) = self.next_argument(&mut binding, function, &key, false)?;
             let value = if by_reference {
                 match self.bind_argument(frame, expression) {
-                    Err(error) if error == "reference argument must be addressable"
-                        && (matches!(key, V::Bytes(_)) || expression.iter().any(|token| token.s() == "?->")) => {
+                    Err(error) if error == "reference argument must be addressable" => {
+                        self.eval(frame, expression)?;
                         let callable = function.ok_or("reference parameter metadata")?;
-                        let slot = match &index {
-                            Destination::Positional(index) => *index,
-                            Destination::Variadic(_) => callable.params.slots().len().saturating_sub(1),
-                        };
-                        let name = callable.params.slots().get(slot).and_then(|slot| slot.name).map_or("?", |name| callable.params[name].s());
-                        return self.raise_error(format!(
-                            "{}(): Argument #{} ({name}) could not be passed by reference",
-                            self.call_trace.callable_display_name(&callable.ctx), slot + 1,
-                        ));
+                        return self.reference_argument_error(callable, &index, &binding);
                     }
                     result => result?,
                 }
@@ -285,6 +277,22 @@ impl Request {
             binding.store(index, value);
         }
         Ok(binding.arguments)
+    }
+
+    fn reference_argument_error<T>(
+        &mut self, callable: &Function, destination: &Destination, binding: &Binding,
+    ) -> R<T> {
+        let slots = callable.params.slots();
+        let position = match destination {
+            Destination::Positional(index) => index + 1,
+            Destination::Variadic(_) => binding.arguments.values.len() + binding.arguments.named.len() + 1,
+        };
+        let name = slots.get(position - 1).and_then(|slot| {
+            if slot.variadic { None } else { slot.name }
+        });
+        let parameter = name.map_or_else(String::new, |name| format!(" ({})", callable.params[name].s()));
+        let label = self.call_trace.callable_display_name(&callable.ctx);
+        self.raise_error(format!("{label}(): Argument #{position}{parameter} could not be passed by reference"))
     }
 
     fn next_argument(
