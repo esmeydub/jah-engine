@@ -430,7 +430,7 @@ struct Class {
     constants: Vars,
     constant_order: Vec<String>,
     constant_access: Map<String, &'static str>,
-    typed_constants: Map<String, class_constants::TypedConstant>,
+    constant_declarations: Map<String, class_constants::Declaration>,
     kind: String,
 }
 struct Names<'a>(
@@ -552,8 +552,8 @@ struct Request {
     ticks: ticks::Dispatcher,
     tokenizer: string_natives::Tokenizer,
     constants: Registry,
-    resolving_constants: Vec<(String, String)>,
-    resolving_field_defaults: Vec<(String, String)>,
+    resolving_constants: Vec<class_constants::Resolution>,
+    resolving_field_defaults: Vec<(String, String, usize)>,
     aliases: Map<String, String>,
     classes: Map<String, Class>,
     declared_types: Vec<(String, String)>,

@@ -217,6 +217,19 @@ impl Request {
         self.dynamic_return(result)
     }
 
+    pub(super) fn reflected_instantiation_error(
+        &mut self, reflector: ObjectId, method: &str, arguments: Vec<V>, message: String,
+    ) -> R<V> {
+        let mut context = Context::default();
+        context.class = "ReflectionClass".into();
+        context.function = method.into();
+        context.method = format!("ReflectionClass::{method}");
+        self.call_trace.enter(&context, Some(reflector), arguments.into())?;
+        let result = self.raise_error(message);
+        self.call_trace.leave();
+        result
+    }
+
     pub(super) fn reflected_new_instance(
         &mut self,
         class: &str,

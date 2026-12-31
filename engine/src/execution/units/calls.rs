@@ -157,7 +157,7 @@ impl Request {
                         c.constant_order.push(name.clone());
                     }
                 }
-                c.typed_constants.extend(base.typed_constants.clone());
+                c.constant_declarations.extend(base.constant_declarations.clone());
             }
         }
         // A declaration-time constant can use an earlier case without a
@@ -256,8 +256,8 @@ impl Request {
                             if c.constants.insert(k.clone(), v.share()).is_none() {
                                 c.constant_order.push(k.clone());
                             }
-                            if let Some(item) = base.typed_constants.get(k) {
-                                c.typed_constants.insert(k.clone(), item.clone());
+                            if let Some(item) = base.constant_declarations.get(k) {
+                                c.constant_declarations.insert(k.clone(), item.clone());
                             }
                             if let Some(&visibility) = base.constant_access.get(k) {
                                 c.constant_access.insert(k.clone(), visibility);
@@ -275,9 +275,7 @@ impl Request {
                     let n = member.len();
                     let eq = seek(member, "=").unwrap_or(n);
                     let name = at(member, eq.checked_sub(1).ok_or("field")?)?.s();
-                    let typed_field = eq.checked_sub(1).and_then(|position|
-                        call_types::Contract::read(&member[..position], false)).is_some();
-                    let field_default = eq < n && typed_field && name.starts_with('$') && seek(head, "static").is_err()
+                    let field_default = eq < n && name.starts_with('$') && seek(head, "static").is_err()
                         && super::field_defaults::needs_link(&member[eq + 1..]);
                     let value = match seek(head, "const") {
                         Ok(index) if index + 2 < head.len() => {
@@ -285,6 +283,12 @@ impl Request {
                             self.typed_constant_value(
                                 &mut env, &mut c, name, &head[index + 1..head.len() - 1], &member[eq + 1..]
                             )?
+                        }
+                        Ok(_) if c.kind == "class" && eq < n
+                            && super::field_defaults::needs_link(&member[eq + 1..]) => {
+                            c.constant_declarations.insert(name.into(),
+                                super::class_constants::Declaration::deferred(&env.ctx, &member[eq + 1..]));
+                            V::Undefined
                         }
                         _ if field_default => V::Undefined,
                         _ if eq < n => self.eval(&mut env, &member[eq + 1..])?,
@@ -525,8 +529,24 @@ impl Request {
             None
         }
     }
+    pub(super) fn instantiation_error(&self, name: &str) -> Option<String> {
+        let declaration = self.lookup_declared_type(name)?;
+        let kind = match declaration.kind.as_str() {
+            "trait" => "trait",
+            "interface" => "interface",
+            "enum" => "enum",
+            "class" if declaration.is_abstract => "abstract class",
+            _ => return None,
+        };
+        Some(format!("Cannot instantiate {kind} {}", declaration.declared))
+    }
+
     pub(super) fn init_fields(&mut self, obj: ObjectId, name: &str) -> R<()> {
         self.initialize_field_defaults(name)?;
+        self.copy_instance_fields(obj, name)
+    }
+
+    fn copy_instance_fields(&mut self, obj: ObjectId, name: &str) -> R<()> {
         let mut chain = vec![];
         let mut id = name.to_ascii_lowercase();
         while let Some(c) = self.classes.get(&id) {
@@ -565,6 +585,9 @@ impl Request {
         let alias = self.aliases.get(&name.to_ascii_lowercase()).cloned();
         let name = alias.as_deref().unwrap_or(name);
         let name = super::introspection::builtin_class_spelling(name).unwrap_or(name);
+        if let Some(message) = self.instantiation_error(name) {
+            return self.raise_error(message);
+        }
         self.initialize_class_constants(name)?;
         if matches!(
             name.to_ascii_lowercase().as_str(),
@@ -572,6 +595,9 @@ impl Request {
         ) {
             return Err("native date construction unsupported".into());
         }
+        // Resolve deferred defaults before reserving an object identity. An
+        // autoloader can instantiate this class while resolution is in flight.
+        self.initialize_field_defaults(name)?;
         let obj = self.heap.object().map_err(|_| "object limit")?;
         self.objects.insert(obj, name.into());
         if name.eq_ignore_ascii_case("Fiber") {
@@ -742,11 +768,12 @@ impl Request {
     }
 
     pub(super) fn construct_instance(&mut self, obj: ObjectId, name: &str, args: Vec<V>) -> R<V> {
+        self.initialize_field_defaults(name)?;
         self.construct_bound_instance(obj,name,args.into())
     }
     fn construct_bound_instance(&mut self, obj: ObjectId, name: &str, arguments: call_arguments::Arguments) -> R<V> {
         let call_arguments::Arguments { values: args, named } = arguments;
-        self.init_fields(obj, name)?;
+        self.copy_instance_fields(obj, name)?;
         if self.is_a(name, "ArrayObject") {
             if self.method(name, "__construct").is_none() {
                 self.init_array_object(obj, &args)?;
@@ -1134,8 +1161,11 @@ impl Request {
             if let Some(subject) = self.reflected_classes.get(o) {
                 let (ns, short) = subject.rsplit_once('\\').unwrap_or(("", subject.as_str()));
                 return match name {
-                    "newInstanceWithoutConstructor" if self.is_a(subject, "UnitEnum") => {
-                        self.raise_error(format!("Cannot instantiate enum {subject}"))
+                    "newInstanceWithoutConstructor" => {
+                        let Some(message) = self.instantiation_error(subject) else {
+                            return Err("ReflectionClass::newInstanceWithoutConstructor unsupported".into());
+                        };
+                        self.reflected_instantiation_error(*o, name, args, message)
                     }
                     "getConstants" if self.is_a(subject, "UnitEnum") => {
                         let subject = subject.clone();
@@ -1230,6 +1260,9 @@ impl Request {
                     }
                     "newInstance" | "newInstanceArgs" => {
                         let subject = subject.clone();
+                        if let Some(message) = self.instantiation_error(&subject) {
+                            return self.reflected_instantiation_error(*o, name, args, message);
+                        }
                         self.reflected_new_instance(&subject, name, args, named)
                     }
                     "getParentClass" => {

@@ -461,6 +461,10 @@ impl Request {
             })
             .contains_key(key)
             {
+                if is_const && decl.kind == "trait" {
+                    let owner = &decl.declared;
+                    return self.raise_error(format!("Cannot access trait constant {owner}::{key} directly"));
+                }
                 if !is_const {
                     let scope = &f.ctx.class;
                     match decl.visibility.get(key).map(String::as_str) {
@@ -2251,9 +2255,16 @@ impl Request {
                         {
                             lookup(&f.declared_constants, name)
                         } else {
-                            let id = self.static_owner(f, &c, name, true)?;
+                            let id = match self.static_owner(f, &c, name, true) {
+                                Err(error) if error.starts_with("unknown static ") => {
+                                    let display = if matches!(first, "self" | "parent" | "static") { first } else { &c };
+                                    return self.raise_error(format!("Undefined constant {display}::{name}"));
+                                }
+                                result => result?,
+                            };
                             self.deprecated_constant(&id,name)?;
-                            self.class_constant_value(&id, name)?
+                            let spelling = if matches!(first, "self" | "parent" | "static") { first } else { &c };
+                            self.class_constant_at(&id, name, Some(spelling))?
                         };
                     } else if let V::Object(obj) = v {
                         v = self.property(f, obj, name, how, i == t.len())?

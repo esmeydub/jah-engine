@@ -53,7 +53,10 @@ impl Request {
     fn initialize_field_default(&mut self, class: String, field: String) -> R<()> {
         let Some(default) = self.classes.get(&class).and_then(|owner| owner.field_defaults.get(&field)).cloned()
         else { return Ok(()) };
-        let key = (class, field);
+        let key = (class, field, self.classes.len());
+        // An autoloader may publish the previously missing class, enabling
+        // re-entry for the same initializer. Unchanged declarations cannot
+        // resolve a recursive lookup, so retain the bounded cycle check.
         if self.resolving_field_defaults.len() >= 32 || self.resolving_field_defaults.contains(&key) {
             return self.raise_error(format!("Cannot resolve circular property default {}::${}", default.scope.class, key.1));
         }

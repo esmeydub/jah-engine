@@ -33,6 +33,10 @@ impl Request {
             }
             current = &owner.base;
         };
+        if owner.kind == "trait" {
+            let trait_name = &owner.declared;
+            return self.raise_error(format!("Cannot access trait constant {trait_name}::{name} directly"));
+        }
         let visibility = owner.constant_access.get(name).copied().unwrap_or("public");
         let allowed = match visibility {
             "private" => scope.eq_ignore_ascii_case(&owner.declared),
