@@ -25,7 +25,7 @@ replace_once("        for relative, reference_status in sorted(catalog.items()):
         for ordinal, (relative, reference_status) in enumerate(sorted(catalog.items())):''')
 replace_once('''                source = scratch / PurePosixPath(relative).with_suffix(".php")
                 row.update(measure_case(binary, php, matcher, source, sections, (exit_contract or {}).get("exit"), args.php_fatal, configured or ()))''',
-             '''                source = scratch / str(ordinal) / PurePosixPath(relative).with_suffix(".php")
+             '''                source = scratch / str(ordinal) / "Zend" / "tests" / PurePosixPath(relative).with_suffix(".php")
                 pending.append((row, (binary, php, matcher, source, sections,
                                       (exit_contract or {}).get("exit"), args.php_fatal, configured or ())))''')
 replace_once('''            rows.append(row)

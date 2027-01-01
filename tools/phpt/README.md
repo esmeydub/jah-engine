@@ -12,3 +12,13 @@ python3 check_parallel_harness.py SERIAL_REPORT_DIR PARALLEL_REPORT_DIR
 The audit compares catalog and test identities, verdicts, exit codes and expectation matches per mode. It reports differences in the observed equality of output between modes. In the R106 trial, the two affected cases use `random_int` and their expectations accept either result. The sequential run took 41.505 s and the four-worker run took 8.790 s on the same Release CLI. All 5,050 catalog entries matched by verdict.
 
 La auditoría compara la identidad del catálogo y de cada caso, el veredicto, el código de salida y la coincidencia con la expectativa por modo. También informa cambios en la igualdad observada de la salida entre modos. En la prueba de R106, los dos casos afectados usan `random_int` y sus expectativas admiten ambos resultados. Con la misma CLI Release, la ejecución secuencial tardó 41,505 s y la de cuatro trabajadores tardó 8,790 s. Coincidieron los veredictos de las 5.050 entradas.
+
+Each isolated directory retains the original `Zend/tests` path suffix. Tests
+that inspect paths or match fatal diagnostics can therefore use their original
+expectations. The adapter still runs only the source sections supported by the
+pinned runner.
+
+Cada directorio aislado conserva el sufijo original `Zend/tests`. Las pruebas
+que consultan rutas o verifican diagnósticos fatales conservan así sus
+expectativas originales. El adaptador ejecuta las secciones de código que
+admite el arnés fijado.
