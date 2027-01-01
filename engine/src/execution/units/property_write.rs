@@ -103,7 +103,9 @@ impl Request {
                 self.binary_value(frame, operator.trim_end_matches('='), &current, &value)?
             }
         };
+        let previous = self.replaced_field_finalizer(object, &name)?;
         self.write_field(frame, object, &name, value.share())?;
+        self.finish_replacement(frame, previous, &[V::Object(object), value.share()])?;
         Ok(value)
     }
 

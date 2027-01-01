@@ -848,7 +848,9 @@ impl Request {
         if self.accessor(frame, object, name, true)?.is_some() {
             return self.raise_error("Cannot assign by reference to overloaded object".into());
         }
+        let previous = self.replaced_field_finalizer(object, name)?;
         self.bind_tracked_property(object, name, cell)?;
+        self.finish_replacement(frame, previous, &[V::Object(object), V::Reference(cell)])?;
         self.dynamic_return(V::Reference(cell))
     }
 
@@ -1259,6 +1261,13 @@ impl Request {
             }
             if op == "=" && s(b,0)=="&" && (a.last().is_some_and(|v|v.s()=="[") || (a.len()>=3 && s(a,a.len()-2)=="::")) {
                 let reference = self.bind_reference_source(f, &b[1..], true)?;
+                if a.len() >= 3 && s(a, a.len() - 2) == "::" {
+                    let receiver = self.target(f, &a[..a.len() - 2])?;
+                    let field = self.static_field_name(f, &a[a.len() - 1])?;
+                    let class = self.static_class(&receiver)?;
+                    let owner = self.static_owner(f, &class, &field, false)?;
+                    return self.write_static(f, &owner, &field, reference);
+                }
                 let result = self
                     .heap
                     .dereference(&reference)
@@ -1274,18 +1283,18 @@ impl Request {
                 && s(b, 0) == "&"
             {
                 let reference = self.bind_reference_source(f, &b[1..], true)?;
-                let result = self
-                    .heap
-                    .dereference(&reference)
-                    .map_err(|_| "reference")?
-                    .share();
                 let name = self.variable_name(f, &a[0], true)?;
-                if self.uses_global_slot(f, &name) {
-                    self.write_global_slot(f, name, reference)?;
+                let previous = if self.uses_global_slot(f, &name) {
+                    let previous = self.replaced_value_finalizer(self.globals.get(&name))?;
+                    self.write_global_slot(f, name, reference.share())?;
+                    previous
                 } else {
-                    f.vars.insert(name, reference);
-                }
-                return Ok(result);
+                    let previous = self.replaced_value_finalizer(f.vars.get(&name))?;
+                    f.vars.insert(name, reference.share());
+                    previous
+                };
+                self.finish_replacement(f, previous, std::slice::from_ref(&reference))?;
+                return self.dynamic_return(reference);
             }
             if rank(op) == 1 && op != "??="
                 && a.len() >= 3 && s(a, a.len() - 2) == "->"
@@ -2006,7 +2015,7 @@ impl Request {
                             let args = self.bind_arguments(f, arg, None, true)?;
                             self.invoke_named_native(f, short, args, t[start].source_line())?
                         } else {
-                            let args = if self.observes_collection
+                            let args = if self.tracks_scoped_roots()
                                 && self.depth == self.explicit_collection_depth() + 1
                                 && function.as_ref().is_none_or(|fun| !fun.params.has_ampersand())
                                 && !parts(arg).any(|part| s(part, 0) == "..." || s(part, 1) == ":")
@@ -2022,7 +2031,7 @@ impl Request {
                             };
                             if let Some(function) = function {
                                 let reference = capture_return_reference && i == t.len();
-                                if self.observes_collection && self.depth == self.explicit_collection_depth() + 1 {
+                                if self.tracks_scoped_roots() && self.depth == self.explicit_collection_depth() + 1 {
                                     self.call_rooted_function(f, function, args, reference)?
                                 } else {
                                     self.call_bound(function, "", None, args, reference)?
@@ -2181,7 +2190,7 @@ impl Request {
                     };
                     if let Some(function) = closure {
                         let args = self.arguments_for(f, t[i].body(), Some(&function))?;
-                        v = if self.observes_collection && self.depth == self.explicit_collection_depth() + 1 {
+                        v = if self.tracks_scoped_roots() && self.depth == self.explicit_collection_depth() + 1 {
                             self.call_rooted_closure(f, &v, function, args, capture)?
                         } else {
                             self.call_bound(function, "", None, args, capture)?

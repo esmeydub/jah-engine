@@ -609,6 +609,8 @@ struct Request {
     peak_depth: usize,
     collect_at: usize,
     observes_collection: bool,
+    tracks_finalizer_boundaries: bool,
+    finalizing_write: bool,
     explicit_collection_depth: Option<usize>,
     explicit_collection_values: Vec<V>,
     explicit_collection_running: bool,
@@ -816,6 +818,8 @@ fn execute_request(
         peak_depth: 0,
         collect_at: 1,
         observes_collection: false,
+        tracks_finalizer_boundaries: false,
+        finalizing_write: false,
         explicit_collection_depth: None,
         explicit_collection_values: Vec::new(),
         explicit_collection_running: false,
@@ -844,6 +848,7 @@ fn execute_request(
     let unit = req.units.prepare(source)?;
     req.call_trace.register_declarations(origin, &unit);
     req.observes_collection = gc_boundaries::mentions_collection(&unit.code);
+    req.tracks_finalizer_boundaries = gc_boundaries::declares_destructor(&unit.code);
     req.index_classes(&frame.ctx, &unit.code);
     if unit.globals {
         req.bind_imports(&mut frame, &unit.code)?;
@@ -1006,10 +1011,13 @@ impl Request {
         Ok(())
     }
     fn collect_statement(&mut self, f: &Frame) -> R<()> {
-        if self.depth != self.collect_at || self.heap.live_slots() == 0 {
+        let ordinary_boundary = self.tracks_finalizer_boundaries
+            && self.depth == self.explicit_collection_depth()
+            && !self.finalizing_write;
+        if (self.depth != self.collect_at && !ordinary_boundary) || self.heap.live_slots() == 0 {
             return Ok(());
         }
-        self.collect_reachable(f, self.observes_collection)
+        self.collect_reachable(f, self.observes_collection || ordinary_boundary)
     }
     fn collect_reachable(&mut self, f: &Frame, preserve_cycles: bool) -> R<()> {
         self.collect_at_boundary(f, preserve_cycles, None)

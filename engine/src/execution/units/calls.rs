@@ -613,7 +613,7 @@ impl Request {
         // autoloader can instantiate this class while resolution is in flight.
         self.initialize_field_defaults(name)?;
         let obj = self.heap.object().map_err(|_| "object limit")?;
-        let arguments = if self.observes_collection {
+        let arguments = if self.tracks_scoped_roots() {
             self.with_allocation_root(obj, evaluate)?
         } else {
             evaluate(self)?

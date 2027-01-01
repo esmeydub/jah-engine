@@ -10,14 +10,64 @@ pub(super) fn mentions_collection(code: &Tokens) -> bool {
     })
 }
 
+pub(super) fn declares_destructor(code: &Tokens) -> bool {
+    code.windows(2).any(|pair| pair[0].s().eq_ignore_ascii_case("function")
+        && pair[1].s().eq_ignore_ascii_case("__destruct"))
+        || code.iter().any(|token| !token.body().is_empty() && declares_destructor(token.body()))
+}
+
 impl Request {
+    pub(super) fn tracks_scoped_roots(&self) -> bool {
+        self.observes_collection || self.tracks_finalizer_boundaries
+    }
+
+    fn can_finalize_replacement(&self) -> bool {
+        self.tracks_finalizer_boundaries && !self.finalizing_write
+            && self.depth == self.explicit_collection_depth() + 1
+    }
+
+    pub(super) fn replaced_field_finalizer(&self, object: ObjectId, name: &str) -> R<bool> {
+        if !self.can_finalize_replacement() {
+            return Ok(false);
+        }
+        let field = self.heap.property(object, name.as_bytes()).map_err(|_| "finalizer field")?;
+        self.replaced_value_finalizer(field)
+    }
+
+    pub(super) fn replaced_value_finalizer(&self, previous: Option<&V>) -> R<bool> {
+        if !self.can_finalize_replacement() {
+            return Ok(false);
+        }
+        let Some(previous) = previous else { return Ok(false); };
+        let V::Object(object) = self.heap.dereference(previous).map_err(|_| "finalizer value")? else {
+            return Ok(false);
+        };
+        Ok(!self.finalized.contains(object)
+            && self.objects.get(object).is_some_and(|class| self.method(class, "__destruct").is_some()))
+    }
+
+    pub(super) fn finish_replacement(
+        &mut self, frame: &Frame, pending: bool, live: &[V],
+    ) -> R<()> {
+        if !pending {
+            return Ok(());
+        }
+        let length = self.explicit_collection_values.len();
+        self.add_explicit_roots(live)?;
+        self.finalizing_write = true;
+        let result = self.collect_at_boundary(frame, true, None);
+        self.finalizing_write = false;
+        self.explicit_collection_values.truncate(length);
+        result
+    }
+
     pub(in crate::execution::units) fn explicit_collection_depth(&self) -> usize {
         self.explicit_collection_depth.unwrap_or(self.collect_at)
     }
 
     // The caller guarantees that the block has no suspended operand storage.
     pub(in crate::execution::units) fn rooted_block(&mut self, frame: &mut Frame, body: &Tokens) -> R<Flow> {
-        if !self.observes_collection || self.depth != self.explicit_collection_depth() {
+        if !self.tracks_scoped_roots() || self.depth != self.explicit_collection_depth() {
             return self.block(frame, body);
         }
         let previous = self.explicit_collection_depth.replace(self.depth + 1);
@@ -29,7 +79,7 @@ impl Request {
     pub(super) fn block_with_cursor(
         &mut self, frame: &mut Frame, body: &Tokens, cursor: &generators::Cursor,
     ) -> R<Flow> {
-        if !self.observes_collection || self.depth != self.explicit_collection_depth() {
+        if !self.tracks_scoped_roots() || self.depth != self.explicit_collection_depth() {
             return self.block(frame, body);
         }
         let mut roots = Vec::new();
@@ -100,7 +150,7 @@ impl Request {
     pub(super) fn rooted_eval(
         &mut self, frame: &mut Frame, tokens: &Tokens, temporaries: &[V],
     ) -> R<V> {
-        if !self.observes_collection || self.depth != self.explicit_collection_depth() + 1 {
+        if !self.tracks_scoped_roots() || self.depth != self.explicit_collection_depth() + 1 {
             return self.eval(frame, tokens);
         }
         let old_len = self.explicit_collection_values.len();

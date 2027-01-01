@@ -110,6 +110,7 @@ impl Request {
             let owner = &self.classes.get(class).ok_or("static class")?.declared;
             return self.raise_error(format!("Attempt to unset static property {owner}::${field}"));
         }
+        let finalizer = self.replaced_value_finalizer(Some(slot))?;
         let previous = match slot { V::Reference(cell) => Some(*cell), _ => None };
         let cell = match value { V::Reference(cell) => Some(cell), _ => None };
         let original = self.heap.dereference(&value).map_err(|_| "static property value")?.share();
@@ -120,7 +121,9 @@ impl Request {
         };
         if let (None, Some(previous)) = (cell, previous) {
             self.assign_tracked_reference(previous, &original)?;
-            return self.static_value(class, field);
+            let assigned = self.static_value(class, field)?;
+            self.finish_replacement(frame, finalizer, std::slice::from_ref(&assigned))?;
+            return Ok(assigned);
         }
         let result = converted.share();
         let value = if let Some(cell) = cell {
@@ -137,7 +140,11 @@ impl Request {
         if !declaration.static_defaults.contains_key(field) {
             declaration.static_defaults.insert(field.into(), slot.share());
         }
-        *slot = value;
+        *slot = value.share();
+        self.finish_replacement(frame, finalizer, std::slice::from_ref(&value))?;
+        if cell.is_some() {
+            return self.dynamic_return(value);
+        }
         Ok(result)
     }
 }
