@@ -60,18 +60,26 @@ impl Request {
         }
         self.class_links.composing.insert(key.clone(), ancestors.clone());
         let result = (|| {
-            for ancestor in std::iter::once(&mut ancestors.base).chain(&mut ancestors.interfaces) {
-                if !ancestor.is_empty() {
-                    self.ensure(ancestor)?;
-                    if let Some(declared) = self.aliases.get(&ancestor.to_ascii_lowercase()) {
-                        ancestor.clone_from(declared);
-                    }
+            if !ancestors.base.is_empty() {
+                self.ensure(&ancestors.base)?;
+                if let Some(name) = self.aliases.get(&ancestors.base.to_ascii_lowercase()) {
+                    ancestors.base.clone_from(name);
+                }
+            }
+            for ancestor in &mut ancestors.interfaces {
+                self.ensure_interface(ancestor)?;
+                if let Some(name) = self.aliases.get(&ancestor.to_ascii_lowercase()) {
+                    ancestor.clone_from(name);
                 }
             }
             self.declare_linked_class(frame, header, body, modifiers, ancestors)
         })();
         self.class_links.composing.remove(&key);
         result
+    }
+
+    pub(super) fn has_pending_class(&self, class: &str) -> bool {
+        self.class_links.pending.contains_key(&class.to_ascii_lowercase())
     }
 
     pub(super) fn is_composing_class(&self, class: &str) -> bool {

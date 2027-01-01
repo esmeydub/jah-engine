@@ -1,4 +1,6 @@
 EXTENDED_INI_VALUES = {
+    "ignore_repeated_errors": r"0|1",
+    "ignore_repeated_source": r"0|1",
     "precision": r"-1|[0-9]|1[0-7]",
     "zend.assertions": r"-1|0|1",
     "zend.enable_gc": r"1",

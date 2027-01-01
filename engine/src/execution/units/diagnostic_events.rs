@@ -114,6 +114,13 @@ impl Request {
                 }
             }
         }
+        let duplicate = self.settings.ignore_repeated_errors && self.last_diagnostic.as_ref().is_some_and(|last| {
+            last.message == message && (self.settings.ignore_repeated_source
+                || last.line == line && last.file.as_path() == frame.ctx.file.as_path())
+        });
+        if duplicate {
+            return Ok(false);
+        }
         self.last_diagnostic = Some(LastDiagnostic {
             severity,
             message: message.into(),

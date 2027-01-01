@@ -1551,6 +1551,8 @@ impl Request {
                         }
                     }
                     "error_reporting" => self.settings.error_reporting.to_string(),
+                    "ignore_repeated_errors" => if self.settings.ignore_repeated_errors { "1" } else { "0" }.into(),
+                    "ignore_repeated_source" => if self.settings.ignore_repeated_source { "1" } else { "0" }.into(),
                     "precision" => self.settings.precision().to_string(),
                     "zend.assertions" => self.settings.assertions.to_string(),
                     "assert.exception" => if self.settings.assertion_exceptions { "1" } else { "" }.into(),

@@ -28,6 +28,8 @@ def measure_architecture_skipif(binary, php, matcher, path, sections, reference_
     result = measure_supported_ini(binary, php, matcher, path, sections, reference_exit, php_fatal, ini, reference_path)
     if "referencia_perfil_ini" in result:
         result["referencia_skipif"] = result.pop("referencia_perfil_ini")
+    elif result["estado"] == "PENDIENTE_ARNES" and "INI" not in sections:
+        result["requisitos"] = ["SKIPIF", "PERFIL_PHP_NO_REPRODUCIDO"]
     return result
 
 

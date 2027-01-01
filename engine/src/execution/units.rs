@@ -71,6 +71,7 @@ mod increment;
 mod json_values;
 mod json_decode;
 mod lazy_objects;
+mod magic_properties;
 mod native_arguments;
 mod native_functions;
 

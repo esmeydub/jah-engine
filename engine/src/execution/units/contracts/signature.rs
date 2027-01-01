@@ -133,14 +133,7 @@ fn atoms(ty: &str) -> impl Iterator<Item = &str> {
     let bare = ty.strip_prefix('?').unwrap_or(ty);
     bare.split('|').chain(ty.starts_with('?').then_some("null"))
 }
-fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class) -> Option<bool> {
-    if base.is_empty() || child == "never" || child == base {
-        return Some(true);
-    }
-    if child.is_empty() {
-        return Some(false);
-    }
-    let simple = |a: &str| {
+fn simple(a: &str) -> bool {
         matches!(
             a,
             "string"
@@ -159,7 +152,18 @@ fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class)
                 | "static"
                 | "never"
         )
-    };
+}
+
+fn subtype(
+    request: &Request, child: &str, base: &str, new: &Class, old: &Class,
+    unavailable: &mut Option<String>,
+) -> Option<bool> {
+    if base.is_empty() || child == "never" || child == base {
+        return Some(true);
+    }
+    if child.is_empty() {
+        return Some(false);
+    }
     if child != base
         && !simple(child)
         && !simple(base)
@@ -182,6 +186,7 @@ fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class)
     }
     for current in atoms(child) {
         let mut unresolved = false;
+        let mut missing = None;
         let compatible = atoms(base).any(|required| {
             if current.eq_ignore_ascii_case(required)
                 || required == "mixed" && current != "void"
@@ -191,9 +196,12 @@ fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class)
             {
                 return true;
             }
-            if current == "static" {
-                unresolved = true;
+            if required == "static" {
                 return false;
+            }
+            let current = if current == "static" { &new.declared } else { current };
+            if required == "object" && !simple(current) {
+                return true;
             }
             if !simple(current) && (!simple(required) || required == "iterable") {
                 let required = if required == "iterable" { "Traversable" } else { required };
@@ -212,11 +220,21 @@ fn subtype(request: &Request, child: &str, base: &str, new: &Class, old: &Class)
                 }
                 if !request.known(required) || !request.known(current) && !current.eq_ignore_ascii_case(&new.declared) {
                     unresolved = true;
+                    if missing.is_none() {
+                        missing = [current, required].into_iter().find(|name| {
+                            !name.eq_ignore_ascii_case(&new.declared)
+                                && !request.known(name) && !request.has_pending_class(name)
+                                && !request.is_composing_class(name)
+                        });
+                    }
                 }
             }
             false
         });
         if !compatible {
+            if unavailable.is_none() {
+                *unavailable = missing.map(str::to_owned);
+            }
             return if unresolved { None } else { Some(false) };
         }
     }
@@ -280,13 +298,23 @@ impl<'a> Signature<'a> {
             result: normalize(&proto.result),
         })
     }
-    pub(super) fn compatible(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
-        if !self.accepts_parameters(request, base, new, old)? {
-            return Some(false);
+    pub(super) fn compatible(
+        &self, request: &Request, base: &Self, new: &Class, old: &Class,
+        unavailable: &mut Option<String>,
+    ) -> Option<bool> {
+        match (
+            self.accepts_parameters(request, base, new, old, unavailable),
+            self.accepts_result(request, base, new, old, unavailable),
+        ) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
         }
-        self.accepts_result(request, base, new, old)
     }
-    pub(super) fn accepts_parameters(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
+    pub(super) fn accepts_parameters(
+        &self, request: &Request, base: &Self, new: &Class, old: &Class,
+        unavailable: &mut Option<String>,
+    ) -> Option<bool> {
         let required = |p: &[Param]| {
             p.iter()
                 .rposition(|v| v.default.is_none() && !v.rest)
@@ -301,6 +329,7 @@ impl<'a> Signature<'a> {
         if base.params.last().is_some_and(|v| v.rest) && rest.is_none() {
             return Some(false);
         }
+        let mut unresolved = false;
         for i in 0..base.params.len().max(self.params.len()) {
             let Some(p) = base
                 .params
@@ -312,14 +341,22 @@ impl<'a> Signature<'a> {
             let Some(c) = self.params.get(i).or(rest) else {
                 return Some(false);
             };
-            if p.by_ref != c.by_ref || !subtype(request, &p.ty, &c.ty, new, old)? {
+            if p.by_ref != c.by_ref {
                 return Some(false);
             }
+            match subtype(request, &p.ty, &c.ty, new, old, unavailable) {
+                Some(false) => return Some(false),
+                None => unresolved = true,
+                Some(true) => {}
+            }
         }
-        Some(true)
+        (!unresolved).then_some(true)
     }
-    pub(super) fn accepts_result(&self, request: &Request, base: &Self, new: &Class, old: &Class) -> Option<bool> {
-        subtype(request, &self.result, &base.result, new, old)
+    pub(super) fn accepts_result(
+        &self, request: &Request, base: &Self, new: &Class, old: &Class,
+        unavailable: &mut Option<String>,
+    ) -> Option<bool> {
+        subtype(request, &self.result, &base.result, new, old, unavailable)
     }
     pub(super) fn native(
         class: &'a str, name: &'a str, result: &str, params: &[(&str, &str, Option<&str>)],

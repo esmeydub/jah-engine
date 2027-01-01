@@ -56,6 +56,12 @@ fn atom_subtype<'a>(child: &'a Atom, parent: &'a Atom, plans: &[ClassPlan<'_>],
             if a.eq_ignore_ascii_case(b) || builtin_subclass(a, b) { return Ok(Relation::Yes); }
             let child = class_index(plans, a, work, pos)?;
             let parent = class_index(plans, b, work, pos)?;
+            if child.is_some_and(|index| ancestors[index] == 0) {
+                return Ok(Relation::Unknown(a));
+            }
+            if parent.is_some_and(|index| ancestors[index] == 0) {
+                return Ok(Relation::Unknown(b));
+            }
             if let (Some(child), Some(parent)) = (child, parent) {
                 return Ok(if ancestors[child] & (1u64 << parent) != 0 { Relation::Yes } else { Relation::No });
             }
@@ -251,6 +257,47 @@ fn add_obligation(plans: &[ClassPlan<'_>], obligations: &mut Vec<MethodId>, id: 
     Ok(())
 }
 
+// A forward class can participate in a declaration check once its own
+// inheritance chain can link without the declaration currently being checked.
+fn available_ancestry(
+    plans: &[ClassPlan<'_>],
+    complete: &[u64; MAX_CLASSES],
+    checking: usize,
+    work: &mut usize,
+    pos: usize,
+) -> Result<[u64; MAX_CLASSES], CompileError> {
+    let mut available = *complete;
+    for index in checking + 1..plans.len() {
+        let mut current = index;
+        loop {
+            charge(work, 1, pos)?;
+            if current < checking {
+                break;
+            }
+            let plan = &plans[current];
+            if current == checking || plan.interfaces != 0 || plan.kind == Kind::Interface {
+                available[index] = 0;
+                break;
+            }
+            let Some(parent) = plan.parent else { break };
+            current = parent;
+        }
+    }
+    Ok(available)
+}
+
+fn abstract_constructor_contract(plans: &[ClassPlan<'_>], mut owner: usize, name: &[u8]) -> Option<MethodId> {
+    loop {
+        if let Some(index) = plans[owner].methods.iter().position(|method| {
+            method.is_abstract && method.visibility != Visibility::Private
+                && method.name.eq_ignore_ascii_case(name)
+        }) {
+            return Some((owner, index));
+        }
+        owner = plans[owner].parent?;
+    }
+}
+
 /// Parse every method annotation exactly once before bodies take ownership of
 /// runtime contracts. Abstract declarations retain their contracts for linking.
 pub(super) fn link(parser: &mut Parser<'_>) -> Result<(), CompileError> {
@@ -312,6 +359,7 @@ pub(super) fn link(parser: &mut Parser<'_>) -> Result<(), CompileError> {
     let mut work = WORK_LIMIT;
     for class in 0..parser.class_plans.len() {
         let pos = parser.ts[parser.class_plans[class].declaration].pos;
+        let available = available_ancestry(&parser.class_plans, &ancestors, class, &mut work, pos)?;
         let concrete = matches!(parser.class_plans[class].kind, Kind::Concrete | Kind::Final);
         let parent = parser.class_plans[class].parent;
         if let Some(parent) = parent {
@@ -331,12 +379,17 @@ pub(super) fn link(parser: &mut Parser<'_>) -> Result<(), CompileError> {
                     }
                     continue;
                 }
-                let abstract_constructor = constructor && method.is_abstract;
-                // Concrete constructors have no inherited argument or visibility
-                // contract. A final constructor still forbids replacement.
-                if constructor && !abstract_constructor && !method.is_final { continue; }
+                // A concrete constructor is free to change its own signature,
+                // but an abstract declaration can impose a continuing contract.
+                if constructor && !method.is_abstract && !method.is_final {
+                    if let Some(contract) = abstract_constructor_contract(&parser.class_plans, parent, name) {
+                        check_signature(parser, (class, index), contract, &available, &mut work)?;
+                    }
+                    continue;
+                }
+                let compare_signature = !constructor || method.is_abstract;
                 check_modifiers(parser, (class, index), base)?;
-                if !constructor || abstract_constructor { check_signature(parser, (class, index), base, &ancestors, &mut work)?; }
+                if compare_signature { check_signature(parser, (class, index), base, &available, &mut work)?; }
             }
         }
         let mut obligations = Vec::new();
@@ -356,7 +409,7 @@ pub(super) fn link(parser: &mut Parser<'_>) -> Result<(), CompileError> {
                 let requirement = (interface, index);
                 if let Some(implementation) = resolve(&parser.class_plans, class, name) {
                     check_modifiers(parser, implementation, requirement)?;
-                    check_signature(parser, implementation, requirement, &ancestors, &mut work)?;
+                    check_signature(parser, implementation, requirement, &available, &mut work)?;
                     if parser.class_plans[implementation.0].methods[implementation.1].is_abstract {
                         add_obligation(&parser.class_plans, &mut obligations, implementation, pos)?;
                     }
@@ -367,8 +420,8 @@ pub(super) fn link(parser: &mut Parser<'_>) -> Result<(), CompileError> {
                         // With no implementation to reconcile the contracts, only
                         // identical/bidirectionally substitutable inherited signatures
                         // are linked. Incompatible abstract combinations stay explicit.
-                        let forward = compatible(a, b, &parser.class_plans, &ancestors, &mut work, pos)?;
-                        let backward = compatible(b, a, &parser.class_plans, &ancestors, &mut work, pos)?;
+                        let forward = compatible(a, b, &parser.class_plans, &available, &mut work, pos)?;
+                        let backward = compatible(b, a, &parser.class_plans, &available, &mut work, pos)?;
                         if !matches!((forward, backward), (Relation::Yes, Relation::Yes)) {
                             return Err(err(pos, "inherited interface signatures need an explicit compatible declaration"));
                         }

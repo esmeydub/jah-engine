@@ -63,3 +63,11 @@ La opción adicional `--readonly-skipif` ejecuta los controles originales que
 sólo consultan capacidades o el entorno del proceso. Ambos motores deben
 ejecutar el control sin emitir un aviso de omisión o XFAIL antes de ejecutar
 el FILE original y evaluar si aprueba.
+
+The extended profile also admits `ignore_repeated_errors` and
+`ignore_repeated_source` with values of 0 or 1. The runner verifies the
+same settings against PHP 8.4.27 before evaluating both engine modes.
+
+El perfil ampliado también admite `ignore_repeated_errors` e
+`ignore_repeated_source` con valores de 0 o 1. El arnés verifica los
+mismos ajustes con PHP 8.4.27 antes de evaluar ambos modos del motor.

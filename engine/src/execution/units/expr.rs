@@ -35,29 +35,6 @@ pub(super) enum Place {
     Property(ObjectId, String),
 }
 impl Request {
-    fn hook(
-        &mut self,
-        o: ObjectId,
-        k: &str,
-        method: &'static str,
-        value: Option<V>,
-    ) -> R<Option<V>> {
-        let name = self.objects.get(&o).ok_or("missing object")?.clone();
-        let Some(fun) = self.method(&name, method) else {
-            return Ok(None);
-        };
-        let guard = (o, k.to_string(), method);
-        if !self.active_hooks.insert(guard.clone()) {
-            return Ok(None);
-        }
-        let mut args = vec![text(k)?];
-        if let Some(v) = value {
-            args.push(v)
-        }
-        let result = self.call(fun, &name, Some(o), args);
-        self.active_hooks.remove(&guard);
-        result.map(Some)
-    }
     pub(super) fn run_accessor(&mut self, o: ObjectId, a: &Accessor, value: Option<V>) -> R<V> {
         self.run_accessor_result(o, a, value, false)
     }
@@ -146,6 +123,7 @@ impl Request {
                 return Ok(value);
             }
         }
+        let receiver = o;
         let o = self.lazy_property_access(o, k)?;
         let visible = self.visible(o, k, f);
         if visible {
@@ -169,7 +147,7 @@ impl Request {
             }
         }
         if access != Access::Read {
-            let Some(exists) = self.hook(o, k, "__isset", None)? else {
+            let Some(exists) = self.hook(receiver, k, "__isset", None)? else {
                 return Ok(V::Null);
             };
             if !yes(&exists)? {
@@ -179,7 +157,7 @@ impl Request {
                 return Ok(V::Bool(true));
             }
         }
-        if let Some(v) = self.hook(o, k, "__get", None)? {
+        if let Some(v) = self.hook(receiver, k, "__get", None)? {
             return Ok(v);
         }
         if !visible {
@@ -314,6 +292,7 @@ impl Request {
             };
             if handled.is_some() { return Ok(()); }
         }
+        let receiver = o;
         let o = self.lazy_property_access(o, k)?;
         let visible = self.visible(o, k, f);
         let class = self.object_class(&V::Object(o))?;
@@ -350,9 +329,9 @@ impl Request {
                 .is_none()
         {
             let handled = if remove {
-                self.hook(o, k, "__unset", None)?
+                self.hook(receiver, k, "__unset", None)?
             } else {
-                self.hook(o, k, "__set", Some(value.share()))?
+                self.hook(receiver, k, "__set", Some(value.share()))?
             };
             if handled.is_some() {
                 return Ok(());
@@ -920,7 +899,18 @@ impl Request {
                 return Err("reference receiver".into());
             };
             let name = self.field_name(f, &t[t.len() - 1])?;
+            if self.pending_lazy(id) && !self.has_backed_field(id, &name) {
+                if let Some(reference) = self.magic_reference(id, &name)? {
+                    return Ok(reference);
+                }
+            }
+            let receiver = id;
             let id = self.lazy_property_access(id, &name)?;
+            if receiver != id && !self.has_backed_field(id, &name) {
+                if let Some(reference) = self.magic_reference(receiver, &name)? {
+                    return Ok(reference);
+                }
+            }
             let class = self.object_class(&V::Object(id))?;
             if object_map_contracts::rejects_dynamic_properties(&class) {
                 return self.raise_error(format!("Cannot create dynamic property {class}::${name}"));

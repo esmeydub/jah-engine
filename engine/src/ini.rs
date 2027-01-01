@@ -6,6 +6,8 @@ pub struct Settings {
     native_fatal: bool,
     pub(crate) assertions: i8,
     precision: i8,
+    pub(crate) ignore_repeated_errors: bool,
+    pub(crate) ignore_repeated_source: bool,
     pub(crate) assertion_exceptions: bool,
     ignore_exception_arguments: bool,
 }
@@ -49,7 +51,7 @@ impl Settings {
 
     /// The PHPT display profile prints diagnostics inline and disables logging.
     pub const fn displayed() -> Self {
-        Self { error_reporting: Self::E_ALL, display_errors: true, native_fatal: false, ignore_exception_arguments: false, assertions: 1, assertion_exceptions: true, precision: 14 }
+        Self { error_reporting: Self::E_ALL, display_errors: true, native_fatal: false, ignore_exception_arguments: false, assertions: 1, assertion_exceptions: true, precision: 14, ignore_repeated_errors: false, ignore_repeated_source: false }
     }
 
     pub fn with_native_fatal(mut self, enabled: bool) -> Self {
@@ -58,6 +60,16 @@ impl Settings {
     }
 
     pub(crate) fn precision(self) -> i8 { self.precision }
+
+    pub fn filters_repeated_errors(self) -> bool { self.ignore_repeated_errors }
+
+    fn directive_switch(value: &str) -> Result<bool, &'static str> {
+        match value {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            _ => Err("supported values for this INI setting are 0 and 1"),
+        }
+    }
 
     pub(crate) fn uses_native_fatal(self) -> bool { self.native_fatal }
 
@@ -98,6 +110,8 @@ impl Settings {
                     _ => return Err("unsupported zend.exception_ignore_args value"),
                 };
             }
+            "ignore_repeated_errors" => self.ignore_repeated_errors = Self::directive_switch(value)?,
+            "ignore_repeated_source" => self.ignore_repeated_source = Self::directive_switch(value)?,
             "precision" => {
                 self.precision = value.parse().ok().filter(|value| (-1..=17).contains(value))
                     .ok_or("precision must be between -1 and 17")?;

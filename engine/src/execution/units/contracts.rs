@@ -112,6 +112,15 @@ impl Request {
         Ok(())
     }
 
+    fn inherited_abstract_constructor<'a>(classes: &'a Map<String, Class>, mut owner: &'a Class) -> Option<(&'a Class, &'a Rc<super::Function>)> {
+        loop {
+            if let Some(method) = owner.signatures.get("__construct").filter(|method| method.visibility != "private") {
+                return Some((owner, method));
+            }
+            owner = classes.get(&owner.base.to_ascii_lowercase())?;
+        }
+    }
+
     pub(super) fn check_composition(
         &mut self,
         ctx: &Context,
@@ -215,12 +224,16 @@ impl Request {
         ) {
             for key in &plan.methods {
                 self.work = self.work.checked_sub(1).ok_or("method comparison limit")?;
-                let old = base.signatures.get(key).or_else(|| {
-                    base.methods.get(key).filter(|f| {
-                        base.kind != "trait" && key != "__construct" && f.visibility != "private"
-                    })
-                });
-                let Some(old) = old else { continue };
+                let (base, old) = if key == "__construct" && base.kind != "trait" {
+                    let Some(pair) = Self::inherited_abstract_constructor(&self.classes, base) else { continue };
+                    pair
+                } else {
+                    let old = base.signatures.get(key).or_else(|| {
+                        base.methods.get(key).filter(|f| base.kind != "trait" && f.visibility != "private")
+                    });
+                    let Some(old) = old else { continue };
+                    (base, old)
+                };
                 let Some(new) = c.methods.get(key).or_else(|| parent?.methods.get(key)) else {
                     continue;
                 };
@@ -264,17 +277,23 @@ impl Request {
                         );
                     }
                 }
-                if a.compatible(self, &b, c, base) == Some(false) {
+                let mut unavailable = None;
+                let message = match a.compatible(self, &b, c, base, &mut unavailable) {
+                    Some(false) => Some(format!(
+                        "Declaration of {} must be compatible with {}",
+                        a.render(base.kind != "interface"), b.render(false),
+                    )),
+                    None if self.stack.is_empty() => {
+                        unavailable.map(|unavailable| {
+                            format!("Could not check compatibility between {} and {}, because class {unavailable} is not available",
+                                a.render(base.kind != "interface"), b.render(false))
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(message) = message {
                     let line = new.contract.as_ref().map_or(line, |p| p.line);
-                    return self.composition_error(
-                        ctx,
-                        line,
-                        format!(
-                            "Declaration of {} must be compatible with {}",
-                            a.render(base.kind != "interface"),
-                            b.render(false)
-                        ),
-                    );
+                    return self.composition_error(ctx, line, message);
                 }
             }
         }

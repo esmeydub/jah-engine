@@ -402,6 +402,14 @@ impl Request {
         result
     }
     pub(super) fn ensure(&mut self, name: &str) -> R<()> {
+        self.ensure_declared(name, "Class")
+    }
+
+    pub(super) fn ensure_interface(&mut self, name: &str) -> R<()> {
+        self.ensure_declared(name, "Interface")
+    }
+
+    fn ensure_declared(&mut self, name: &str, kind: &str) -> R<()> {
         if name.eq_ignore_ascii_case("PropertyHookType") {
             return self.ensure_property_hook_enum();
         }
@@ -409,14 +417,14 @@ impl Request {
             return Ok(());
         }
         if self.is_composing_class(name) {
-            return self.raise_error(format!("Class \"{name}\" not found"));
+            return self.raise_error(format!("{kind} \"{name}\" not found"));
         }
         if self.link_pending_class(name)? {
             return Ok(());
         }
         self.autoload(name)?;
         if !self.known(name) {
-            return self.raise_error(format!("Class \"{name}\" not found"));
+            return self.raise_error(format!("{kind} \"{name}\" not found"));
         }
         Ok(())
     }

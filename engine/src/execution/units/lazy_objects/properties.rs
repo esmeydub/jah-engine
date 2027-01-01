@@ -50,7 +50,7 @@ impl Request {
         Ok(V::Array(array))
     }
 
-    fn lazy_storage_without_initialization(&self, mut id: ObjectId) -> R<ObjectId> {
+    pub(in crate::execution::units) fn lazy_storage_without_initialization(&self, mut id: ObjectId) -> R<ObjectId> {
         for _ in 0..64 {
             let target = self.lazy_instance(id);
             if target == id {
