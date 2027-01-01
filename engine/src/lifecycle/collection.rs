@@ -211,7 +211,7 @@ impl Heap {
         destructors: &[ObjectId],
         budget: usize,
     ) -> Result<(Option<ObjectId>, usize), HeapError> {
-        self.collect_unit_cycles(roots, entries, &[], destructors, budget, false)
+        self.collect_unit_cycles(roots, entries, &[], destructors, budget, false, None)
     }
 
     pub(crate) fn collect_unit_cycles<'a>(
@@ -222,6 +222,7 @@ impl Heap {
         destructors: &[ObjectId],
         budget: usize,
         preserve_cycles: bool,
+        count: Option<&mut usize>,
     ) -> Result<(Option<ObjectId>, usize), HeapError> {
         entries.try_reserve(owned.len()).map_err(|_| HeapError::Allocation)?;
         entries.extend(owned.iter().map(|&(owner, value)| (owner, owner, value)));
@@ -265,8 +266,19 @@ impl Heap {
             if self.next_finalizer(&marked).is_some() {
                 return Err(HeapError::FinalizationRequired);
             }
+            let counted = if count.is_some() {
+                let mut remaining = budget - work;
+                let collected = self.count_collected_cycles(&marked, &roots, owned, &mut remaining)?;
+                work = budget - remaining;
+                collected
+            } else {
+                0
+            };
             let start = self.free_display_handles.len();
             let swept = self.sweep(marked, work)?;
+            if let Some(count) = count {
+                *count = counted;
+            }
             // A batch of unreachable objects releases descendants before
             // reusing the oldest handle in the batch. Keep the VM unchanged.
             self.free_display_handles[start..].reverse();

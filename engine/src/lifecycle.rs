@@ -30,6 +30,7 @@ mod properties;
 mod direct_property;
 mod collection;
 mod cycle_scan;
+mod cycle_count;
 #[derive(Debug)]
 enum ThrowableKind {
     Explicit(ThrowableClass),

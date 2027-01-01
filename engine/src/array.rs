@@ -45,7 +45,7 @@ impl Mixed {
 #[derive(Debug)]
 enum Repr { Packed(Vec<Value>), Segmented(Segments), Mixed(Mixed) }
 #[derive(Debug)]
-struct Storage { repr: Repr, next: Option<i64>, limit: usize, depth: usize, edges: usize, links: Option<Box<HashMap<ArrayKey, TableElementLink>>> }
+struct Storage { repr: Repr, next: Option<i64>, limit: usize, depth: usize, edges: usize, links: Option<Box<HashMap<ArrayKey, TableElementLink>>>, literal_table: bool }
 // A read-only identity of a logical table, not of a physical segment. The
 // borrow prevents reuse of the allocation during the snapshot. No address is
 // exposed, stored in the heap, or dereferenced through a raw pointer.
@@ -88,7 +88,7 @@ impl Storage {
                 Repr::Mixed(copy)
             }
         };
-        Ok(Self { repr, next: self.next, limit: self.limit, depth: self.depth, edges: self.edges, links: self.copy_links()? })
+        Ok(Self { repr, next: self.next, limit: self.limit, depth: self.depth, edges: self.edges, links: self.copy_links()?, literal_table: false })
     }
     fn promote(&mut self, additional: usize) -> Result<(), DataError> {
         if let Repr::Packed(v) = &mut self.repr {
@@ -116,6 +116,7 @@ impl Storage {
         let edge = has_edges(&value) as usize;
         let linked_key = if NEW_KEY { None } else { self.links.as_ref().map(|_| key.clone()) };
         let old = self.set_inner::<NEW_KEY>(key,value)?;
+        self.literal_table = false;
         if let Some(key) = linked_key { self.forget_link(&key); }
         // Depth is a conservative high-water mark; edge count is exact per direct entry.
         self.depth = self.depth.max(depth);
@@ -159,7 +160,10 @@ impl Storage {
     fn remove(&mut self, key: &ArrayKey) -> Result<Option<Value>, DataError> {
         let old = self.remove_inner(key)?;
         self.edges -= old.as_ref().is_some_and(has_edges) as usize;
-        if old.is_some() { self.forget_link(key); }
+        if old.is_some() {
+            self.literal_table = false;
+            self.forget_link(key);
+        }
         Ok(old)
     }
     fn remove_inner(&mut self, key: &ArrayKey) -> Result<Option<Value>, DataError> {
@@ -193,9 +197,9 @@ impl Storage {
 // len() denotes an invalid cursor until another element is appended.
 pub struct PhpArray { position: usize, inner: Rc<Storage> }
 impl PhpArray {
-    pub fn new(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Packed(Vec::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
+    pub fn new(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Packed(Vec::new()), next: None, limit, depth: 1, edges: 0, links: None, literal_table: false }) } }
     /// Experimental explicit representation; ordinary arrays retain the contiguous default.
-    pub fn new_segmented(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Segmented(Segments::new()), next: None, limit, depth: 1, edges: 0, links: None }) } }
+    pub fn new_segmented(limit: usize) -> Self { Self { position: 0, inner: Rc::new(Storage { repr: Repr::Segmented(Segments::new()), next: None, limit, depth: 1, edges: 0, links: None, literal_table: false }) } }
     /// Build a fresh packed table of integers with no identity edges.
     pub(crate) fn from_packed_integers(
         integers: impl ExactSizeIterator<Item = i64>, limit: usize, segmented: bool,
@@ -217,7 +221,7 @@ impl PhpArray {
             values.extend(integers.map(Value::Int));
             Repr::Packed(values)
         };
-        Ok(Self { position: 0, inner: Rc::new(Storage { repr, next, limit, depth: 1, edges: 0, links: None }) })
+        Ok(Self { position: 0, inner: Rc::new(Storage { repr, next, limit, depth: 1, edges: 0, links: None, literal_table: false }) })
     }
     /// Explicit preparation for known localized writes to shared versions.
     /// Mixed arrays are not eligible. Logical order, next key and identity edges are preserved.
@@ -228,7 +232,7 @@ impl PhpArray {
         for value in values {
             blocks.push(value.share(), self.inner.limit).map_err(|(error, _)| error)?;
         }
-        let next = Storage { repr: Repr::Segmented(blocks), next: self.inner.next, limit: self.inner.limit, depth: self.inner.depth, edges: self.inner.edges, links: self.inner.copy_links()? };
+        let next = Storage { repr: Repr::Segmented(blocks), next: self.inner.next, limit: self.inner.limit, depth: self.inner.depth, edges: self.inner.edges, links: self.inner.copy_links()?, literal_table: self.inner.literal_table };
         self.inner = Rc::new(next);
         Ok(true)
     }
@@ -238,7 +242,7 @@ impl PhpArray {
         let mut values = Vec::new();
         values.try_reserve_exact(blocks.len()).map_err(|_| DataError::AllocationFailed)?;
         for i in 0..blocks.len() { values.push(blocks.get(i).expect("segment invariant").share()); }
-        let next = Storage { repr: Repr::Packed(values), next: self.inner.next, limit: self.inner.limit, depth: self.inner.depth, edges: self.inner.edges, links: self.inner.copy_links()? };
+        let next = Storage { repr: Repr::Packed(values), next: self.inner.next, limit: self.inner.limit, depth: self.inner.depth, edges: self.inner.edges, links: self.inner.copy_links()?, literal_table: self.inner.literal_table };
         self.inner = Rc::new(next);
         Ok(true)
     }
@@ -252,6 +256,13 @@ impl PhpArray {
     pub fn share(&self) -> Self { Self { position: self.position, inner: Rc::clone(&self.inner) } }
     pub fn shares_storage(&self, other: &Self) -> bool { Rc::ptr_eq(&self.inner, &other.inner) }
     pub(crate) fn table_identity(&self) -> TableIdentity<'_> { TableIdentity(self.inner.as_ref()) }
+    pub(crate) fn is_literal_table(&self) -> bool { self.inner.literal_table }
+    pub(crate) fn mark_literal_table(&mut self) {
+        if let Some(storage) = Rc::get_mut(&mut self.inner) {
+            storage.literal_table = true;
+        }
+    }
+
     /// A distinct top-level table; segmented blocks and child values remain shared.
     pub(crate) fn duplicate_table(&self) -> Result<Self, DataError> {
         Ok(Self { position: self.position, inner: Rc::new(self.inner.try_share_contents()?) })
@@ -284,6 +295,7 @@ impl PhpArray {
     // invalidate depth/identity-edge metadata of every ancestor.
     fn exclusive_entry_mut(&mut self, key: &ArrayKey) -> Option<&mut Value> {
         let inner = Rc::get_mut(&mut self.inner)?;
+        inner.literal_table = false;
         match &mut inner.repr {
             Repr::Packed(v) => v.get_mut(usize::try_from(key.as_int()?).ok()?),
             Repr::Segmented(v) => v.get_exclusive_mut(usize::try_from(key.as_int()?).ok()?),

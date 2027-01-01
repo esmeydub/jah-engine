@@ -1,6 +1,7 @@
 EXTENDED_INI_VALUES = {
     "precision": r"-1|[0-9]|1[0-7]",
     "zend.assertions": r"-1|0|1",
+    "zend.enable_gc": r"1",
     "assert.exception": r"0|1|on|off|true|false|yes|no",
     "zend.exception_ignore_args": r"0|1|On|Off|on|off",
 }

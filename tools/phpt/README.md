@@ -45,3 +45,11 @@ ancho de enteros con un mensaje literal de omisión. El SKIPIF original se
 ejecuta primero en PHP 8.4.27 y en ambos modos de arrays. Después se ejecuta
 el FILE original en directorios aislados y debe coincidir con la expectativa
 original y el código de salida de PHP.
+
+The expanded profile admits the explicit enabled startup setting
+`zend.enable_gc=1`. Cases with this setting must reproduce on PHP 8.4.27
+and on both array modes with the original configuration.
+
+El perfil ampliado admite el ajuste explícito de arranque
+`zend.enable_gc=1`. Sus casos deben reproducirse en PHP 8.4.27 y en ambos
+modos de arrays con la configuración original.

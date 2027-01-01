@@ -102,6 +102,10 @@ impl Settings {
                 self.precision = value.parse().ok().filter(|value| (-1..=17).contains(value))
                     .ok_or("precision must be between -1 and 17")?;
             }
+            // Automatic collection is the supported CLI startup state.
+            // Disabling it requires retaining PHP's candidate buffer across transitions.
+            "zend.enable_gc" if value == "1" => {}
+            "zend.enable_gc" => return Err("zend.enable_gc startup supports only 1"),
             "zend.assertions" => self.assertions = Self::assertion_mode(value)?,
             "assert.exception" => {
                 self.assertion_exceptions = match value.to_ascii_lowercase().as_str() {

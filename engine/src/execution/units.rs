@@ -985,6 +985,11 @@ impl Request {
         self.collect_reachable(f, self.observes_collection)
     }
     fn collect_reachable(&mut self, f: &Frame, preserve_cycles: bool) -> R<()> {
+        self.collect_at_boundary(f, preserve_cycles, None)
+    }
+    fn collect_at_boundary(
+        &mut self, f: &Frame, preserve_cycles: bool, mut count: Option<&mut usize>,
+    ) -> R<()> {
         loop {
             let mut roots: Vec<&V> = self
                 .globals
@@ -1081,8 +1086,8 @@ impl Request {
                 call.roots(&mut roots);
             }
             let finalizers = self.finalizers();
-            let result = if self.observes_collection {
-                self.heap.collect_unit_cycles(roots, entries, &owned, &finalizers, self.work, preserve_cycles)
+            let result = if self.observes_collection || count.is_some() {
+                self.heap.collect_unit_cycles(roots, entries, &owned, &finalizers, self.work, preserve_cycles, count.as_deref_mut())
             } else {
                 self.heap.collect_units(roots, entries, &finalizers, self.work)
             };

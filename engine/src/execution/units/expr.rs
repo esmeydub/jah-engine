@@ -1032,6 +1032,11 @@ impl Request {
     }
 
     pub(super) fn eval(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
+        if self.observes_collection && self.depth == self.collect_at {
+            if let Some(result) = self.collection_expression(f, t) {
+                return result;
+            }
+        }
         let result = self.access(f, t, Access::Read)?;
         self.dynamic_return(result)
     }
@@ -1270,7 +1275,15 @@ impl Request {
                 if let Some(location) = call_result_dimensions::location(a) {
                     return location.write(self, f, |request, frame| request.eval(frame, b));
                 }
-                let value = self.eval(f, b)?;
+                let collection = if self.observes_collection && self.depth == self.collect_at + 1 {
+                    self.collection_expression(f, b)
+                } else {
+                    None
+                };
+                let value = match collection {
+                    Some(result) => result?,
+                    None => self.eval(f, b)?,
+                };
                 if a.len() >= 3 && s(a, a.len() - 2) == "::" {
                     let receiver = self.target(f, &a[..a.len() - 2])?;
                     let field = self.static_field_name(f, &a[a.len() - 1])?;
@@ -1504,6 +1517,9 @@ impl Request {
                     };
                     a.append(val).map_err(|_| "array item")?;
                 }
+            }
+            if self.observes_collection && super::evaluation::literal_table::entries_are_literal(t[i - 1].body(), 0) {
+                a.mark_literal_table();
             }
             V::Array(a)
         } else if let Some(raw) = t[0].binary() {
@@ -1990,7 +2006,17 @@ impl Request {
                             let args = self.bind_arguments(f, arg, None, true)?;
                             self.invoke_named_native(f, short, args, t[start].source_line())?
                         } else {
-                            let args = self.arguments_for(f, arg, function.as_deref())?;
+                            let collection = if function.is_none() && self.observes_collection
+                                && self.depth == self.collect_at + 1
+                            {
+                                self.collection_expression(f, arg)
+                            } else {
+                                None
+                            };
+                            let args = match collection {
+                                Some(result) => vec![result?].into(),
+                                None => self.arguments_for(f, arg, function.as_deref())?,
+                            };
                             if let Some(function) = function {
                                 self.call_bound(function, "", None, args, capture_return_reference && i == t.len())?
                             } else {
