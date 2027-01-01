@@ -2019,7 +2019,11 @@ fn execute_into<'a>(
                                     target
                                 }else{
                                 if !direct && !has_handlers && !php_fatal {return Err(Error::UnsupportedOperands);}
-                                let message=callables::invalid_dynamic(callback,&heap,classes,context,direct,stack.is_empty(),limits.string_bytes)?;
+                                let receiver = if direct && active_method {
+                                    let Value::Object(id) = read_value!(0)? else { return Err(Error::InvalidProgram); };
+                                    usize::from(heap.object_class(*id)?).checked_sub(1)
+                                } else { None };
+                                let message=callables::invalid_dynamic(callback,&heap,classes,context,direct,stack.is_empty(),(receiver,&ancestors),limits.string_bytes)?;
                                 let class=if !direct && (matches!(callback,Value::Array(_))||matches!(callback,Value::Bytes(s) if s.as_bytes().windows(2).any(|w|w==b"::"))){ThrowableClass::TypeError}else{ThrowableClass::Error};
                                 route_exception!('dispatch,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},None);
                                 }

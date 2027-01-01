@@ -134,9 +134,9 @@ impl Request {
     }
 
     pub(super) fn bind_callback_array(
-        &mut self, callback: &V, function: Option<&Function>, array: &V,
+        &mut self, callback: &V, function: Option<&Function>, array: &V, magic: bool,
     ) -> R<Arguments> {
-        let preserve = function.is_none() && (self.magic_callback(callback) || self.native_named_callback(callback));
+        let preserve = function.is_none() && (magic || self.magic_callback(callback) || self.native_named_callback(callback));
         self.bind_evaluated_arguments(function, array, preserve)
     }
 

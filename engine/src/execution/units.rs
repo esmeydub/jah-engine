@@ -35,6 +35,8 @@ mod array_callbacks;
 mod arithmetic;
 mod builtins;
 mod calls;
+mod method_scope;
+mod shutdown;
 mod casts;
 mod call_arguments;
 mod callback_contracts;
@@ -540,7 +542,7 @@ struct Request {
     native_parameters: Map<ObjectId, reflection_native::NativeParameter>,
     parameters: Map<ObjectId, (Rc<Function>, usize)>,
     active_hooks: HashSet<(ObjectId, String, &'static str)>,
-    shutdown: Vec<(V, Vec<V>)>,
+    shutdown: Vec<Rc<shutdown::DeferredCall>>,
     locale: String,
     timezone: String,
     root: PathBuf,
@@ -838,21 +840,8 @@ fn execute_request(
         entry
     };
     req.complete_phase(entry)?;
-    let mut status = req.exit_status.take().unwrap_or(0);
-    let mut i = 0;
-    while let Some((cb, values)) = req.shutdown.get(i) {
-        let cb = cb.share();
-        let args = values.iter().map(V::share).collect();
-        let site = req.call_trace.site.take();
-        let outcome = req.invoke(&cb, args);
-        req.call_trace.site = site;
-        req.complete_phase(outcome)?;
-        if let Some(code) = req.exit_status.take() {
-            status = code;
-            break;
-        }
-        i += 1;
-    }
+    let status = req.exit_status.take().unwrap_or(0);
+    let mut status = req.run_shutdown(status)?;
     for _ in 0..4096 {
         if req.skip_finalizers { break; }
         let Some(id) = req.finalizers().pop() else {
@@ -1086,9 +1075,8 @@ impl Request {
             for (_, cb) in &self.buffers {
                 roots.push(cb)
             }
-            for (cb, args) in &self.shutdown {
-                roots.push(cb);
-                roots.extend(args)
+            for call in &self.shutdown {
+                call.roots(&mut roots);
             }
             let finalizers = self.finalizers();
             let result = if self.observes_collection {

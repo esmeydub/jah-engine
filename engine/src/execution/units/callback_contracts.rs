@@ -16,6 +16,7 @@ pub(super) struct MethodCallback {
     method: String,
     forwards: bool,
     scope_object: Option<ObjectId>,
+    uses_magic: bool,
 }
 
 impl Request {
@@ -174,8 +175,29 @@ impl Request {
         let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
         let receiver = self.validate_callback(caller, callback, parameter, line)?;
         let function = self.validated_callback_function(caller, callback, &receiver)?;
-        let args = self.bind_callback_array(callback, function.as_deref(), values)?;
+        let magic = receiver.as_ref().is_some_and(|receiver| receiver.uses_magic);
+        let args = self.bind_callback_array(callback, function.as_deref(), values, magic)?;
         self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
+    }
+
+    pub(super) fn deferred_callback_frame(
+        &self, caller: &Frame, callback: &V, receiver: &mut CallbackReceiver,
+    ) -> R<Frame> {
+        let mut frame = Frame { ctx: caller.ctx.clone(), ..Frame::default() };
+        let function = self.validated_callback_function(caller, callback, receiver)?;
+        if let Some(receiver) = receiver.as_mut().filter(|receiver| matches!(receiver.target, V::Bytes(_))) {
+            let class = self.object_class(&receiver.target)?;
+            if receiver.scope_object.is_none() {
+                if let Some(object) = self.compatible_method_receiver(caller, &class) {
+                    if function.is_some_and(|function| function.ctx.static_function) {
+                        receiver.forwards = true;
+                    } else {
+                        frame.vars.insert("$this".into(), V::Object(object));
+                    }
+                }
+            }
+        }
+        Ok(frame)
     }
 
     fn validated_callback_function(
@@ -348,15 +370,9 @@ impl Request {
         let lexical = if matches!(target,V::Object(_)) {
             self.lexical_private_method(&caller.ctx, &class, &method)
         } else { None };
+        let mut uses_magic = false;
         if let Some(function) = lexical.or_else(|| self.method(&class, &method)) {
-            let scope = &caller.ctx.class;
-            let visible = function.visibility == "public"
-                || scope.eq_ignore_ascii_case(&function.ctx.class)
-                || function.visibility == "protected"
-                    && !scope.is_empty()
-                    && (self.is_a(scope, &function.ctx.class)
-                        || self.is_a(&function.ctx.class, scope));
-            if !visible {
+            if !self.method_visible(&caller.ctx.class, &function) {
                 return self.invalid_callback(
                     parameter,
                     &format!(
@@ -367,8 +383,7 @@ impl Request {
             }
             if matches!(&target, V::Bytes(_)) && !function.ctx.static_function
                 && scope_object.is_none()
-                && !matches!(caller.vars.get("$this"), Some(V::Object(object))
-                    if self.objects.get(object).is_some_and(|actual| self.is_a(actual, &class)))
+                && self.compatible_method_receiver(caller, &class).is_none()
             {
                 return self.invalid_callback(
                     parameter,
@@ -376,21 +391,21 @@ impl Request {
                 );
             }
         } else {
-            let magic = if matches!(&target, V::Object(_)) {
+            let magic = if matches!(&target, V::Object(_))
+                || self.compatible_method_receiver(caller, &class).is_some() {
                 "__call"
             } else {
                 "__callStatic"
             };
-            if self.classes.contains_key(&class.to_ascii_lowercase())
-                && self.method(&class, magic).is_none()
-            {
+            uses_magic = scope_object.is_none() && self.method(&class, magic).is_some();
+            if self.lookup_declared_type(&class).is_some() && !uses_magic {
                 return self.invalid_callback(
                     parameter,
                     &format!("class {class} does not have a method \"{method}\""),
                 );
             }
         }
-        Ok(Some(MethodCallback { target, method, forwards, scope_object }))
+        Ok(Some(MethodCallback { target, method, forwards, scope_object, uses_magic }))
     }
 
     fn callback_scope_class(

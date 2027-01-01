@@ -1482,12 +1482,7 @@ impl Request {
             }
         }
         if let Some(fun) = resolved {
-            if fun.visibility != "public"
-                && !caller.ctx.class.eq_ignore_ascii_case(&fun.ctx.class)
-                && !(fun.visibility == "protected"
-                    && (self.is_a(&caller.ctx.class, &fun.ctx.class)
-                        || self.is_a(&fun.ctx.class, &caller.ctx.class)))
-            {
+            if !self.method_visible(&caller.ctx.class, &fun) {
                 let context = if caller.ctx.class.is_empty() {
                     "global scope".into()
                 } else {
@@ -1497,10 +1492,7 @@ impl Request {
                     fun.visibility, fun.ctx.class, fun.ctx.function));
 
             }
-            let forwarded = obj.or_else(|| match caller.vars.get("$this") {
-                Some(V::Object(o)) if self.objects.get(o).is_some_and(|actual|self.is_a(actual,&class)) => Some(*o),
-                _ => None,
-            });
+            let forwarded = obj.or_else(|| self.compatible_method_receiver(caller, class));
             if !fun.ctx.static_function && forwarded.is_none() {
                 return self.raise_error(format!("Non-static method {}::{}() cannot be called statically",
                     fun.ctx.class, fun.ctx.function));
@@ -1510,15 +1502,11 @@ impl Request {
             } else {
                 &class
             };
-            self.call_bound(fun, called, forwarded, call_arguments::Arguments { values: args, named }, capture_return_reference)
-        } else if let Some(fun) = self.method(
-            &class,
-            if obj.is_some() {
-                "__call"
-            } else {
-                "__callStatic"
-            },
-        ) {
+            let bound = (!fun.ctx.static_function).then_some(forwarded).flatten();
+            self.call_bound(fun, called, bound, call_arguments::Arguments { values: args, named }, capture_return_reference)
+        } else if let Some((fun, receiver)) = self.magic_dispatch(caller, class, obj) {
+            let forwarded = obj.is_none() && (receiver.is_some() || forward_scope);
+            let called = if forwarded { &caller.ctx.called } else { class };
             let mut arguments = self.array();
             for value in args {
                 arguments.append(value).map_err(|_| "magic positional argument")?;
@@ -1537,9 +1525,9 @@ impl Request {
                     captures:fun.captures.iter().map(|(key,value)|(key.clone(),value.share())).collect(),
                     visibility:fun.visibility.clone(),
                 });
-                self.call(fun,&class,obj,arguments)
+                self.call(fun, called, receiver, arguments)
             } else {
-                self.call(fun, &class, obj, arguments)
+                self.call(fun, called, receiver, arguments)
             }
         } else {
             self.raise_error(format!("Call to undefined method {class}::{name}()"))

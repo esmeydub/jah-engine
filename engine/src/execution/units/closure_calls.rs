@@ -111,12 +111,7 @@ impl Request {
                 "Failed to create closure from callable: class {called} does not have a method \"{method}\"",
             ));
         };
-        if function.visibility != "public"
-            && caller.ctx.class != function.ctx.class
-            && !(function.visibility == "protected"
-                && (self.is_a(&caller.ctx.class, &function.ctx.class)
-                    || self.is_a(&function.ctx.class, &caller.ctx.class)))
-        {
+        if !self.method_visible(&caller.ctx.class, &function) {
             return self.native_exception("TypeError", format!(
                 "Failed to create closure from callable: cannot access {} method {called}::{method}()", function.visibility,
             ));

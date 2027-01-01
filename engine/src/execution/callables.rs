@@ -223,6 +223,53 @@ pub(super) fn resolve(
     }
 }
 
+fn invalid_direct_method(
+    class: &[u8],
+    member: &[u8],
+    heap: &Heap,
+    classes: &[Class],
+    source: trace::Source<'_>,
+    class_scope: (Option<usize>, &[u64]),
+    limit: usize,
+) -> Result<ByteString, Error> {
+    let make = |parts: &[&[u8]]| ByteString::from_slices(parts, limit, limit).map_err(Error::from);
+    let class = class.strip_prefix(b"\\").unwrap_or(class);
+    let (receiver, ancestors) = class_scope;
+    heap.charge_class_work((classes.len() + 2 * source.layout.bodies.len()) * (MAX_CLASS_NAME + 1))?;
+    let Some(owner) = source.layout.classes.iter().position(|known| known.as_bytes().eq_ignore_ascii_case(class)) else {
+        if class.eq_ignore_ascii_case(b"stdClass") {
+            return make(&[b"Call to undefined method stdClass::", member, b"()"]);
+        }
+        return make(&[b"Class \"", class, b"\" not found"]);
+    };
+    let ancestry = *ancestors.get(owner).ok_or(Error::InvalidProgram)?;
+    let selected = source.layout.bodies.iter()
+        .filter_map(|body| body.class.map(|class| (class, body)))
+        .filter(|(class, body)| {
+            ancestry & (1u64 << class) != 0 && body.name.as_bytes().eq_ignore_ascii_case(member)
+        })
+        .max_by_key(|(class, _)| *class);
+    if let Some((defining_class, body)) = selected {
+        if !body.is_static {
+            let name = source.layout.classes.get(defining_class).ok_or(Error::InvalidProgram)?;
+            return make(&[b"Non-static method ", name.as_bytes(), b"::", body.name.as_bytes(),
+                          b"() cannot be called statically"]);
+        }
+        return Err(Error::UnsupportedOperands);
+    }
+    let name = source.layout.classes[owner].as_bytes();
+    let instance_magic = receiver.is_some_and(|class| {
+        ancestors.get(class).is_some_and(|map| map & (1u64 << owner) != 0)
+    }) && source.layout.bodies.iter().any(|body| {
+        body.class.is_some_and(|class| ancestry & (1u64 << class) != 0)
+            && !body.is_static && body.name.as_bytes().eq_ignore_ascii_case(b"__call")
+    });
+    if instance_magic {
+        return make(&[b"Non-static method ", name, b"::", member, b"() cannot be called statically"]);
+    }
+    make(&[b"Call to undefined method ", name, b"::", member, b"()"])
+}
+
 /// Dynamic invocation has different diagnostics from callback parameters.
 /// Do not translate visibility, budget or argument failures to missing names.
 pub(super) fn invalid_dynamic(
@@ -232,6 +279,7 @@ pub(super) fn invalid_dynamic(
     source: trace::Source<'_>,
     direct: bool,
     global: bool,
+    class_scope: (Option<usize>, &[u64]),
     limit: usize,
 ) -> Result<ByteString, Error> {
     let make = |parts: &[&[u8]]| ByteString::from_slices(parts, limit, limit).map_err(Error::from);
@@ -276,7 +324,12 @@ pub(super) fn invalid_dynamic(
                     }
                 }
             }
-            if direct && !name.contains(&b':') {
+            if direct {
+                if let Some(split) = name.windows(2).position(|bytes| bytes == b"::") {
+                    return invalid_direct_method(
+                        &name[..split], &name[split + 2..], heap, classes, source, class_scope, limit,
+                    );
+                }
                 return make(&[b"Call to undefined function ", name, b"()"]);
             }
         }
@@ -316,6 +369,9 @@ pub(super) fn invalid_dynamic(
                 );
             };
             let member = method.as_bytes();
+            if let (true, Value::Bytes(owner)) = (direct, owner) {
+                return invalid_direct_method(owner.as_bytes(), member, heap, classes, source, class_scope, limit);
+            }
             let class = match owner {
                 Value::Object(id) => trace::object_name(heap, *id, Some(source.layout), classes)?,
                 Value::Bytes(raw) => {
@@ -339,21 +395,12 @@ pub(super) fn invalid_dynamic(
                 _ => return Err(Error::UnsupportedOperands),
             };
             heap.charge_class_work((1 + MAX_CLASS_NAME) * source.layout.bodies.len())?;
-            if let Some(body) = source.layout.bodies.iter().find(|b| {
-                b.class
-                    .and_then(|i| source.layout.classes.get(i))
-                    .is_some_and(|n| n.as_bytes() == class)
-                    && b.name.as_bytes().eq_ignore_ascii_case(member)
+            if source.layout.bodies.iter().any(|body| {
+                body.class
+                    .and_then(|index| source.layout.classes.get(index))
+                    .is_some_and(|name| name.as_bytes() == class)
+                    && body.name.as_bytes().eq_ignore_ascii_case(member)
             }) {
-                if direct && matches!(owner, Value::Bytes(_)) && !body.is_static {
-                    return make(&[
-                        b"Non-static method ",
-                        class,
-                        b"::",
-                        body.name.as_bytes(),
-                        b"() cannot be called statically",
-                    ]);
-                }
                 return Err(Error::UnsupportedOperands);
             }
             return if direct {

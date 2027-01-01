@@ -1343,14 +1343,7 @@ impl Request {
                 V::Bytes(_) => strarg(0)?.trim().parse::<f64>().is_ok_and(f64::is_finite),
                 _ => false,
             })),
-            "register_shutdown_function" => {
-                if self.shutdown.len() >= 32 || !self.callable(get(0)?) {
-                    return Err("shutdown callback".into());
-                }
-                self.shutdown
-                    .push((get(0)?.share(), args[1..].iter().map(V::share).collect()));
-                Ok(V::Null)
-            }
+            "register_shutdown_function" => self.register_shutdown(f, &args, line),
             "array_find" | "array_find_key" | "array_any" | "array_all" => self.array_predicate(name,&args),
             "trigger_error" | "user_error" => {
                 let severity = if args.len() >= 2 { int(1)? as i32 } else { crate::ini::Settings::E_USER_NOTICE };

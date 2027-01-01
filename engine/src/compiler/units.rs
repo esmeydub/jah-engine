@@ -493,7 +493,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
             K::Num(n) if n.contains(&b'_') => String::from_utf8_lossy(n).replace('_', "").into(),
             K::Name(n) if n.eq_ignore_ascii_case(b"abstract") && tokens.get(index+1).is_some_and(|next|matches!(next.k,K::Name(name) if name.eq_ignore_ascii_case(b"class"))) => "abstract".into(),
             K::Name(n) if n!=b"class" && n.eq_ignore_ascii_case(b"class") && tokens.get(index+1).is_some_and(|next|matches!(next.k,K::Name(_))) => "class".into(),
-            K::Name(n @ (b"foreach"|b"yield"|b"return"|b"eval"|b"function"|b"enum"|b"trait"|b"class"|b"interface"|b"bindTo"|b"bindto"|b"bind"|b"call"|b"call_user_func"|b"call_user_func_array"|b"unserialize")) => {
+            K::Name(n @ (b"foreach"|b"yield"|b"return"|b"eval"|b"function"|b"enum"|b"trait"|b"class"|b"interface"|b"bindTo"|b"bindto"|b"bind"|b"call"|b"call_user_func"|b"call_user_func_array"|b"register_shutdown_function"|b"unserialize")) => {
                 // Incremental source locations, including lone CR and CRLF.
                 for i in scanned..t.pos {
                     if source[i] == b'\n' || (source[i] == b'\r' && source.get(i+1) != Some(&b'\n')) {
@@ -524,6 +524,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                     b"call" => "call",
                     b"call_user_func" => "call_user_func",
                     b"call_user_func_array" => "call_user_func_array",
+                    b"register_shutdown_function" => "register_shutdown_function",
                     b"unserialize" => "unserialize",
                     _ => "return",
                 };

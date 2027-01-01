@@ -1303,7 +1303,10 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
         && std::iter::once(p.code.as_slice())
             .chain(functions.iter().map(|function| function.code.as_slice()))
             .any(|code| code.iter().any(|instruction| matches!(instruction, I::PropertyAlias { .. } | I::PropertyBind { .. })));
-    let callback_dispatch = chained_call || pointer_callback || p.callback_dispatch
+    let scoped_shutdown = php_diagnostics && functions.iter().zip(&bodies).any(|(function, body)| {
+        body.class.is_some() && function.code.iter().any(|op| matches!(op, I::ShutdownRegister { .. }))
+    });
+    let callback_dispatch = scoped_shutdown || chained_call || pointer_callback || p.callback_dispatch
         && (functions.iter().any(|function| function.ref_mask != 0)
             || authority.method_visibility.iter().any(|&visibility| visibility != Visibility::Public)
             || strict_types
