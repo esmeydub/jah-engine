@@ -37,6 +37,8 @@ pub(super) trait RuntimeNames {
     fn array_object_storage(&self, id: ObjectId) -> Option<&Value>;
     fn lazy_instance(&self, id: ObjectId) -> Option<&Value>;
     fn field_type(&self, id: ObjectId, key: &[u8]) -> Option<&str>;
+    fn ordered_fields<'a>(&'a self, _id: ObjectId, _fields: &'a [(crate::ByteString, Value)])
+        -> Option<Vec<(&'a [u8], &'a Value)>> { None }
     fn is_enum(&self,id:ObjectId)->bool;
     fn map_entries(&self,id:ObjectId)->Option<Vec<(&Value,&Value)>>;
     fn class_name(&self, id: ObjectId) -> Option<&str>;
@@ -251,9 +253,17 @@ impl<'a> Dump<'a> {
                 append_size(output, fields.iter().filter(|(_,v)|!matches!(v,Value::Undefined)).count()
                     + usize::from(array_storage.is_some()), limit)?;
                 append_output(output, b") {\n", limit)?;
-                for (index,(key, field)) in fields.iter().enumerate() {
+                let ordered = self.names.and_then(|names| names.ordered_fields(*id, fields));
+                let mut ordered_iter = ordered.as_deref().unwrap_or_default().iter().copied();
+                let mut storage_iter = fields.iter().map(|(key, value)| (key.as_bytes(), value));
+                let fields: &mut dyn Iterator<Item = (&[u8], &Value)> = if ordered.is_some() {
+                    &mut ordered_iter
+                } else {
+                    &mut storage_iter
+                };
+                for (index,(key, field)) in fields.enumerate() {
                     if matches!(field, Value::Undefined)
-                        && self.names.is_some_and(|n| n.field_type(*id, key.as_bytes()).is_none())
+                        && self.names.is_some_and(|n| n.field_type(*id, key).is_none())
                     {
                         continue;
                     }
@@ -261,9 +271,9 @@ impl<'a> Dump<'a> {
                     let meta=descriptor.and_then(|d|d.fields.get(index));
                     indent(output, depth + 1, limit)?;
                     append_output(output, b"[\"", limit)?;
-                    append_output(output, key.as_bytes(), limit)?;
+                    append_output(output, key, limit)?;
                     append_output(output, b"\"", limit)?;
-                    if let Some((owner,visibility))=self.names.and_then(|n|n.field_owner(*id,key.as_bytes())) {
+                    if let Some((owner,visibility))=self.names.and_then(|n|n.field_owner(*id,key)) {
                         match visibility {
                             "private"=>{
                                 append_output(output,b":\"",limit)?;
@@ -285,7 +295,7 @@ impl<'a> Dump<'a> {
                     append_output(output, b"]=>\n", limit)?;
                     if matches!(field,Value::Undefined) {
                         let ty = meta.and_then(|f| f.contract).map(|ty| ty.name())
-                            .or_else(|| self.names.and_then(|n| n.field_type(*id, key.as_bytes())).map(str::as_bytes))
+                            .or_else(|| self.names.and_then(|n| n.field_type(*id, key)).map(str::as_bytes))
                             .ok_or(Error::InvalidProgram)?;
                         indent(output,depth+1,limit)?;append_output(output,b"uninitialized(",limit)?;
                         append_output(output,ty,limit)?;append_output(output,b")\n",limit)?;

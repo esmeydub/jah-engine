@@ -87,7 +87,8 @@ impl Request {
             };
             let object = receiver.read_mode(self, frame, mode)?;
             let object = self.property_write_object(object, &name, "modify")?;
-            return self.assign_property_reference(frame, object, &name, cell);
+            let storage = self.lazy_property_access(object, &name)?;
+            return self.assign_property_reference(frame, storage, &name, cell);
         }
         let value = self.eval(frame, rhs)?;
         let object = receiver.read_mode(self, frame, mode)?;

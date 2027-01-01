@@ -1582,14 +1582,14 @@ impl Request {
                     return self.invoke_magic_closure(trampoline, call_arguments::Arguments { values: args, named }, capture_return_reference);
                 }
                 if let Some((ctx, name)) = self.named_callbacks.get(id).cloned() {
-                    self.named(
-                        &Frame {
-                            ctx,
-                            ..Default::default()
-                        },
-                        &name,
-                        args,
-                    )
+                    let caller = Frame { ctx, ..Frame::default() };
+                    if named.is_empty() {
+                        self.named(&caller, &name, args)
+                    } else if native_arguments::has_signature(&name) {
+                        self.invoke_named_native(&caller, &name, call_arguments::Arguments { values: args, named }, None)
+                    } else {
+                        self.raise_error(format!("Unknown named parameter ${}", named[0].0))
+                    }
                 } else if let Some(fun) = self.closures.get(id) {
                     self.call_bound(fun.clone(), "", None, call_arguments::Arguments { values: args,named }, capture_return_reference)
                 } else {

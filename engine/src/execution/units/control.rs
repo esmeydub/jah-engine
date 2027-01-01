@@ -74,7 +74,7 @@ impl Request {
                     "exit(): Passing null to parameter #1 ($status) of type string|int is deprecated")?;
                 0
             }
-            V::Float(number) if !strict && number.is_finite() => {
+            V::Float(number) if !strict && number >= i64::MIN as f64 && number < -(i64::MIN as f64) => {
                 if number.fract() != 0.0 {
                     let label = string(&value)?;
                     self.unit_deprecation_at(frame, Some(self.call_trace.current_line()),
@@ -83,7 +83,8 @@ impl Request {
                 i32::from(number as i64 as u8)
             }
             V::Float(_) if !strict => {
-                self.emit_value(frame, value)?;
+                let message = self.cast_value(frame, "string", value)?;
+                self.emit_value(frame, message)?;
                 0
             }
             V::Object(_) if !strict && self.is_a(&self.object_class(&value)?, "Stringable") => {

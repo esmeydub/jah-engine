@@ -906,9 +906,18 @@ impl Request {
             }
             let receiver = id;
             let id = self.lazy_property_access(id, &name)?;
-            if receiver != id && !self.has_backed_field(id, &name) {
+            if !self.has_backed_field(id, &name) || !self.visible(id, &name, f) {
                 if let Some(reference) = self.magic_reference(receiver, &name)? {
-                    return Ok(reference);
+                    if let V::Reference(cell) = reference {
+                        if self.visible(id, &name, f) && self.declared_field_contract(id, &name).is_some() {
+                            let original = self.dynamic_return(reference.share())?;
+                            let converted = self.checked_field_value(id, &name, original)?;
+                            self.assign_tracked_reference(cell, &converted)?;
+                        }
+                        return Ok(reference);
+                    }
+                    let cell = self.heap.reference_for(&reference).map_err(|_| "magic return value")?;
+                    return Ok(V::Reference(cell));
                 }
             }
             let class = self.object_class(&V::Object(id))?;
@@ -1013,7 +1022,8 @@ impl Request {
                 || matches!(class.as_str(), "ReflectionFunction" | "ReflectionMethod") && name == "invoke";
             let closure_call = class.eq_ignore_ascii_case("Closure") && name.eq_ignore_ascii_case("call")
                 || name.eq_ignore_ascii_case("__invoke")
-                    && matches!(target, V::Object(id) if self.trampolines.contains_key(id));
+                    && matches!(target, V::Object(id) if self.trampolines.contains_key(id)
+                        || self.named_callbacks.get(id).is_some_and(|(_, name)| native_arguments::has_signature(name)));
             let native_constructor = name.eq_ignore_ascii_case("__construct")
                 && (self.is_a(&class, "Throwable") || self.is_a(&class, "MultipleIterator"));
             if reflection || closure_call || native_constructor || self.method(&class, magic).is_some() {
@@ -1743,11 +1753,18 @@ impl Request {
                         {
                             return Err("mutable array variable required".into());
                         }
-                        let args = self.arguments(f, arg)?;
+                        let mut args = self.arguments(f, arg)?;
                         let op = super::super::Sequence::named(short.as_bytes())
                             .ok_or("array operation")?;
                         if !op.accepts(args.len()) {
                             return Err("array argument count".into());
+                        }
+                        if op == super::super::Sequence::Splice {
+                            if let Some(value @ V::Object(_)) = args.get_mut(3) {
+                                if self.resource(value).is_none() {
+                                    *value = self.cast_value(f, "array", value.share())?;
+                                }
+                            }
                         }
                         let (value, array) = super::super::sequence::apply(
                             op,

@@ -49,6 +49,7 @@ mod closure_debug;
 mod trampolines;
 mod digest;
 mod diagnostic_events;
+mod dump_fields;
 mod enums;
 mod expr;
 mod evaluation;
@@ -469,6 +470,11 @@ impl super::var_dump::RuntimeNames for Names<'_> {
             name = &class.base;
         }
         None
+    }
+    fn ordered_fields<'a>(
+        &'a self, id: ObjectId, fields: &'a [(ByteString, V)],
+    ) -> Option<Vec<(&'a [u8], &'a V)>> {
+        dump_fields::with_missing_types(self, id, fields)
     }
     fn is_enum(&self, id: ObjectId) -> bool {
         self.0

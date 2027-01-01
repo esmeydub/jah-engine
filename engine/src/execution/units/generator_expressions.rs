@@ -2,18 +2,14 @@
 //! Resumption applies only the pending operations and never replays a prefix.
 use super::*;
 
+mod calls;
+use calls::{Call, CallProgress, PendingArgument};
+
 enum Finish {
     Discard,
     Assign(Code),
     Return,
     Echo,
-}
-
-enum Callable {
-    Named(String, Option<u32>),
-    Value(V),
-    Method(V, String),
-    Construct(String),
 }
 
 enum Operation {
@@ -22,11 +18,7 @@ enum Operation {
     LogicalRight { op: Logical, right: Code },
     LogicalValue(Logical, bool),
     DelegateValue,
-    Call {
-        target: Callable,
-        prepared: Vec<V>,
-        tail: std::vec::IntoIter<Code>,
-    },
+    Call(Box<Call>, PendingArgument),
     BinaryLeft {
         op: String,
         left: V,
@@ -102,14 +94,7 @@ impl Resume {
         for op in &self.operations {
             match op {
                 Operation::BinaryLeft { left, .. } => roots.push(left),
-                Operation::Call {
-                    target, prepared, ..
-                } => {
-                    if let Callable::Value(value) | Callable::Method(value, _) = target {
-                        roots.push(value);
-                    }
-                    roots.extend(prepared);
-                }
+                Operation::Call(call, _) => call.roots(roots),
                 Operation::Array { prepared, .. } => {
                     roots.extend(
                         (0..prepared.len())
@@ -276,62 +261,13 @@ impl Request {
                 }
             }
         }
-        if let Some((group, head)) = expr.split_last().filter(|(group, _)| group.s() == "(") {
-            let target = match head {
-                [word] if !word.s().starts_with('$') && word.body().is_empty() => {
-                    let name = word.s();
-                    if self
-                        .function_at(&frame.ctx, name)
-                        .is_some_and(|f| f.params.has_ampersand())
-                    {
-                        return Err("suspended reference argument".into());
-                    }
-                    Callable::Named(name.into(), word.source_line())
-                }
-                [keyword, class] if keyword.s() == "new" => {
-                    let class = frame.ctx.resolve(class.s());
-                    self.ensure(&class)?;
-                    if self
-                        .method(&class, "__construct")
-                        .is_some_and(|f| f.params.has_ampersand())
-                    {
-                        return Err("suspended reference argument".into());
-                    }
-                    Callable::Construct(class)
-                }
-                [place, member, name] if member.s() == "->" && !name.s().starts_with('$') => {
-                    let receiver = self.eval(frame, std::slice::from_ref(place))?;
-                    let class = self.object_class(&receiver)?;
-                    if self
-                        .method(&class, name.s())
-                        .is_some_and(|f| f.params.has_ampersand())
-                    {
-                        return Err("suspended reference argument".into());
-                    }
-                    Callable::Method(receiver, name.s().into())
-                }
-                [value] if value.s().starts_with('$') || value.s() == "(" => {
-                    let value = self.eval(frame, std::slice::from_ref(value))?;
-                    Callable::Value(value)
-                }
-                _ => return Err("unsupported suspended callable".into()),
-            };
-            let mut prepared = Vec::new();
-            let mut items = parts(group.body());
-            while let Some(item) = items.next() {
-                if matches!(s(item, 0), "..." | "&") || s(item, 1) == ":" {
-                    return Err("unsupported suspended argument layout".into());
-                }
-                if contains_yield(item) {
-                    let tail = items.map(Rc::from).collect::<Vec<Code>>().into_iter();
-                    operations.push(Operation::Call {
-                        target,
-                        prepared,
-                        tail,
-                    });
-                    return self.suspended_operand(frame, item, operations, depth + 1);
-                }
-                prepared.push(self.eval(frame, item)?);
+        if let Some((group, head)) = expr.split_last().filter(|(group, _)| group.s() == "(" && contains_yield(group.body())) {
+            let target = self.suspended_callable(frame, head)?;
+            if let CallProgress::Suspended(call, argument, expression) = self.continue_suspended_call(
+                frame, Call::new(self, frame, target, group.body())?,
+            )? {
+                operations.push(Operation::Call(call, argument));
+                return self.suspended_operand(frame, &expression, operations, depth + 1);
             }
         }
         Err("unsupported suspended expression".into())
@@ -468,33 +404,17 @@ impl Request {
                         }
                     }
                 }
-                Operation::Call {
-                    target,
-                    mut prepared,
-                    tail,
-                } => {
-                    prepared.push(value);
-                    let mut items = tail;
-                    while let Some(item) = items.next() {
-                        if matches!(s(&item, 0), "..." | "&") || s(&item, 1) == ":" {
-                            return Err("unsupported suspended argument layout".into());
+                Operation::Call(mut call, argument) => {
+                    self.store_suspended_argument(&mut call, argument, value)?;
+                    match self.continue_suspended_call(frame, *call)? {
+                        CallProgress::Complete(target, arguments) => {
+                            self.invoke_suspended_call(frame, target, arguments)?
                         }
-                        if contains_yield(&item) {
-                            resume.operations.push(Operation::Call { target, prepared, tail: items });
-                            let leaf = self.suspended_operand(frame, &item, &mut resume.operations, 0)?;
+                        CallProgress::Suspended(call, argument, expression) => {
+                            resume.operations.push(Operation::Call(call, argument));
+                            let leaf = self.suspended_operand(frame, &expression, &mut resume.operations, 0)?;
                             return Ok(Resumed::Leaf(leaf, resume));
                         }
-                        prepared.push(self.eval(frame, &item)?);
-                    }
-                    match target {
-                        Callable::Named(name, line) => {
-                            self.named_at(frame, &name, prepared, line, false)?
-                        }
-                        Callable::Value(callback) => self.invoke(&callback, prepared)?,
-                        Callable::Method(receiver, name) => {
-                            self.dispatch(frame, &receiver, &name, prepared)?
-                        }
-                        Callable::Construct(class) => self.new_object(&class, prepared)?,
                     }
                 }
             };

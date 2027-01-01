@@ -17,12 +17,12 @@ impl From<Vec<V>> for Arguments {
     }
 }
 
-enum Destination {
+pub(super) enum Destination {
     Positional(usize),
     Variadic(String),
 }
 
-struct Binding {
+pub(super) struct Binding {
     arguments: Arguments,
     positional: usize,
     ordered_names: bool,
@@ -41,7 +41,20 @@ impl Binding {
         }
     }
 
-    fn store(&mut self, place: Destination, value: V) {
+    pub(super) fn suspended(preserve_unbound_names: bool) -> Self {
+        Self { preserve_unbound_names, ..Self::new() }
+    }
+
+    pub(super) fn roots<'a>(&'a self, roots: &mut Vec<&'a V>) {
+        roots.extend(&self.arguments.values);
+        roots.extend(self.arguments.named.iter().map(|(_, value)| value));
+    }
+
+    pub(super) fn into_arguments(self) -> Arguments {
+        self.arguments
+    }
+
+    pub(super) fn store(&mut self, place: Destination, value: V) {
         match place {
             Destination::Positional(index) => self.arguments.values[index] = value,
             Destination::Variadic(name) => self.arguments.named.push((name, value)),
@@ -296,7 +309,7 @@ impl Request {
         self.raise_error(format!("{label}(): Argument #{position}{parameter} could not be passed by reference"))
     }
 
-    fn next_argument(
+    pub(super) fn next_argument(
         &mut self,
         binding: &mut Binding,
         function: Option<&Function>,
