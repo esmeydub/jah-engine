@@ -164,7 +164,7 @@ impl Request {
         for (k, owner) in imported {
             c.modifiers.entry(k.clone()).or_insert(owner.modifiers[k]);
         }
-        if ctx.ns.is_empty() && c.kind == "class" {
+        if c.kind == "class" {
             for name in &plan.traits {
                 let Some(tr) = self.classes.get(name) else {
                     continue;
@@ -204,7 +204,7 @@ impl Request {
                 }
             }
         }
-        if !ctx.ns.is_empty() || plan.methods.is_empty() {
+        if plan.methods.is_empty() {
             return Ok(());
         }
         for base in parent.into_iter().chain(

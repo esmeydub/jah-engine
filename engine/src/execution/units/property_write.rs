@@ -111,7 +111,26 @@ impl Request {
         &mut self, frame: &mut Frame, lhs: &Tokens, increment: bool, prefix: bool,
     ) -> R<Option<V>> {
         let [source @ .., operator, member] = lhs else { return Ok(None); };
-        if operator.s() != "->" || source.is_empty() {
+        if source.is_empty() {
+            return Ok(None);
+        }
+        if operator.s() == "::" {
+            let target = self.target(frame, source)?;
+            let class = self.static_class(&target)?;
+            let name = self.static_field_name(frame, member)?;
+            let owner = self.static_owner(frame, &class, &name, false)?;
+            let current = self.read_static(&owner, &name, true)?;
+            if matches!((&current, increment), (V::Int(i64::MAX), true) | (V::Int(i64::MIN), false)) {
+                let cell = self.classes.get(&owner).and_then(|class| class.statics.get(&name))
+                    .and_then(|value| if let V::Reference(cell) = value { Some(*cell) } else { None });
+                let declaration = super::property_references::Owner::Static { class: owner.clone(), field: name.clone() };
+                self.check_property_increment(Some(declaration), cell, &current, increment)?;
+            }
+            let next = self.update_number(frame, &current, increment)?;
+            self.write_static(frame, &owner, &name, next.share())?;
+            return Ok(Some(if prefix { next } else { current }));
+        }
+        if operator.s() != "->" {
             return Ok(None);
         }
         let receiver = self.property_receiver(frame, source)?;
@@ -120,6 +139,11 @@ impl Request {
         let object = self.property_write_object(object, &name, "increment/decrement")?;
         let current = self.property(frame, object, &name, Access::Read, true)?;
         let current = self.dynamic_return(current)?;
+        if matches!((&current, increment), (V::Int(i64::MAX), true) | (V::Int(i64::MIN), false)) {
+            let cell = self.property_reference_id(object, &name);
+            let owner = super::property_references::Owner::Object { object, field: name.clone() };
+            self.check_property_increment(Some(owner), cell, &current, increment)?;
+        }
         let next = self.update_number(frame, &current, increment)?;
         self.write_field(frame, object, &name, next.share())?;
         Ok(Some(if prefix { next } else { current }))

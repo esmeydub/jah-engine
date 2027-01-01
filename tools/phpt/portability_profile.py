@@ -29,3 +29,36 @@ def measure_architecture_skipif(binary, php, matcher, path, sections, reference_
     if "referencia_perfil_ini" in result:
         result["referencia_skipif"] = result.pop("referencia_perfil_ini")
     return result
+
+
+def supports_readonly_probes(raw):
+    """Admit standalone guards whose calls only inspect the test process."""
+    opener = re.match(rb"\s*<\?php\s+", raw, flags=re.IGNORECASE)
+    if opener is None or len(raw) > 4096:
+        return False
+    text = raw[opener.end():].strip()
+    if text.endswith(b"?>"):
+        text = text[:-2].rstrip()
+
+    literal = rb"""(?:"[A-Za-z0-9_.: <>+-]{0,120}"|'[A-Za-z0-9_.: <>+-]{0,120}')"""
+    flag = rb"""(?:"(?:SKIP_[A-Z_]+|USE_ZEND_ALLOC|USE_TRACKED_ALLOC)"|'(?:SKIP_[A-Z_]+|USE_ZEND_ALLOC|USE_TRACKED_ALLOC)')"""
+    predicate = rb"(?:[!]?[ \t]*(?:defined|extension_loaded|function_exists)\s*\(\s*" + literal + rb"\s*\)"
+    predicate += rb"|[!]?[ \t]*method_exists\s*\(\s*" + literal + rb"\s*,\s*" + literal + rb"\s*\)"
+    predicate += rb"|[!]?[ \t]*getenv\s*\(\s*" + flag + rb"\s*\)(?:\s*(?:===|!==|==|!=)\s*" + literal + rb")?"
+    predicate += rb"|PHP_OS_FAMILY\s*(?:===|!==|==|!=)\s*" + literal
+    predicate += rb"|PHP_INT_(?:SIZE|MAX)\s*(?:!==|!=|===|==|<=|>=|<|>)\s*[0-9]+)"
+    notice = rb"""(?:"(?:skip|xfail)[^"$\\]*"|'(?:skip|xfail)[^'\\]*')"""
+    clause = re.compile(
+        rb"(?://[^\r\n]*[\r\n]+\s*)*if\s*\(\s*" + predicate
+        + rb"(?:\s*(?:&&|\|\|)\s*" + predicate + rb")*\s*\)\s*(?P<body>\{\s*)?"
+        + rb"(?:(?:die|exit)\s*\(\s*" + notice + rb"\s*\)|print\s+" + notice + rb")\s*;\s*(?(body)\}\s*)",
+        flags=re.IGNORECASE,
+    )
+    for _ in range(8):
+        matched = clause.match(text)
+        if matched is None:
+            return False
+        text = text[matched.end():].lstrip()
+        if not text:
+            return True
+    return False

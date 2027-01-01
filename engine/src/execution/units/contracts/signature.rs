@@ -238,20 +238,27 @@ impl<'a> Signature<'a> {
             return None;
         }
         let normalize = |ty: &str| {
-            let mut v = ty
-                .split('|')
-                .map(|t| match t {
-                    "self" => owner.declared.as_str(),
-                    "parent" => owner.base.as_str(),
-                    other => other,
-                })
-                .collect::<Vec<_>>();
+            let bare = ty.strip_prefix('?').unwrap_or(ty);
+            let mut types = bare.split('|').map(|atom| {
+                let lower = atom.to_ascii_lowercase();
+                match lower.as_str() {
+                    "self" => owner.declared.clone(),
+                    "parent" => owner.base.clone(),
+                    "" | "string" | "float" | "int" | "bool" | "false" | "true" | "array" |
+                    "null" | "void" | "object" | "callable" | "iterable" | "mixed" | "static" | "never" => lower,
+                    _ => fun.ctx.resolve(atom),
+                }
+            }).collect::<Vec<_>>();
             let order = [
                 "static", "object", "array", "string", "int", "float", "bool", "false", "true",
                 "null",
             ];
-            v.sort_by_key(|t| order.iter().position(|n| n == t).map_or(0, |i| i + 1));
-            v.join("|")
+            types.sort_by_key(|name| order.iter().position(|known| *known == name).map_or(0, |i| i + 1));
+            let mut signature = types.join("|");
+            if ty.starts_with('?') {
+                signature.insert(0, '?');
+            }
+            signature
         };
         let mut params = parts(&fun.params)
             .map(|p| Param::parse(p, &fun.ctx))

@@ -53,3 +53,13 @@ and on both array modes with the original configuration.
 El perfil ampliado admite el ajuste explícito de arranque
 `zend.enable_gc=1`. Sus casos deben reproducirse en PHP 8.4.27 y en ambos
 modos de arrays con la configuración original.
+
+The additional `--readonly-skipif` option runs the original guards that
+only query capabilities or the test process environment. Both runtimes
+must run the guard without emitting a skip or XFAIL message before the
+original FILE runs and can qualify.
+
+La opción adicional `--readonly-skipif` ejecuta los controles originales que
+sólo consultan capacidades o el entorno del proceso. Ambos motores deben
+ejecutar el control sin emitir un aviso de omisión o XFAIL antes de ejecutar
+el FILE original y evaluar si aprueba.

@@ -413,7 +413,7 @@ impl<'a> Parser<'a> {
                 if visibility==Visibility::Public && modifiers.setter.is_none(){modifiers.setter=Some(Visibility::Protected);}
             }
             if modifiers.setter.is_some_and(|set|contract.is_none() || set.rank()>visibility.rank()) {return Err(self.error("invalid property set visibility"));}
-            if contract.is_some_and(|c|c.kind==execution::ParameterKind::Null) { return Err(self.error("unsupported property type")); }
+
             loop{
                 let t=self.take();let K::Var(n)=t.k else{return Err(err(t.pos,"expected untyped public property"));};
                 let name=self.class_identifier(n,false)?;

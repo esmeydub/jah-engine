@@ -21,6 +21,7 @@ replace_once('    args = parser.parse_args()',
              '''    parser.add_argument("--jobs", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--extended-ini", action="store_true")
     parser.add_argument("--architecture-skipif", action="store_true")
+    parser.add_argument("--readonly-skipif", action="store_true")
     args = parser.parse_args()
     if args.extended_ini and not args.enable_ini:
         parser.error("--extended-ini requiere --enable-ini")''')
@@ -58,13 +59,19 @@ replace_once('''            state, requirements = eligibility(reference_status, 
             if args.extended_ini and configured is None and "INI" in sections:
                 configured = supported_ini_flags(sections["INI"])
                 extended = configured is not None
-            portability = args.architecture_skipif and "SKIPIF" in sections and supports_architecture_skipif(sections["SKIPIF"])
+            skipif = sections.get("SKIPIF")
+            portability = skipif is not None and (
+                args.architecture_skipif and supports_architecture_skipif(skipif)
+                or args.readonly_skipif and supports_readonly_probes(skipif)
+            )
             admitted = set(sections) - ({"SKIPIF"} if portability else set())
             state, requirements = eligibility(reference_status, admitted, configured is not None)''')
 replace_once('''    identity["salidas_php_sha256"], exit_contracts''',
              '''    if args.extended_ini:
         identity["perfil_ini_ampliado"] = sorted(EXTENDED_INI_VALUES)
-    if args.architecture_skipif:
+    if args.readonly_skipif:
+        identity["perfil_skipif"] = "read-only-probes"
+    elif args.architecture_skipif:
         identity["perfil_skipif"] = "architecture-literal"
     identity["salidas_php_sha256"], exit_contracts''')
 output = Path(destination)

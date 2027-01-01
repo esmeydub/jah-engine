@@ -95,7 +95,7 @@ impl Request {
             }
         }
         Ok(Rc::new(Function {
-            contract: super::contracts::Prototype::read(t, left, body, closure || ctx.class.is_empty() || !ctx.ns.is_empty()),
+            contract: super::contracts::Prototype::read(t, left, body, closure || ctx.class.is_empty()),
             ctx,
             attributes: attributes.into(),
             typed: seek(&t[left + 1..body], ":").is_ok(),

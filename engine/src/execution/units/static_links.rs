@@ -20,6 +20,10 @@ impl StaticContract {
         self.ty.normalized_type(&self.scope, class, parent)
     }
 
+    pub(super) fn permits_float(&self) -> bool {
+        self.ty.permits("float") || self.ty.permits("mixed")
+    }
+
     pub(super) fn label(&self) -> String {
         super::reflection_types::ReflectedType::for_contract(&self.ty, &self.scope).render()
     }

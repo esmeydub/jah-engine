@@ -60,7 +60,7 @@ impl Contract {
         groups
     }
 
-    fn permits(&self, ty: &str) -> bool {
+    pub(super) fn permits(&self, ty: &str) -> bool {
         self.groups
             .iter()
             .any(|group| matches!(group.as_slice(), [atom] if atom.eq_ignore_ascii_case(ty)))

@@ -375,6 +375,22 @@ impl Request {
                 .map_err(|_| "property write".into())
         }
     }
+    fn check_variable_increment(&mut self, f: &Frame, place: &Tokens, value: &V, increment: bool) -> R<()> {
+        if !matches!((value, increment), (V::Int(i64::MAX), true) | (V::Int(i64::MIN), false)) {
+            return Ok(());
+        }
+        let [token] = place else { return Ok(()) };
+        let name = token.s();
+        if !name.starts_with('$') || variable_names::indirect(name) {
+            return Ok(());
+        }
+        let slots = if self.uses_global_slot(f, name) { &self.globals } else { &f.vars };
+        if let Some(V::Reference(cell)) = slots.get(name) {
+            self.check_property_increment(None, Some(*cell), value, increment)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn read_variable(&mut self, f: &Frame, name: &str) -> R<V> {
         self.read_variable_mode(f, name, Access::Read)
     }
@@ -1129,6 +1145,7 @@ impl Request {
                 return Ok(result);
             }
             let v = self.eval(f, &t[1..])?;
+            self.check_variable_increment(f, &t[1..], &v, first == "++")?;
             let next = self.update_number(f, &v, first == "++")?;
             self.assign(f, &t[1..], next.share())?;
             return Ok(next);
@@ -1393,6 +1410,7 @@ impl Request {
                     return Ok(result);
                 }
                 let v = self.eval(f, place)?;
+                self.check_variable_increment(f, place, &v, last.s() == "++")?;
                 let next = self.update_number(f, &v, last.s() == "++")?;
                 self.assign(f, place, next)?;
                 return Ok(v);

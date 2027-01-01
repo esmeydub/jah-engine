@@ -92,6 +92,38 @@ impl Request {
         }
     }
 
+    fn property_rejects_float(&self, owner: &Owner) -> bool {
+        match owner {
+            Owner::Object { object, field } => self.declared_field_contract(*object, field)
+                .is_some_and(|(contract, _)| !contract.permits("float") && !contract.permits("mixed")),
+            Owner::Static { class, field } => self.static_contract(class, field)
+                .is_some_and(|contract| !contract.permits_float()),
+        }
+    }
+
+    pub(super) fn check_property_increment(
+        &mut self, owner: Option<Owner>, cell: Option<ReferenceId>, value: &V, increment: bool,
+    ) -> R<()> {
+        let (operation, bound) = match (value, increment) {
+            (V::Int(i64::MAX), true) => ("increment", "maximal"),
+            (V::Int(i64::MIN), false) => ("decrement", "minimal"),
+            _ => return Ok(()),
+        };
+        let owner = if let Some(cell) = cell {
+            self.reference_owners(cell).into_iter().find(|owner| self.property_rejects_float(owner))
+        } else {
+            owner.filter(|owner| self.property_rejects_float(owner))
+        };
+        if let Some(owner) = owner {
+            let (name, contract) = self.property_contract_name(&owner)?;
+            let target = if cell.is_some() { "a reference held by property" } else { "property" };
+            return self.native_exception("TypeError", format!(
+                "Cannot {operation} {target} {name} of type {contract} past its {bound} value"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn incompatible_property_value<T>(&mut self, owner: &Owner, original: &V, reference: bool) -> R<T> {
         let (name, contract) = self.property_contract_name(owner)?;
         let kind = self.value_type(original)?;
