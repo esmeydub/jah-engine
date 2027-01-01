@@ -760,6 +760,16 @@ impl Request {
     pub(super) fn interpolation_offset(&mut self, frame: &Frame, value: &V, key: &V) -> R<V> {
         self.read_offset(frame, value, key, Access::Read)
     }
+    pub(super) fn warn_undefined_array_key(&mut self, frame: &Frame, slot: &Key) -> R<()> {
+        let name = if let Some(number) = slot.as_int() {
+            number.to_string()
+        } else {
+            let raw = slot.as_bytes().unwrap_or(b"");
+            format!("\"{}\"", String::from_utf8_lossy(raw))
+        };
+        self.unit_warning(frame, None, &format!("Undefined array key {name}"))
+    }
+
     pub(super) fn read_offset(&mut self, frame: &Frame, value: &V, original_key: &V, access: Access) -> R<V> {
         if matches!(value, V::Array(_) | V::Bytes(_)) && matches!(original_key, V::Array(_) | V::Object(_))
             && !(matches!(value,V::Array(_)) && self.resource(original_key).is_some()) {
@@ -777,13 +787,7 @@ impl Request {
                     return self.heap.dereference(value).map(V::share).map_err(|_| "offset reference".into());
                 }
                 if access == Access::Read {
-                    let name = if let Some(number) = slot.as_int() {
-                        number.to_string()
-                    } else {
-                        let raw = slot.as_bytes().unwrap_or(b"");
-                        format!("\"{}\"", String::from_utf8_lossy(raw))
-                    };
-                    self.unit_warning(frame, None, &format!("Undefined array key {name}"))?;
+                    self.warn_undefined_array_key(frame, &slot)?;
                 }
                 Ok(V::Null)
             }
@@ -1133,6 +1137,9 @@ impl Request {
             return Ok(V::Bool(!yes(&self.eval(f, &t[1..])?)?));
         }
         if matches!(first, "++" | "--") && t[1..].iter().all(|x| rank(x.s()) == 99) {
+            if let Some(location) = call_result_dimensions::location(&t[1..]) {
+                return location.increment(self, f, first == "++", true);
+            }
             if let Some(result) = self.update_property_number(f, &t[1..], first == "++", true)? {
                 return Ok(result);
             }
@@ -1293,6 +1300,11 @@ impl Request {
                 }
                 return self.assign_value(f, a, value.share()).map(|assigned| assigned.unwrap_or(value));
             }
+            if rank(op) == 1 && op != "??=" {
+                if let Some(location) = call_result_dimensions::location(a) {
+                    return location.compound(self, f, op, b);
+                }
+            }
             if rank(op) == 1 && op != "??="
                 && a.len() > 1 && a.last().is_some_and(|token| token.s() == "[" && token.body().is_empty())
             {
@@ -1389,6 +1401,9 @@ impl Request {
         }
         if let Some((last, place)) = t.split_last() {
             if matches!(last.s(), "++" | "--") && place.iter().all(|x| rank(x.s()) == 99) {
+                if let Some(location) = call_result_dimensions::location(place) {
+                    return location.increment(self, f, last.s() == "++", false);
+                }
                 if let Some(result) = self.update_property_number(f, place, last.s() == "++", false)? {
                     return Ok(result);
                 }

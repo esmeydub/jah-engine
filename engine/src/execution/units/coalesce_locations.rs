@@ -5,6 +5,9 @@ use super::expr::{Access, Place};
 
 impl Request {
     pub(super) fn coalesce_location(&mut self, frame: &mut Frame, lhs: &Tokens, rhs: &Tokens) -> R<Option<V>> {
+        if let Some(location) = call_result_dimensions::location(lhs) {
+            return location.coalesce(self, frame, rhs).map(Some);
+        }
         match lhs {
             [variable, dimensions @ ..] if variable.s().starts_with('$')
                 && dimensions.iter().all(|token| token.s() == "[" && !token.body().is_empty()) =>
@@ -55,10 +58,17 @@ impl Request {
         }
     }
 
-    fn coalesce_dimensions(&mut self, frame: &mut Frame, name: String, dimensions: &Tokens, rhs: &Tokens) -> R<V> {
-        let mut current = self.read_variable_mode(frame, &name, Access::Coalesce)?;
+    pub(super) fn probe_coalescing_dimensions(
+        &mut self, frame: &mut Frame, mut current: V, dimensions: &Tokens,
+    ) -> R<(V, Vec<V>)> {
+        if dimensions.len() > 32 {
+            return Err("index depth".into());
+        }
         let mut offsets = Vec::new();
         for dimension in dimensions {
+            if dimension.body().is_empty() {
+                return self.raise_error("Cannot use [] for reading".into());
+            }
             let offset = self.eval(frame, dimension.body())?;
             if matches!(current, V::Object(_)) && self.is_a(&self.object_class(&current)?, "ArrayAccess") {
                 current = if yes(&self.dispatch(frame, &current, "offsetExists", vec![offset.share()])?)? {
@@ -72,6 +82,12 @@ impl Request {
             current = self.dynamic_return(current)?;
             offsets.push(offset);
         }
+        Ok((current, offsets))
+    }
+
+    fn coalesce_dimensions(&mut self, frame: &mut Frame, name: String, dimensions: &Tokens, rhs: &Tokens) -> R<V> {
+        let root = self.read_variable_mode(frame, &name, Access::Coalesce)?;
+        let (current, offsets) = self.probe_coalescing_dimensions(frame, root, dimensions)?;
         if !matches!(current, V::Null | V::Undefined) { return Ok(current); }
         let value = self.eval(frame, rhs)?;
         let place = Place::Var(name.clone());

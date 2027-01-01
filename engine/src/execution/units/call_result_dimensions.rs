@@ -1,5 +1,6 @@
 //! A dimension of a call result can modify a returned reference or object.
 //! Value results use the usual temporary COW storage until the write completes.
+use super::array_write_locations::ElementUpdate;
 use super::*;
 
 pub(super) struct CallDimensions<'a> {
@@ -42,15 +43,52 @@ impl CallDimensions<'_> {
         Ok(Some(reference))
     }
 
+    pub(super) fn compound(
+        self, request: &mut Request, frame: &mut Frame, operator: &str, rhs: &Tokens,
+    ) -> R<V> {
+        let mut root = request.eval_reference(frame, self.call)?;
+        let path = request.capture_array_keys(frame, self.dimensions)?;
+        let rhs = request.eval(frame, rhs)?;
+        request.update_array_elements(frame, &mut root, &path, ElementUpdate::Compound(operator, &rhs))
+    }
+
+    pub(super) fn increment(
+        self, request: &mut Request, frame: &mut Frame, increment: bool, prefix: bool,
+    ) -> R<V> {
+        let mut root = request.eval_reference(frame, self.call)?;
+        let path = request.capture_array_keys(frame, self.dimensions)?;
+        request.update_array_elements(frame, &mut root, &path, ElementUpdate::Increment { increment, prefix })
+    }
+
+    pub(super) fn coalesce(
+        self, request: &mut Request, frame: &mut Frame, rhs: &Tokens,
+    ) -> R<V> {
+        let root = request.eval_reference(frame, self.call)?;
+        let initial = request.dynamic_return(root.share())?;
+        let (current, offsets) = request.probe_coalescing_dimensions(frame, initial, self.dimensions)?;
+        if !matches!(current, V::Null | V::Undefined) {
+            return Ok(current);
+        }
+        let value = request.eval(frame, rhs)?;
+        let path: Vec<_> = offsets.into_iter().map(Some).collect();
+        Self::store(request, frame, root, &path, value)
+    }
+
     pub(super) fn write(
         self, request: &mut Request, frame: &mut Frame,
         value: impl FnOnce(&mut Request, &mut Frame) -> R<V>,
     ) -> R<V> {
-        let mut root = request.eval_reference(frame, self.call)?;
+        let root = request.eval_reference(frame, self.call)?;
         let path = request.capture_array_keys(frame, self.dimensions)?;
         let value = value(request, frame)?;
+        Self::store(request, frame, root, &path, value)
+    }
+
+    fn store(
+        request: &mut Request, frame: &Frame, mut root: V, path: &[Option<V>], value: V,
+    ) -> R<V> {
         if let V::Bytes(bytes) = request.dynamic_return(root.share())? {
-            let [key] = path.as_slice() else {
+            let [key] = path else {
                 return request.raise_error("Cannot use string offset as an array".into());
             };
             let Some(key) = key else {
@@ -62,7 +100,7 @@ impl CallDimensions<'_> {
             }
             return Ok(assigned);
         }
-        request.write_array_elements(frame, &mut root, &path, &value)?;
+        request.write_array_elements(frame, &mut root, path, &value)?;
         Ok(value)
     }
 }
