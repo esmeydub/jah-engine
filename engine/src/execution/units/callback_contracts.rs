@@ -4,9 +4,27 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct CallbackParameter<'a> {
-    pub(super) function: &'a str,
+    pub(super) function: Option<&'a str>,
     pub(super) index: u8,
     pub(super) nullable: bool,
+}
+
+const INVALID_PREDICATE: &str = "unresolved callable predicate";
+
+pub(super) fn uses_explicit_scope(value: &V) -> bool {
+    fn relative(name: &str) -> bool {
+        ["self", "parent", "static"].iter().any(|scope| name.eq_ignore_ascii_case(scope))
+    }
+    match value {
+        V::Bytes(_) => string(value).is_ok_and(|name| {
+            name.split_once("::").is_some_and(|(class, _)| relative(class))
+        }),
+        V::Array(array) if array.len() == 2 => {
+            array.get(&Key::int(0)).and_then(|owner| string(owner).ok()).is_some_and(|name| relative(&name))
+                || array.get(&Key::int(1)).and_then(|method| string(method).ok()).is_some_and(|name| name.contains("::"))
+        }
+        _ => false,
+    }
 }
 
 pub(super) type CallbackReceiver = Option<MethodCallback>;
@@ -20,6 +38,19 @@ pub(super) struct MethodCallback {
 }
 
 impl Request {
+    pub(super) fn scoped_callable(&mut self, frame: &Frame, callable: &V, line: Option<u32>) -> R<bool> {
+        if !uses_explicit_scope(callable) {
+            return Ok(self.callable(callable));
+        }
+        let verification = CallbackParameter { function: None, index: 0, nullable: false };
+        match self.validate_callback(frame, callable, verification, line) {
+            Ok(_) => Ok(true),
+            Err(error) if error == INVALID_PREDICATE && self.thrown.is_none() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+
     pub(super) fn callable_with_name(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
         let mut operands = parts(tokens);
         let callable = self.eval(frame, operands.next().ok_or("callable value")?)?;
@@ -40,7 +71,7 @@ impl Request {
             }
             _ => None,
         };
-        let valid = if syntax_only { label.is_some() } else { self.callable(&callable) };
+        let valid = if syntax_only { label.is_some() } else { self.scoped_callable(frame, &callable, None)? };
         let label = label.map_or_else(|| text(""), |name| text(&name))?;
         self.assign(frame, target, label)?;
         Ok(V::Bool(valid))
@@ -77,7 +108,7 @@ impl Request {
         line: Option<u32>,
         builtin: &str,
     ) -> R<V> {
-        let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
+        let parameter = CallbackParameter { function: Some(builtin), index: 1, nullable: false };
         let receiver = self.validate_callback(caller, callback, parameter, line)?;
         self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
     }
@@ -172,7 +203,7 @@ impl Request {
         &mut self, caller: &Frame, callback: &V, values: &V, line: Option<u32>,
     ) -> R<V> {
         let builtin = "call_user_func_array";
-        let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
+        let parameter = CallbackParameter { function: Some(builtin), index: 1, nullable: false };
         let receiver = self.validate_callback(caller, callback, parameter, line)?;
         let function = self.validated_callback_function(caller, callback, &receiver)?;
         let magic = receiver.as_ref().is_some_and(|receiver| receiver.uses_magic);
@@ -430,6 +461,7 @@ impl Request {
 
     fn invalid_callback<T>(&mut self, parameter: CallbackParameter<'_>, reason: &str) -> R<T> {
         let CallbackParameter { function, index, nullable } = parameter;
+        let Some(function) = function else { return Err(INVALID_PREDICATE.into()); };
         let alternative = if nullable { " or null" } else { "" };
         self.native_exception("TypeError", format!(
             "{function}(): Argument #{index} ($callback) must be a valid callback{alternative}, {reason}",

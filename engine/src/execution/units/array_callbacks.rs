@@ -123,7 +123,7 @@ impl Request {
         let Some(callback) = callback.filter(|value| !matches!(value, V::Null)) else {
             return Ok(None);
         };
-        let parameter = CallbackParameter { function: operation, index, nullable: true };
+        let parameter = CallbackParameter { function: Some(operation), index, nullable: true };
         let receiver = self.validate_callback(frame, callback, parameter, line)?;
         Ok(Some(ArrayCallback { operation, callback, receiver }))
     }

@@ -879,7 +879,7 @@ impl Request {
             let checked = |request: &mut Self, value: V, index| {
                 if let Some(contract) = &slot.contract {
                     let label = if slot.variadic { "" } else { n };
-                    request.check_parameter(&f.ctx, contract, label, index, value, strict)
+                    request.check_parameter(&f, contract, label, index, value, strict)
                 } else {
                     Ok(value)
                 }

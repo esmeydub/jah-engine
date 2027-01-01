@@ -551,7 +551,15 @@ impl Request {
                 self.method(&self.object_class(get(0)?)?, &strarg(1)?)
                     .is_some(),
             )),
-            "is_callable" => Ok(V::Bool(self.callable(get(0)?))),
+            "is_callable" => {
+                let callable = get(0)?;
+                let syntax_only = args.get(1).map(yes).transpose()?.unwrap_or(false);
+                if syntax_only && callback_contracts::uses_explicit_scope(callable) {
+                    Ok(V::Bool(true))
+                } else {
+                    self.scoped_callable(f, callable, line).map(V::Bool)
+                }
+            },
             "spl_object_id" | "spl_object_hash" => {
                 let V::Object(o) = get(0)? else {
                     return Err("expected object".into());

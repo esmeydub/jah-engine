@@ -339,13 +339,26 @@ impl Request {
 
     pub(super) fn check_parameter(
         &mut self,
-        scope: &Context,
+        frame: &Frame,
         contract: &Contract,
         name: &str,
         index: usize,
         value: V,
         strict: bool,
     ) -> R<V> {
+        let scope = &frame.ctx;
+        if contract.permits("callable") {
+            let original = self.heap.dereference(&value).map_err(|_| "parameter reference")?.share();
+            let accepts_another_type = contract.groups.iter().any(|group| {
+                !group.is_empty() && !group.iter().any(|atom| atom.eq_ignore_ascii_case("callable"))
+                    && group.iter().all(|atom| self.exact_parameter(scope, atom, &original))
+            });
+            if !accepts_another_type && callback_contracts::uses_explicit_scope(&original)
+                && self.scoped_callable(frame, &original, scope.declaration_line)?
+            {
+                return Ok(value);
+            }
+        }
         if let Some(admitted) = self.coerce_call_value(scope, contract, &value, strict)? {
             if let (V::Float(number), V::Int(_)) = (&value, &admitted) {
                 if number.fract() != 0.0 {

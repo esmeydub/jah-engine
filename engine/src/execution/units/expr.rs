@@ -118,7 +118,7 @@ impl Request {
             let mut value = self.heap.dereference(value).map_err(|_| "hook argument")?.share();
             if let Some(contract) = &accessor.parameter_contract {
                 value = self.check_parameter(
-                    &frame.ctx, contract, &accessor.parameter, 0, value, self.call_trace.caller_strict(),
+                    &frame, contract, &accessor.parameter, 0, value, self.call_trace.caller_strict(),
                 )?;
             }
             frame.vars.insert(accessor.parameter.clone(), value);

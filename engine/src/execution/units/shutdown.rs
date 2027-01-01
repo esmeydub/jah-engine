@@ -28,7 +28,7 @@ impl Request {
                 format!("{builtin}() expects at least 1 argument, 0 given"),
             );
         };
-        let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
+        let parameter = CallbackParameter { function: Some(builtin), index: 1, nullable: false };
         let mut method = self.validate_callback(caller, callable, parameter, line)?;
         let frame = self.deferred_callback_frame(caller, callable, &mut method)?;
         crate::memory::reserve(&mut self.shutdown, 1, 32).map_err(|_| "shutdown callback limit")?;
