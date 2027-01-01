@@ -30,6 +30,8 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(b"namespace")),
         "unexpected token"
         | "global noncompound import diagnostic unsupported"
+        | "scoped class literal outside class"
+        | "scoped or reserved class literal unsupported"
         | "callback named arguments not yet verified"
         | "general typed reference parameter unsupported"
         | "unsupported module composition"

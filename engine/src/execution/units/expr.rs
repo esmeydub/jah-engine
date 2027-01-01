@@ -973,6 +973,12 @@ impl Request {
         }
         if t.len() > 1 && s(t, t.len() - 1) == "[" {
             let base = &t[..t.len() - 1];
+            if let [operand] = base {
+                let base = operand.s();
+                if !base.starts_with('$') && base != "(" {
+                    return self.raise_error("Cannot use temporary expression in write context".into());
+                }
+            }
             let input = self.reference_offset_base(f, base)?;
             return self.bind_offset_reference(f, base, t[t.len() - 1].body(), input);
         }
@@ -1613,6 +1619,11 @@ impl Request {
                 };
                 self.new_object_bound(&self.object_class(&class)?, args)?
             } else if s(t, i) == "::" {
+                if f.ctx.class.is_empty() && s(t, i + 1).eq_ignore_ascii_case("class")
+                    && ["self", "parent", "static"].iter().any(|scope| name.eq_ignore_ascii_case(scope))
+                {
+                    return self.raise_error(format!("Cannot use \"{}\" in the global scope", name.to_ascii_lowercase()));
+                }
                 self.target(f, names)?
             } else if s(t, i) == "(" {
                 let arg = t[i].body();
