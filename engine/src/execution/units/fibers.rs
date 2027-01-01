@@ -30,13 +30,18 @@ pub(super) enum Delivery {
     Return,
     Echo,
     Operation(&'static str, V, Box<Self>),
+    Invoke(String, Option<u32>, Box<Self>),
 }
 
 impl Delivery {
     pub(super) fn roots<'a>(&'a self, roots: &mut Vec<&'a V>) {
-        if let Self::Operation(_, value, next) = self {
-            roots.push(value);
-            next.roots(roots);
+        match self {
+            Self::Operation(_, value, next) => {
+                roots.push(value);
+                next.roots(roots);
+            }
+            Self::Invoke(_, _, next) => next.roots(roots),
+            _ => {}
         }
     }
 }

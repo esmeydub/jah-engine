@@ -30,6 +30,8 @@ impl Request {
     }
     pub(in crate::execution::units) fn gen_return(&mut self, g: &mut Generator, value: V) -> R<()> {
         g.item = None;
+        g.fiber_pause = None;
+        g.fiber_owner = None;
         let mut result = value;
         while let Some(step) = g.stack.pop() {
             match step {
@@ -39,6 +41,10 @@ impl Request {
                     }
                 }
                 Step::FiberCall(mut child) => self.close_fiber_call(&mut child)?,
+                Step::GeneratorCall(child) => self.close_generator_call(&child)?,
+                Step::Delegate(Cursor::Object(_, _, _, _, Some(child)), _)
+                | Step::DelegatedExpression(Cursor::Object(_, _, _, _, Some(child)), _)
+                    => self.close_generator_call(&child)?,
                 _ => {}
             }
         }

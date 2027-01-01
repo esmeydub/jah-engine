@@ -32,6 +32,7 @@ mod multisort;
 mod multiple_iterator;
 mod array_predicates;
 mod array_callbacks;
+mod array_construction;
 mod arithmetic;
 mod builtins;
 mod calls;
@@ -332,6 +333,7 @@ struct Frame {
     live: iteration::Positions,
     suppression: usize,
     capture_return_reference: bool,
+    in_constant_initializer: bool,
     declared_constants: Vars,
     ctx: Context,
     vars: symbols::Symbols,
@@ -346,6 +348,7 @@ impl Frame {
             live: iteration::Positions::default(),
             suppression: 0,
             capture_return_reference,
+            in_constant_initializer: false,
             declared_constants: Vars::new(),
             ctx,
             vars: symbols::Symbols::with_capacity(capacity),
@@ -1579,7 +1582,7 @@ impl Request {
                         if s(part, 1) != "=" {
                             return Err("constant declaration".into());
                         }
-                        let value = self.eval(f, &part[2..])?;
+                        let value = self.eval_constant_initializer(f, &part[2..])?;
                         let id = qualify(&f.ctx.ns, s(part, 0));
                         if self.declared.insert(id, value).is_some() {
                             return Err("duplicate constant".into());

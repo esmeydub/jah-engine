@@ -1501,16 +1501,7 @@ impl Request {
             for p in parts(t[i - 1].body()) {
                 if s(p, 0) == "..." {
                     let src = self.eval(f, &p[1..])?;
-                    for (k, v) in self.unpack_values(src, "array")? {
-                        match k {
-                            _ if key(&k)?.as_int().is_some() => {
-                                a.append(v).map_err(|_| "array spread")?;
-                            }
-                            _ => {
-                                a.set(key(&k)?, v).map_err(|_| "array spread")?;
-                            }
-                        }
-                    }
+                    self.spread_literal_array(f, &mut a, src)?;
                     continue;
                 }
                 if let Some(j) = p
@@ -1532,7 +1523,7 @@ impl Request {
                     } else {
                         self.eval(f, p)?
                     };
-                    a.append(val).map_err(|_| "array item")?;
+                    self.append_literal_array(&mut a, val)?;
                 }
             }
             if self.observes_collection && super::evaluation::literal_table::entries_are_literal(t[i - 1].body(), 0) {

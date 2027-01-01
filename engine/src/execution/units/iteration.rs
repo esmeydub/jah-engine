@@ -136,7 +136,7 @@ impl Request {
         }
         if let V::Object(id) = value {
             let mut cursor = self.cursor(V::Object(id), false)?;
-            if let generators::Cursor::Object(V::Object(id), _, _, reference) = &mut cursor {
+            if let generators::Cursor::Object(V::Object(id), _, _, reference, _) = &mut cursor {
                 let class = self.object_class(&V::Object(*id))?;
                 if class.eq_ignore_ascii_case("Generator") {
                     if !self.generators.get(id).is_some_and(|generator| generator.yields_reference) {

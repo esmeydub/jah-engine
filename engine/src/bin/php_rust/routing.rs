@@ -67,6 +67,7 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
         | "default must be a supported scalar constant expression"
         | "unsupported scalar constant expression atom"
         | "unsupported operation in global constant expression"
+        | "expected literal array in constant unpack"
         | "reference append unsupported"
         | "unknown function"
         | "expected method name"

@@ -948,7 +948,7 @@ impl Request {
                 };
                 checked(self, value, i)?
             } else if let Some(default) = &slot.default {
-                let value = self.eval(&mut f, &fun.params[default.clone()])?;
+                let value = self.eval_constant_initializer(&mut f, &fun.params[default.clone()])?;
                 if slot.widen_float { super::declarations::widen(value) } else { value }
             } else {
                 if matches!(f.args.get(i), Some(V::Undefined)) {
