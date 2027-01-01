@@ -42,7 +42,7 @@ pub(super) enum Cursor {
     Map(object_map_store::Cursor),
 }
 impl Cursor {
-    fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
+    pub(super) fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
         match self {
             Self::Array(it) => {
                 for (k, v) in it.as_slice() {

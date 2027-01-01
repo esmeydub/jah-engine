@@ -129,6 +129,7 @@ mod array_write_locations;
 mod call_result_dimensions;
 mod property_iteration;
 mod variable_names;
+mod version_comparison;
 mod dynamic_constants;
 mod unit_comparison;
 mod spl;
@@ -1633,8 +1634,12 @@ impl Request {
                     }
                 }
                 "unset" if s(body, 0) == "(" => {
-                    for dest in parts(body[0].body()) {
-                        self.assign(f, dest, V::Undefined)?
+                    let mut destinations = parts(body[0].body()).peekable();
+                    while let Some(dest) = destinations.next() {
+                        self.assign(f, dest, V::Undefined)?;
+                        if destinations.peek().is_some() {
+                            self.collect_statement(f)?;
+                        }
                     }
                 }
                 "throw" => return self.throw_expression(f, body),

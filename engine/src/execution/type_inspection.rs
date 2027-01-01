@@ -226,6 +226,13 @@ pub(super) fn declaration_exists(
 /// Inspect the request-local method declarations without invoking methods,
 /// autoloading a class or manufacturing a receiver. The two operands are
 /// captured in an ordinary PHP array by the compiler, with owned edges.
+pub(super) fn lazy_reflection_method(class: &[u8], name: &[u8]) -> bool {
+    (class.eq_ignore_ascii_case(b"ReflectionClass") || class.eq_ignore_ascii_case(b"ReflectionObject"))
+        && [b"newLazyGhost".as_slice(), b"newLazyProxy", b"resetAsLazyGhost", b"resetAsLazyProxy",
+            b"initializeLazyObject", b"isUninitializedLazyObject", b"markLazyObjectAsInitialized",
+            b"getLazyInitializer"].iter().any(|method| method.eq_ignore_ascii_case(name))
+}
+
 pub(super) fn method_exists(
     input: &Value, heap: &crate::Heap, classes: &[super::Class],
     source: Option<super::trace::Source<'_>>, ancestors: &[u64],
@@ -252,6 +259,7 @@ pub(super) fn method_exists(
         Value::Bytes(class) => {
             let bytes = class.as_bytes().strip_prefix(b"\\").unwrap_or(class.as_bytes());
             if bytes.eq_ignore_ascii_case(b"Closure"){return Ok(closure_method());}
+            if lazy_reflection_method(bytes, member) { return Ok(true); }
             if let Some(class)=super::ThrowableClass::named(bytes) {
                 if member.eq_ignore_ascii_case(b"getSeverity"){return Ok(class==super::ThrowableClass::ErrorException);}
                 return Ok(super::classes::ThrowableMethod::named(member).is_some());

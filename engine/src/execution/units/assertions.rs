@@ -2,6 +2,9 @@
 //! same failure handling after ordinary argument evaluation.
 use super::*;
 
+mod label;
+use label::expression_label;
+
 impl Request {
     pub(super) fn assert_expression(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
         if self.settings.assertions <= 0 {
@@ -83,71 +86,3 @@ impl Request {
     }
 }
 
-fn expression_label(tokens: &Tokens, depth: usize) -> R<String> {
-    if depth >= 32 {
-        return Err("assertion expression depth limit".into());
-    }
-    let mut label = String::new();
-    let mut previous = "";
-    let mut new_class = false;
-    let mut tokens = tokens.iter().peekable();
-    while let Some(token) = tokens.next() {
-        let word = token.s();
-        if new_class && word != "(" && word != "\\" && previous != "new" && previous != "\\" {
-            label.push_str("()");
-            new_class = false;
-        }
-        if word == "new" {
-            new_class = true;
-        } else if word == "(" {
-            new_class = false;
-        }
-        let separates = |part: &str| {
-            part.as_bytes()
-                .first()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'$' | b'_'))
-        };
-        if previous == ","
-            || previous == "new"
-            || ((separates(previous) || previous == ")") && separates(word))
-            || (mano_amiga::rank(word) < 99 && !matches!(word, "!" | "~"))
-            || (mano_amiga::rank(previous) < 99 && !matches!(previous, "!" | "~"))
-        {
-            if !label.is_empty() && !label.ends_with(' ') {
-                label.push(' ');
-            }
-        }
-        if matches!(word.to_ascii_lowercase().as_str(), "exit" | "die")
-            && !matches!(previous, "->" | "?->" | "::" | "\\" | "function" | "const")
-        {
-            label.push_str("\\exit(");
-            if tokens.peek().is_some_and(|args| args.s() == "(") {
-                let args = tokens.next().expect("peeked argument group");
-                label.push_str(&expression_label(args.body(), depth + 1)?);
-            }
-            label.push(')');
-            previous = ")";
-            continue;
-        }
-        match word {
-            "(" | "[" | "{" => {
-                label.push_str(word);
-                label.push_str(&expression_label(token.body(), depth + 1)?);
-                label.push(match word {
-                    "(" => ')',
-                    "[" => ']',
-                    _ => '}',
-                });
-            }
-            _ => label.push_str(word),
-        }
-        previous = if word == "(" { ")" } else { word };
-        if label.len() > SOURCE_LIMIT {
-            return Err("assertion expression size limit".into());
-        }
-    }
-    if new_class && previous != "new" {
-        label.push_str("()");
-    }
-    Ok(label)
-}

@@ -151,6 +151,7 @@ impl Context<'_> {
         Ok(())
     }
 
+    #[cold]
     pub(super) fn automatic_array_conversion(
         self, output: &mut Vec<u8>, limit: usize,
     ) -> Result<(), Error> {

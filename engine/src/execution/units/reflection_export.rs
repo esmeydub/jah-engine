@@ -130,7 +130,7 @@ impl Request {
         output.write(format_args!("\n  - {section} [{}] {{\n", methods.iter().filter(own).count()))?;
         for (index, function) in methods.iter().filter(own).enumerate() {
             if index != 0 { output.write(format_args!("\n"))?; }
-            let name = function.ctx.function.to_ascii_lowercase();
+            let name = function.ctx.exposed_function_name().to_ascii_lowercase();
             let prototype = interfaces.iter().rev().find(|interface|
                 self.lookup_declared_type(interface).is_some_and(|parent|
                     parent.signatures.contains_key(&name) || parent.methods.contains_key(&name)));
@@ -146,17 +146,19 @@ impl Request {
         let ctx = &function.ctx;
         let inherits = if subject.eq_ignore_ascii_case(&ctx.class) { String::new() } else { format!(", inherits {}", ctx.class) };
         let prototype = prototype.map_or_else(String::new, |prototype| format!(", prototype {prototype}"));
-        let role = match ctx.function.to_ascii_lowercase().as_str() {
+        let name = ctx.exposed_function_name();
+        let role = match name.to_ascii_lowercase().as_str() {
             "__construct" => ", ctor",
             "__destruct" => ", dtor",
             _ => "",
         };
         let static_ = if ctx.static_function { "static " } else { "" };
+        let final_ = if ctx.final_function { "final " } else { "" };
         let abstract_ = if self.lookup_declared_type(&ctx.class).is_some_and(|class|
-            class.signatures.contains_key(&ctx.function.to_ascii_lowercase())) { "abstract " } else { "" };
+            class.signatures.contains_key(&name.to_ascii_lowercase())) { "abstract " } else { "" };
         output.write(format_args!(
-            "{indent}Method [ <user{inherits}{prototype}{role}> {abstract_}{} {static_}method {} ] {{\n",
-            function.visibility, ctx.function
+            "{indent}Method [ <user{inherits}{prototype}{role}> {abstract_}{final_}{} {static_}method {name} ] {{\n",
+            function.visibility
         ))?;
         let content = format!("{indent}  ");
         self.write_reflected_source(output, &content, ctx)?;

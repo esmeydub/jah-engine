@@ -18,6 +18,14 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn duplicate(&self) -> R<Self> {
+        let mut copy = Self::default();
+        for (id, _, value) in self.entries() {
+            copy.set(id, value.share())?;
+        }
+        Ok(copy)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -114,12 +122,13 @@ impl Request {
     ) -> R<()> {
         let (entry, rest) = dimensions.split_first().ok_or("WeakMap dimension")?;
         let key = self.map_write_offset(frame, &V::Object(map), entry.body())?;
-        let cell = self.bind_weak_map_value(map, key)?;
-        let mut root = self.dynamic_return(V::Reference(cell))?;
+        let original = self.call_object_map(map, "WeakMap", "offsetGet", &[key.share()])?;
+        let cell = match original { V::Reference(cell) => Some(cell), _ => None };
+        let mut root = self.dynamic_return(original)?;
         if let V::Bytes(bytes) = root {
             let (updated, _) = self.write_string_dimension(frame, bytes, rest, rhs)?;
             if let Some(bytes) = updated {
-                self.assign_tracked_reference(cell, &V::Bytes(bytes))?;
+                self.write_weak_map_payload(map, key, cell, V::Bytes(bytes))?;
             }
             return Ok(());
         }
@@ -149,7 +158,16 @@ impl Request {
             super::super::set_array_value(&mut root, &keys, last, rhs, self.mode)
                 .map_err(|error| format!("WeakMap dimension assignment {error:?}"))?;
         }
-        self.assign_tracked_reference(cell, &root)
+        self.write_weak_map_payload(map, key, cell, root)
+    }
+
+    fn write_weak_map_payload(
+        &mut self, map: ObjectId, key: V, cell: Option<crate::ReferenceId>, value: V,
+    ) -> R<()> {
+        if let Some(cell) = cell {
+            return self.assign_tracked_reference(cell, &value);
+        }
+        self.call_object_map(map, "WeakMap", "offsetSet", &[key, value]).map(|_| ())
     }
 
     pub(super) fn object_map_cursor(

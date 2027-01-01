@@ -30,7 +30,7 @@ fn charge(code: &Code) -> usize {
     let mut size = std::mem::size_of_val(&**code) + 48;
     for token in &**code {
         size += match &token.spelling {
-            Spelling::Round(c) | Spelling::Square(c) | Spelling::Brace(c) | Spelling::Variable(c) => charge(c),
+            Spelling::Round(c) | Spelling::Square(c) | Spelling::Attribute(c) | Spelling::Brace(c) | Spelling::Variable(c) => charge(c),
             Spelling::Text(s) => s.len() + 48,
             Spelling::Binary(b) => b.len() + 48,
             _ => 0,

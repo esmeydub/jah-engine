@@ -548,10 +548,16 @@ impl Request {
                         && (name == "is_a" || !class.eq_ignore_ascii_case(&parent)),
                 ))
             }
-            "method_exists" => Ok(V::Bool(
-                self.method(&self.object_class(get(0)?)?, &strarg(1)?)
-                    .is_some(),
-            )),
+            "method_exists" => {
+                let class = self.object_class(get(0)?)?;
+                if matches!(get(0)?, V::Bytes(_)) && !self.stack.is_empty() {
+                    self.autoload(&class)?;
+                }
+                let method = strarg(1)?;
+                Ok(V::Bool(super::super::type_inspection::lazy_reflection_method(class.as_bytes(), method.as_bytes())
+                    || self.method(&class, &method).is_some()))
+            }
+            "version_compare" => self.compare_version_arguments(f, &args, line),
             "is_callable" => {
                 let callable = get(0)?;
                 let syntax_only = args.get(1).map(yes).transpose()?.unwrap_or(false);

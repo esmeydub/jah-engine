@@ -2,6 +2,8 @@
 use super::*;
 mod properties;
 mod reflection;
+
+
 use crate::ByteString;
 
 pub(super) const SKIP_SERIALIZE: i64 = 8;
@@ -286,6 +288,10 @@ impl Request {
         }
         if let Some(callback) = self.named_callbacks.get(&real).cloned() {
             self.named_callbacks.insert(clone, callback);
+        }
+        if let Some(store) = self.object_maps.get(&real) {
+            self.work = self.work.checked_sub(store.len()).ok_or("object map clone work limit")?;
+            self.object_maps.insert(clone, store.duplicate()?);
         }
         if let Some(time) = self.dates.get(&real).copied() {
             self.dates.insert(clone, time);

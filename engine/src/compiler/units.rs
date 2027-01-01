@@ -14,6 +14,7 @@ pub(crate) enum Spelling {
     Located(&'static str,u32),
     Round(Code),
     Square(Code),
+    Attribute(Code),
     Brace(Code),
     Variable(Code),
     Span {
@@ -74,7 +75,7 @@ impl Spelling {
         match self {
             Self::Located(word,_) => word,
             Self::Round(_) => "(",
-            Self::Square(_) => "[",
+            Self::Square(_) | Self::Attribute(_) => "[",
             Self::Brace(_) => "{",
             Self::Variable(_) => "${",
             Self::Span { text, start, end } => &text[*start as usize..*end as usize],
@@ -172,7 +173,7 @@ const _: () = assert!(std::mem::size_of::<Item>() <= 32);
 impl Item {
     fn children(&self) -> Option<&Code> {
         match &self.spelling {
-            Spelling::Round(c) | Spelling::Square(c) | Spelling::Brace(c) | Spelling::Variable(c) => Some(c),
+            Spelling::Round(c) | Spelling::Square(c) | Spelling::Attribute(c) | Spelling::Brace(c) | Spelling::Variable(c) => Some(c),
             _ => None,
         }
     }
@@ -187,6 +188,9 @@ impl Item {
     }
     pub fn s(&self) -> &str {
         self.spelling.as_str()
+    }
+    pub fn is_attribute(&self) -> bool {
+        matches!(self.spelling, Spelling::Attribute(_))
     }
     pub fn binary(&self) -> Option<&[u8]> {
         if let Spelling::Binary(b) = &self.spelling {
@@ -433,6 +437,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
                     spelling: match end {
                         b'}' if variable => Spelling::Variable(body),
                         b')' => Spelling::Round(body),
+                        b']' if source.get(pos as usize) == Some(&b'#') => Spelling::Attribute(body),
                         b']' => Spelling::Square(body),
                         _ => Spelling::Brace(body),
                     },

@@ -133,6 +133,7 @@ functions!(
     "mb_substr",
     "md5",
     "method_exists",
+    "version_compare",
     "number_format",
     "ob_get_clean",
     "ob_start",

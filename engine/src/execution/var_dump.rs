@@ -70,6 +70,12 @@ pub(super) fn append(
 
 impl<'a> Dump<'a> {
     fn value(&mut self, output: &mut Vec<u8>, input: &'a Value, depth: usize) -> Result<(), Error> {
+        self.value_with_copy(output, input, depth, false)
+    }
+
+    fn value_with_copy(
+        &mut self, output: &mut Vec<u8>, input: &'a Value, depth: usize, reference_copy: bool,
+    ) -> Result<(), Error> {
         let heap = self.heap;
         let limit = self.limit;
         if depth > MAX_ARRAY_DEPTH { return Err(Error::ResourceLimit); }
@@ -90,7 +96,7 @@ impl<'a> Dump<'a> {
             let direct = heap.direct_reference_links(*id)?.total();
             let elements = heap.tracked_table_element_links(*id)?;
             let aliases = self.visible.and_then(|m| m.get(id)).copied().unwrap_or(0);
-            if (depth > 0 && (aliases >= 2 || (aliases > 0 && direct > 0))) || direct >= 2 || elements >= 2 || (direct != 0 && elements != 0) {
+            if reference_copy || (depth > 0 && (aliases >= 2 || (aliases > 0 && direct > 0))) || direct >= 2 || elements >= 2 || (direct != 0 && elements != 0) {
                 append_output(output, b"&", limit)?;
             }
         }
@@ -243,7 +249,7 @@ impl<'a> Dump<'a> {
                             append_output(output,k,limit)?;append_output(output,b"\"]=>\n",limit)?;
                             if depth+2>MAX_ARRAY_DEPTH{return Err(Error::ResourceLimit)}
                             self.path[depth+1]=None;
-                            self.value(output,v,depth+2)?;
+                            self.value_with_copy(output, v, depth + 2, true)?;
                         }
                         indent(output,depth+1,limit)?;append_output(output,b"}\n",limit)?;
                     }

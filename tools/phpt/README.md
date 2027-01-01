@@ -71,3 +71,11 @@ same settings against PHP 8.4.27 before evaluating both engine modes.
 El perfil ampliado también admite `ignore_repeated_errors` e
 `ignore_repeated_source` con valores de 0 o 1. El arnés verifica los
 mismos ajustes con PHP 8.4.27 antes de evaluar ambos modos del motor.
+
+The read-only guard profile also recognizes version comparisons against
+literal PHP versions. The original guards and test code still run
+independently in PHP 8.4.27 and both JAH Engine array modes.
+
+El perfil de controles de solo lectura también reconoce comparaciones con
+versiones literales de PHP. El arnés ejecuta los controles y el código
+originales en PHP 8.4.27 y en ambos modos de arrays de JAH Engine.

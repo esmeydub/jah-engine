@@ -9,7 +9,7 @@ impl Request {
     ) -> R<Map<ObjectId, PhpArray>> {
         let mut views = Map::new();
         if self.closures.is_empty() && self.named_callbacks.is_empty()
-            && self.generators.is_empty() && self.iterators.is_empty() && self.trampolines.is_empty()
+            && self.weak_refs.is_empty() && self.generators.is_empty() && self.iterators.is_empty() && self.trampolines.is_empty()
         {
             return Ok(views);
         }
@@ -71,6 +71,9 @@ impl Request {
             if matches!(trampoline.target, V::Object(_)) {
                 field(&mut fields, "this", trampoline.target.share())?;
             }
+        } else if let Some(target) = self.weak_refs.get(&id).copied() {
+            let value = if self.heap.is_live(target) { V::Object(target) } else { V::Null };
+            field(&mut fields, "object", value)?;
         } else if let Some(generator) = self.generators.get(&id) {
             let name = reflection_function_name(&generator.frame.ctx);
             field(&mut fields, "function", text(&name)?)?;

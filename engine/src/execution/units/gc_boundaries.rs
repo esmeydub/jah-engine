@@ -26,6 +26,32 @@ impl Request {
         result
     }
 
+    pub(super) fn block_with_cursor(
+        &mut self, frame: &mut Frame, body: &Tokens, cursor: &generators::Cursor,
+    ) -> R<Flow> {
+        if !self.observes_collection || self.depth != self.explicit_collection_depth() {
+            return self.block(frame, body);
+        }
+        let mut roots = Vec::new();
+        cursor.roots(&mut roots);
+        let old_len = self.explicit_collection_values.len();
+        self.add_explicit_roots(roots)?;
+        let result = self.rooted_block(frame, body);
+        self.explicit_collection_values.truncate(old_len);
+        result
+    }
+
+    pub(super) fn call_rooted_closure(
+        &mut self, frame: &Frame, closure: &V, function: Rc<Function>,
+        arguments: call_arguments::Arguments, capture: bool,
+    ) -> R<V> {
+        let old_len = self.explicit_collection_values.len();
+        self.add_explicit_roots([closure])?;
+        let result = self.call_rooted_function(frame, function, arguments, capture);
+        self.explicit_collection_values.truncate(old_len);
+        result
+    }
+
     pub(super) fn function_body_with_parent(
         &mut self, frame: &mut Frame, tokens: &Tokens, parent: &Frame,
     ) -> R<Flow> {

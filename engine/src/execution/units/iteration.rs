@@ -102,7 +102,7 @@ impl Request {
         let mut cursor = self.foreach_cursor(f, &h[..j], dest)?;
         while let Some(pair) = self.pull_foreach(f, keyword, &mut cursor)? {
             self.bind_iteration(f, dest, pair)?;
-            match self.block(f, body)? {
+            match self.block_with_cursor(f, body, &cursor)? {
                 Flow::Break => break,
                 v @ (Flow::Return(_) | Flow::Jump(_)) => return Ok(v),
                 _ => {}
@@ -240,7 +240,7 @@ impl Request {
                 }
             }
             self.bind_iteration(f, dest, (key, V::Reference(id)))?;
-            match self.block(f, body)? {
+            match self.rooted_block(f, body)? {
                 Flow::Break => break,
                 v @ (Flow::Return(_) | Flow::Jump(_)) => return Ok(v),
                 _ => {}

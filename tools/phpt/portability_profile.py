@@ -47,6 +47,9 @@ def supports_readonly_probes(raw):
     predicate = rb"(?:[!]?[ \t]*(?:defined|extension_loaded|function_exists)\s*\(\s*" + literal + rb"\s*\)"
     predicate += rb"|[!]?[ \t]*method_exists\s*\(\s*" + literal + rb"\s*,\s*" + literal + rb"\s*\)"
     predicate += rb"|[!]?[ \t]*getenv\s*\(\s*" + flag + rb"\s*\)(?:\s*(?:===|!==|==|!=)\s*" + literal + rb")?"
+    version = rb"""(?:"[0-9]+(?:\.[0-9]+){1,3}"|'[0-9]+(?:\.[0-9]+){1,3}')"""
+    comparison = rb"""(?:"(?:<|<=|>|>=|==|!=)"|'(?:<|<=|>|>=|==|!=)')"""
+    predicate += rb"|version_compare\s*\(\s*PHP_VERSION\s*,\s*" + version + rb"\s*,\s*" + comparison + rb"\s*\)"
     predicate += rb"|PHP_OS_FAMILY\s*(?:===|!==|==|!=)\s*" + literal
     predicate += rb"|PHP_INT_(?:SIZE|MAX)\s*(?:!==|!=|===|==|<=|>=|<|>)\s*[0-9]+)"
     notice = rb"""(?:"(?:skip|xfail)[^"$\\]*"|'(?:skip|xfail)[^'\\]*')"""

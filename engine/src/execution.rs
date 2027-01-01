@@ -853,13 +853,19 @@ fn execute_into<'a>(
     }
 
     macro_rules! warn_false_array {
-        ($target:expr, $parents:expr) => {
-            if let Some(source) = warning_source.filter(|source| source.settings.is_some_and(|settings| settings.displays(crate::ini::Settings::E_DEPRECATED))) {
-                if array_path::false_on_write_path($target, $parents) {
-                    diagnostics::Context { source, body: trace_body, pc }.automatic_array_conversion(output, output_limit)?;
-                }
+        ($target:expr, $parents:expr) => {{
+            let target = $target;
+            let parents: &[_] = $parents;
+            if (matches!(target, Value::Bool(false)) || !parents.is_empty())
+                && warning_source.is_some_and(|source| {
+                    source.settings.is_some_and(|settings| settings.displays(crate::ini::Settings::E_DEPRECATED))
+                })
+                && array_path::false_on_write_path(target, parents)
+            {
+                let source = warning_source.ok_or(Error::InvalidProgram)?;
+                diagnostics::Context { source, body: trace_body, pc }.automatic_array_conversion(output, output_limit)?;
             }
-        };
+        }};
     }
 
     macro_rules! dimension_store_result {

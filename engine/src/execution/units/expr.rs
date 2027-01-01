@@ -1206,7 +1206,9 @@ impl Request {
                 visibility: "public".into(),
             }));
         }
-        if callable_kind == "function" {
+        if callable_kind == "function" && t.last().is_some_and(|token| token.s() == "{")
+            && !t[..t.len() - 1].iter().any(|token| token.s() == "{")
+        {
             if let Ok(i) = seek(t, "use") {
                 for capture in parts(at(t, i + 1)?.body()) {
                     if s(capture, 0) == "&" {
@@ -2198,7 +2200,11 @@ impl Request {
                     };
                     if let Some(function) = closure {
                         let args = self.arguments_for(f, t[i].body(), Some(&function))?;
-                        v = self.call_bound(function, "", None, args, capture)?;
+                        v = if self.observes_collection && self.depth == self.explicit_collection_depth() + 1 {
+                            self.call_rooted_closure(f, &v, function, args, capture)?
+                        } else {
+                            self.call_bound(function, "", None, args, capture)?
+                        };
                     } else {
                         let args = if matches!(v, V::Object(_)) {
                             self.method_arguments(f, &v, "__invoke", t[i].body(), None)?
