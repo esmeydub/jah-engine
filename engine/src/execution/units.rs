@@ -61,6 +61,7 @@ mod evaluation;
 mod declarations;
 mod deprecation;
 mod unit_linking;
+mod include_files;
 mod imports;
 mod destructuring;
 mod contracts;
@@ -1226,88 +1227,6 @@ impl Request {
         }
         Ok(p)
     }
-    fn load(&mut self, f: &mut Frame, name: &str, once: bool) -> R<V> {
-        if name.contains("://") || name.len() > 4096 || name.is_empty() {
-            return Err("invalid module path".into());
-        }
-        let parent = f.ctx.file.parent().ok_or("unit folder")?;
-        let path = crate::compiler::local_files::include_candidate(&self.root, parent, name)
-            .canonicalize().map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => "module not found",
-                std::io::ErrorKind::PermissionDenied => "module permission denied",
-                _ => "module path could not be resolved",
-            })?;
-        if !path.starts_with(&self.root) {
-            return Err("outside local PHP file set".into());
-        }
-        if !matches!(
-            path.extension().and_then(|p| p.to_str()),
-            Some("php" | "inc" | "phtml")
-        ) {
-            return Err("module file type".into());
-        }
-        let info = path
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .ok_or("module file type")?;
-        let path = if let Some(previous) = self.included.get(&path) {
-            if once {
-                return Ok(V::Bool(true));
-            }
-            previous.clone()
-        } else {
-            if self.files.len() >= 512 {
-                return Err("unit count".into());
-            }
-            let path = Rc::new(path);
-            self.included.insert(path.clone());
-            self.files.push(path.clone());
-            path
-        };
-        self.loads += 1;
-        if self.loads > 768 {
-            return Err("unit load limit".into());
-        }
-        let data = self.read_sized(&path, info.len())?;
-        self.run_loaded_unit(f, path, data)
-    }
-
-    fn run_loaded_unit(&mut self, f: &mut Frame, path: Rc<PathBuf>, data: Vec<u8>) -> R<V> {
-        let origin = self.call_trace.source(path.clone(), &data);
-        let unit = self
-            .units
-            .prepare(data)
-            .map_err(|e| format!("{} {e}", path.display()))?;
-        self.call_trace.register_declarations(origin, &unit);
-        let old = std::mem::replace(
-            &mut f.ctx,
-            Context(Rc::new(Scope {
-                file: path,
-                source: Some(origin),
-                ..Default::default()
-            })),
-        );
-        let level = self.collect_at;
-        let result = (|| {
-            if self.depth == level + 1 && f.ctx.function.is_empty() && self.autoloading.is_empty() {
-                if unit.globals {
-                    self.bind_imports(f, &unit.code)?;
-                }
-                self.collect_at = self.depth + 1;
-            }
-            self.validate_unit_initializers(&f.ctx, &unit.code)?;
-            self.index_functions(&f.ctx, &unit.code)?;
-            self.block(f, &unit.code)
-        })();
-        self.collect_at = level;
-        f.ctx = old;
-        match result? {
-            Flow::Return(v) => Ok(v),
-            Flow::Next => Ok(V::Int(1)),
-            _ => Err("invalid file flow".into()),
-        }
-    }
     fn block(&mut self, f: &mut Frame, t: &Tokens) -> R<Flow> {
         self.enter(t.len() + 1)?;
         let mut i = 0;
@@ -1682,6 +1601,11 @@ impl Request {
         self.read_sized(path, 0)
     }
     fn read_sized(&mut self, path: &Path, hint: u64) -> R<Vec<u8>> {
+        let file = std::fs::File::open(path).map_err(|_| "module read")?;
+        self.read_module_bytes(file, path, hint)
+    }
+
+    fn read_module_bytes(&mut self, file: std::fs::File, path: &Path, hint: u64) -> R<Vec<u8>> {
         let mut data = Vec::new();
         let limit = self.remaining.min(if self.autoloading.is_empty() {
             SOURCE_LIMIT
@@ -1692,8 +1616,7 @@ impl Request {
         if hint != 0 {
             let _ = data.try_reserve_exact(hint.min(limit as u64) as usize + 1);
         }
-        std::fs::File::open(&path)
-            .and_then(|file| file.take((limit + 1) as u64).read_to_end(&mut data))
+        file.take((limit + 1) as u64).read_to_end(&mut data)
             .map_err(|_| "module read")?;
         if data.len() > limit {
             return Err(format!(
