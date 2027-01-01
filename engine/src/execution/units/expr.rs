@@ -854,6 +854,20 @@ impl Request {
         self.dynamic_return(V::Reference(cell))
     }
 
+    fn bind_variable_reference(&mut self, frame: &mut Frame, name: &str) -> R<V> {
+        let vars = if self.uses_global_slot(frame, name) {
+            &mut self.globals
+        } else {
+            &mut frame.vars
+        };
+        let current = vars.get(name).unwrap_or(&V::Null);
+        let id = self.heap.reference_for(current).map_err(|_| "reference variable")?;
+        if !matches!(current, V::Reference(_)) {
+            vars.insert(name.into(), V::Reference(id));
+        }
+        Ok(V::Reference(id))
+    }
+
     pub(super) fn bind_reference_source(&mut self, f: &mut Frame, t: &Tokens, assigning: bool) -> R<V> {
         let mut t = t;
         while let [group] = t {
@@ -881,18 +895,8 @@ impl Request {
             return Ok(V::Reference(cell));
         }
         if t.len() == 1 && s(t, 0).starts_with('$') && s(t, 0) != "$this" {
-            let k = self.variable_name(f, &t[0], true)?;
-            let vars = if self.uses_global_slot(f, &k) {
-                &mut self.globals
-            } else {
-                &mut f.vars
-            };
-            let id = self
-                .heap
-                .reference_for(&vars.snapshot(&k))
-                .map_err(|_| "reference variable")?;
-            vars.insert(k, V::Reference(id));
-            return Ok(V::Reference(id));
+            let name = self.variable_name(f, &t[0], true)?;
+            return self.bind_variable_reference(f, &name);
         }
         if t.len()>=3 && s(t,t.len()-2)=="::" {
             let receiver=self.target(f,&t[..t.len()-2])?;
@@ -1043,6 +1047,15 @@ impl Request {
     }
 
     pub(super) fn arguments_for(&mut self, f: &mut Frame, t: &Tokens, function: Option<&Function>) -> R<call_arguments::Arguments> {
+        if let [variable] = t {
+            let name = variable.s();
+            if name.starts_with('$') && !variable_names::indirect(name)
+                && !matches!(name, "$this" | "$GLOBALS")
+                && function.is_some_and(|fun| fun.params.slots().first().is_some_and(|slot| slot.by_reference))
+            {
+                return Ok(vec![self.bind_variable_reference(f, name)?].into());
+            }
+        }
         if function.is_some_and(|fun| fun.params.has_ampersand())
             || parts(t).any(|arg| s(arg, 0) == "..." || s(arg, 1) == ":")
         {

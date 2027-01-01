@@ -244,9 +244,7 @@ impl CallTrace {
         arguments: Rc<[V]>,
         named: Vec<(String, V)>,
     ) -> R<()> {
-        if self.calls.len() >= 192 {
-            return Err("unit trace depth".into());
-        }
+        self.check_depth()?;
         self.calls.push(Call {
             caller: self.site,
             context: context.clone(),
@@ -254,6 +252,13 @@ impl CallTrace {
             arguments,
             named: (!named.is_empty()).then(|| named.into()),
         });
+        Ok(())
+    }
+
+    pub(super) fn check_depth(&self) -> R<()> {
+        if self.calls.len() >= 192 {
+            return Err("unit trace depth".into());
+        }
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 use super::*;
 
 mod lifecycle;
+mod cursor_snapshot;
 mod fiber_iterator;
 pub(super) mod fiber_bridge;
 pub(super) fn yields(t: &Tokens) -> bool {
@@ -241,19 +242,19 @@ impl Request {
             Cursor::Properties(cursor) => self.pull_property(cursor),
             Cursor::Map(cursor) => self.pull_object_map(cursor),
             Cursor::Object(obj, started, delegate, reference, _) => {
-                let backing_iterator = match &*obj {
+                let obj = &*obj;
+                let backing_iterator = match obj {
                     V::Object(iterator) if *reference => Some(*iterator),
                     _ => None,
                 };
-                let f = Frame::default();
                 let generator = matches!(obj,V::Object(id) if self.generators.contains_key(id));
-                let mut call = |request: &mut Self, name, args| {
+                let call = |request: &mut Self, name, args| {
                     if let V::Object(id) = obj {
                         if generator {
                             return request.iterator_method_at(*id,name,args,false);
                         }
                     }
-                    request.dispatch(&f,obj,name,args)
+                    request.dispatch(&Frame::default(),obj,name,args)
                 };
                 if !*started {
                     *started = true;
@@ -264,6 +265,13 @@ impl Request {
                     call(self,"send",vec![value])?;
                 } else {
                     call(self,"next",vec![])?;
+                }
+                if let V::Object(id) = obj {
+                    if generator && !*reference {
+                        if let Some(snapshot) = self.generator_cursor_snapshot(*id)? {
+                            return Ok(snapshot);
+                        }
+                    }
                 }
                 if !yes(&call(self,"valid",vec![])?)? {
                     return Ok(None);
