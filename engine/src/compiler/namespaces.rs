@@ -506,6 +506,16 @@ pub(super) fn plan<'a>(source: &'a [u8], original: &[Token<'a>], php_diagnostics
         if t.k == K::Catch { catching = true; }
         if t.k == K::Rp { catching = false; }
         let scope = &scopes[flat[at].scope];
+        // The contextual word in an asymmetric property modifier is part of
+        // the declaration grammar, even when a constant import is named set.
+        if super::classes::setter_at(&tokens, at).is_some() {
+            let end = at + super::classes::SETTER_WIDTH;
+            for &modifier in &tokens[at..end] {
+                push(&mut output, Planned::Original(modifier), SOURCE_LIMIT + 1, modifier.pos)?;
+            }
+            at = end;
+            continue;
+        }
         if trait_module && flat[at].depth == 0 && trait_keyword(t.k)
             && matches!(token(&tokens, at + 1).k, K::Name(_))
             && token(&tokens, at + 2).k == K::Lb {

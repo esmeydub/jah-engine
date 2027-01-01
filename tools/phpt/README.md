@@ -22,3 +22,15 @@ Cada directorio aislado conserva el sufijo original `Zend/tests`. Las pruebas
 que consultan rutas o verifican diagnósticos fatales conservan así sus
 expectativas originales. El adaptador ejecuta las secciones de código que
 admite el arnés fijado.
+
+The optional `--extended-ini` profile accepts bounded values for
+`assert.exception`, `precision`, `zend.assertions`, and
+`zend.exception_ignore_args`. PHP 8.4.27 must first match the unchanged PHPT
+expectation with those settings. The isolated JAH Engine processes then run in
+both array modes and must match the same expectation and PHP exit status.
+
+El perfil opcional `--extended-ini` admite valores acotados para
+`assert.exception`, `precision`, `zend.assertions` y
+`zend.exception_ignore_args`. PHP 8.4.27 debe cumplir primero la expectativa
+original del PHPT con esos ajustes. Luego JAH Engine se ejecuta en ambos modos
+de arrays y debe coincidir con la expectativa y el código de salida de PHP.

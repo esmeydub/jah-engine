@@ -358,7 +358,7 @@ impl<'a> Parser<'a> {
             let mut modifiers=classes::Modifiers::default();
             loop {
                 match modifiers.setter(&self.ts,self.at) {
-                    Ok(true)=>{self.at+=4;continue},
+                    Ok(true)=>{self.at+=classes::SETTER_WIDTH;continue},
                     Err(error)=>return Err(classes::modifier_error(error,self.php_diagnostics,&mut self.declaration)),
                     Ok(false)=>{}
                 }

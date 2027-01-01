@@ -34,6 +34,7 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
         | "scoped or reserved class literal unsupported"
         | "callback named arguments not yet verified"
         | "general typed reference parameter unsupported"
+        | "catch variable outside closed scalar method domain"
         | "unsupported module composition"
         | "expected static property name"
         | "method argument count"

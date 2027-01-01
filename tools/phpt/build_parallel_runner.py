@@ -19,25 +19,47 @@ replace_once("from tempfile import TemporaryDirectory",
              "from tempfile import TemporaryDirectory\nfrom concurrent.futures import ThreadPoolExecutor")
 replace_once('    args = parser.parse_args()',
              '''    parser.add_argument("--jobs", type=int, choices=range(1, 17), default=1)
-    args = parser.parse_args()''')
+    parser.add_argument("--extended-ini", action="store_true")
+    args = parser.parse_args()
+    if args.extended_ini and not args.enable_ini:
+        parser.error("--extended-ini requiere --enable-ini")''')
 replace_once("        for relative, reference_status in sorted(catalog.items()):",
              '''        pending = []
         for ordinal, (relative, reference_status) in enumerate(sorted(catalog.items())):''')
 replace_once('''                source = scratch / PurePosixPath(relative).with_suffix(".php")
                 row.update(measure_case(binary, php, matcher, source, sections, (exit_contract or {}).get("exit"), args.php_fatal, configured or ()))''',
              '''                source = scratch / str(ordinal) / "Zend" / "tests" / PurePosixPath(relative).with_suffix(".php")
-                pending.append((row, (binary, php, matcher, source, sections,
-                                      (exit_contract or {}).get("exit"), args.php_fatal, configured or ())))''')
+                arguments = (binary, php, matcher, source, sections,
+                             (exit_contract or {}).get("exit"), args.php_fatal, configured or ())
+                if extended:
+                    reference = scratch / f"{ordinal}-reference" / "Zend" / "tests" / PurePosixPath(relative).with_suffix(".php")
+                    pending.append((row, (*arguments, reference), measure_supported_ini))
+                else:
+                    pending.append((row, arguments, measure_case))''')
 replace_once('''            rows.append(row)
     if digest(binary.read_bytes())''',
              '''            rows.append(row)
         def execute(case):
-            _, arguments = case
-            return measure_case(*arguments)
+            _, arguments, measure = case
+            return measure(*arguments)
         with ThreadPoolExecutor(max_workers=args.jobs) as executor:
-            for (row, _), result in zip(pending, executor.map(execute, pending)):
+            for (row, _, _), result in zip(pending, executor.map(execute, pending)):
                 row.update(result)
+                if row["estado"] == "PENDIENTE_ARNES":
+                    row.pop("ini", None)
     if digest(binary.read_bytes())''')
+replace_once('def write_json(path, value):',
+             Path(__file__).with_name('ini_profile.py').read_text() + '\n\ndef write_json(path, value):')
+replace_once('''            state, requirements = eligibility(reference_status, set(sections), configured is not None)''',
+             '''            extended = False
+            if args.extended_ini and configured is None and "INI" in sections:
+                configured = supported_ini_flags(sections["INI"])
+                extended = configured is not None
+            state, requirements = eligibility(reference_status, set(sections), configured is not None)''')
+replace_once('''    identity["salidas_php_sha256"], exit_contracts''',
+             '''    if args.extended_ini:
+        identity["perfil_ini_ampliado"] = sorted(EXTENDED_INI_VALUES)
+    identity["salidas_php_sha256"], exit_contracts''')
 output = Path(destination)
 with output.open("x") as stream:
     stream.write(runner)

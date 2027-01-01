@@ -7,24 +7,32 @@ fn kind<'a>(ts: &[Token<'a>], i: usize) -> K<'a> {
     ts.get(i).map_or(K::Eof, |t| t.k)
 }
 
+pub(in crate::compiler) const SETTER_WIDTH: usize = 4;
+
+pub(in crate::compiler) fn setter_at(ts: &[Token<'_>], i: usize) -> Option<Visibility> {
+    let visibility = match kind(ts, i) {
+        K::Public => Visibility::Public,
+        K::Private => Visibility::Private,
+        K::Protected => Visibility::Protected,
+        _ => return None,
+    };
+    if kind(ts, i + 1) == K::Lp
+        && matches!(kind(ts, i + 2), K::Name(name) if name.eq_ignore_ascii_case(b"set"))
+        && kind(ts, i + 3) == K::Rp
+    {
+        Some(visibility)
+    } else {
+        None
+    }
+}
+
 impl Modifiers {
     pub(in crate::compiler) fn setter(
         &mut self,
         ts: &[Token<'_>],
         i: usize,
     ) -> Result<bool, CompileError> {
-        let vis = match kind(ts, i) {
-            K::Public => Visibility::Public,
-            K::Private => Visibility::Private,
-            K::Protected => Visibility::Protected,
-            _ => return Ok(false),
-        };
-        if kind(ts, i + 1) != K::Lp
-            || !matches!(kind(ts,i+2),K::Name(n) if n.eq_ignore_ascii_case(b"set"))
-            || kind(ts, i + 3) != K::Rp
-        {
-            return Ok(false);
-        }
+        let Some(vis) = setter_at(ts, i) else { return Ok(false) };
         if self.setter.replace(vis).is_some() {
             return Err(super::err(ts[i].pos, "duplicate visibility modifier"));
         }
@@ -70,7 +78,7 @@ pub(super) fn check(
         if m.setter(ts, at)
             .map_err(|e| super::modifier_error(e, true, diag))?
         {
-            at += 4;
+            at += SETTER_WIDTH;
             continue;
         }
         let Some(t) = ts.get(at) else { return Ok(()) };

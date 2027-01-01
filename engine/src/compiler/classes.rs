@@ -1,6 +1,7 @@
 //! Bounded predeclaration pass. Full syntax and bodies are parsed by Parser.
 mod magic;
 mod properties;
+pub(super) use properties::{setter_at, SETTER_WIDTH};
 use super::{err, CompileError, Token, K};
 use crate::execution::class_authority::{Kind, Visibility};
 use crate::execution::{self, MAX_ARGS, MAX_CLASSES, MAX_CLASS_METHODS, MAX_CLASS_NAME, MAX_FUNCTIONS};
