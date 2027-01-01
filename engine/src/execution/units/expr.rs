@@ -621,16 +621,18 @@ impl Request {
             }
             let dimensions = &t[end..];
             if !matches!(v, V::Undefined)
-                && dimensions[..dimensions.len() - 1].iter().any(|dimension| dimension.body().is_empty())
+                && dimensions.len() > 1
+                && (!matches!(root, V::Object(_))
+                    || dimensions[..dimensions.len() - 1].iter().any(|dimension| dimension.body().is_empty()))
             {
                 let path = self.capture_array_keys(f, dimensions)?;
-                self.write_array_elements(f, &mut root, &path, &v)?;
+                let assigned = self.write_array_elements(f, &mut root, &path, &v)?;
                 if let Some(cell) = hook_cell {
                     self.assign_tracked_reference(cell, &root)?;
                 } else {
                     self.store_place(f, p, root)?;
                 }
-                return Ok(None);
+                return Ok(Some(assigned));
             }
             if let V::Object(object) = root {
                 if t.len() - end > 1 && self.object_class(&root)?.eq_ignore_ascii_case("WeakMap") {
@@ -716,8 +718,12 @@ impl Request {
                         }
                     }
                 }
-                super::super::set_array_value(&mut root, &keys, last, v, self.mode)
-                    .map_err(|e| format!("array assignment {e:?}"))?;
+                match super::super::set_array_value(&mut root, &keys, last, v, self.mode) {
+                    Err(super::super::Error::UnsupportedOperands) =>
+                        return self.raise_error("Cannot use a scalar value as an array".into()),
+                    result => result.map_err(|error| format!("array assignment {error:?}"))?,
+                }
+
             }
             if let Some(cell) = hook_cell {
                 return self.assign_tracked_reference(cell, &root).map(|()| None);

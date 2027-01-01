@@ -100,7 +100,6 @@ impl CallDimensions<'_> {
             }
             return Ok(assigned);
         }
-        request.write_array_elements(frame, &mut root, path, &value)?;
-        Ok(value)
+        request.write_array_elements(frame, &mut root, path, &value)
     }
 }

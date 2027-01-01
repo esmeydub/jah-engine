@@ -99,8 +99,8 @@ impl Request {
 
     pub(super) fn write_array_elements(
         &mut self, frame: &Frame, root: &mut V, path: &[Option<V>], value: &V,
-    ) -> R<()> {
-        self.array_element_path(frame, root, path, LeafOperation::Replace(value))?.value.map(|_| ())
+    ) -> R<V> {
+        self.array_element_path(frame, root, path, LeafOperation::Replace(value))?.value
     }
 
     pub(super) fn update_array_elements(
@@ -147,6 +147,26 @@ impl Request {
         if matches!(root, V::Object(_)) {
             return self.overloaded_array_element_path(frame, root, key.as_ref(), rest, operation);
         }
+        if let V::Bytes(bytes) = root {
+            return match operation {
+                LeafOperation::Update(update) => self.raise_error(update.string_error().into()),
+                LeafOperation::Materialize => self.raise_error("Cannot use string offset as an object".into()),
+                LeafOperation::Replace(value) => {
+                    if !rest.is_empty() {
+                        return self.raise_error("Cannot use string offset as an array".into());
+                    }
+                    let Some(key) = key else {
+                        return self.raise_error("[] operator not supported for strings".into());
+                    };
+                    let (updated, assigned) = self.write_string_offset(frame, bytes.share(), key, value.share())?;
+                    let changed = updated.is_some();
+                    if let Some(bytes) = updated {
+                        *root = V::Bytes(bytes);
+                    }
+                    Ok(PathResult::ready(assigned, changed))
+                }
+            };
+        }
         let key = key.as_ref().map(|value| self.array_key(frame, value)).transpose()?;
         let new_array = matches!(root, V::Undefined | V::Null | V::Bool(false));
         if new_array {
@@ -156,14 +176,6 @@ impl Request {
             *root = V::Array(self.array());
         }
         let V::Array(array) = root else {
-            if matches!(root, V::Bytes(_)) {
-                if let LeafOperation::Update(update) = operation {
-                    return self.raise_error(update.string_error().into());
-                }
-                if matches!(operation, LeafOperation::Materialize) {
-                    return self.raise_error("Cannot use string offset as an object".into());
-                }
-            }
             return self.raise_error("Cannot use a scalar value as an array".into());
         };
         let original = key.as_ref().and_then(|key| array.get(key));
