@@ -16,11 +16,13 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### R106 results
+### R109 results
 
-In the maintainer's laboratory, R106 passes **3,938 of 4,920 PHPT cases (80.04%)** against PHP 8.4.27 expectations in both array modes. It adds 492 passes over R105 and retains all 3,446 R105 passes. The same Release build passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight, including `GET /ping` in both array modes.
+In the maintainer's laboratory, R109 passes **3,938 of 4,920 PHPT cases (80.04%)** against PHP 8.4.27 expectations in both array modes, retaining every R108 pass. The same Release build passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight, including `GET /ping` in both array modes.
 
-The fixed catalog includes 167 cases awaiting harness support. The report compares median and 95th-percentile CLI times for 17 workloads against R105 and PHP 8.4.27. [R106 compatibility and performance report](docs/r106-php-compatibility.md#english) · [R105 report](docs/r105-php-compatibility.md#english)
+In three repeated benchmark series, R109 reduced median CLI time compared with PHP 8.4.27 by **3.1% for method alternation** and **7.5% for polymorphic dispatch** with contiguous arrays. With segmented arrays, the respective reductions were **7.4%** and **6.2%**. R109 also had lower 95th-percentile times in all four comparisons.
+
+The fixed catalog includes 167 cases awaiting harness support. The report covers 17 workloads against R108 and PHP 8.4.27 as well as the offline Transformer experiment. [R109 compatibility and performance report](docs/r109-performance.md#english) · [R106 report](docs/r106-php-compatibility.md#english)
 
 ### Tests and documentation
 
@@ -56,11 +58,13 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### Resultados de R106
+### Resultados de R109
 
-En el laboratorio del mantenedor, R106 aprueba **3.938 de 4.920 PHPT (80,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Suma 492 aprobaciones frente a R105 y conserva sus 3.446 casos aprobados. La misma compilación Release pasó 2.781 pruebas Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight, incluida la petición `GET /ping` en ambos modos.
+En el laboratorio del mantenedor, R109 aprueba **3.938 de 4.920 PHPT (80,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays y conserva todas las aprobaciones de R108. La misma compilación Release pasó 2.781 pruebas Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight, incluida la petición `GET /ping` en ambos modos.
 
-El catálogo fijo incluye 167 casos pendientes de soporte en el arnés. El informe compara las medianas y los percentiles 95 de 17 cargas CLI con R105 y PHP 8.4.27. [Informe de compatibilidad y rendimiento de R106](docs/r106-php-compatibility.md#español) · [Informe de R105](docs/r105-php-compatibility.md#español)
+En tres series repetidas de medición, R109 redujo el tiempo mediano frente a PHP 8.4.27 un **3,1 % en alternancia de métodos** y un **7,5 % en despacho polimórfico** con arrays contiguos. Con arrays segmentados, las reducciones fueron de **7,4 %** y **6,2 %**, respectivamente. R109 también registró un percentil 95 menor en las cuatro comparaciones.
+
+El catálogo fijo incluye 167 casos pendientes de soporte en el arnés. El informe compara 17 cargas con R108 y PHP 8.4.27 y documenta el experimento offline con Transformer. [Informe de compatibilidad y rendimiento de R109](docs/r109-performance.md#español) · [Informe de R106](docs/r106-php-compatibility.md#español)
 
 ### Pruebas y documentación
 

@@ -1,5 +1,7 @@
 # R109 · Integer method dispatch and segmented Transformer training / Despacho de enteros y entrenamiento segmentado
 
+[English](#english) · [Español](#español)
+
 ## English
 
 Mano Amiga lowers an instance method consisting of a checked compound integer assignment to a live reference parameter. The interpreter retains ordinary binding and diagnostics for noninteger values, overflow, typed property aliases, ticks, and other method bodies.
@@ -8,6 +10,8 @@ Release passed 3,938 of 4,920 PHPT in both array modes, preserving R108 results 
 
 The segmented experiment used two fit programs and three independent reserved programs. With R108, 2 fit and 2 reserved measurements met the criteria. R109 recorded 1 and 3 respectively. No laboratory result was exported to production.
 
+The segmented gate requires at least 2% median gain, 32 winning pairs out of 48, and at most 5% p95 increase under a stable A/A control. The R109 cold-chain, irrigation, and parking workloads passed the held-out gate. Meter reconciliation gained 0.54% across 29 winning pairs, which vetoed the fit before any production change.
+
 ## Español
 
 Mano Amiga baja a ejecución directa los métodos de instancia cuya operación es una asignación compuesta de enteros sobre un parámetro por referencia. El intérprete conserva el enlace y los diagnósticos ordinarios para valores de otros tipos, desbordamientos, alias de propiedades tipadas, ticks y otros cuerpos de métodos.
@@ -15,8 +19,6 @@ Mano Amiga baja a ejecución directa los métodos de instancia cuya operación e
 Release aprobó 3938 de 4920 PHPT en ambos modos de arrays y conservó los resultados de R108 por archivo y modo. La misma CLI pasó 2781 pruebas Rust y 72 comprobaciones de frameworks. La compilación Release estándar rechazó las opciones de laboratorio en ambos modos.
 
 El entrenamiento segmentado usó dos programas de ajuste y tres reservados independientes. Con R108, 2 casos de ajuste y 2 reservados cumplieron los criterios. Con R109 cumplieron 1 y 3, respectivamente. Los resultados del entrenamiento quedaron en el laboratorio.
-
-The segmented gate requires at least 2% median gain, 32 winning pairs out of 48, and at most 5% p95 increase under a stable A/A control. The R109 cold-chain, irrigation, and parking workloads passed the held-out gate. Meter reconciliation gained 0.54% across 29 winning pairs, which vetoed the fit before any production change.
 
 El umbral segmentado exige al menos 2 % de ganancia en la mediana, 32 pares favorables de 48 y un aumento máximo de 5 % en p95 con un control A/A estable. Los tres programas reservados cumplieron el criterio con R109. En el ajuste, la conciliación de medidores ganó 0,54 % con 29 pares favorables y dejó la regla fuera de producción.
 

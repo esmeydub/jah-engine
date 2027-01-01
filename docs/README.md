@@ -2,11 +2,13 @@
 
 [README](../README.md) · [Rules / Reglas](../REGLAS_DE_TRABAJO_PHP_RUST.md) · [R87 benchmarks / Rendimiento de R87](../benchmark/INFORME.md)
 
-**English.** Choose a language for each of the 81 historical notes. The English technical digests cover the design and scope of each revision. The original records preserve detailed validation logs, thresholds and historical limitations. R30 was written in English. For current results see the [R106 report](r106-php-compatibility.md#english).
+**English.** Choose a language for each of the 81 historical notes. The English technical digests cover the design and scope of each revision. The original records preserve detailed validation logs, thresholds and historical limitations. R30 was written in English. For current results see the [R109 report](r109-performance.md#english).
 
-**Español.** Elige un idioma para cada una de las 81 notas históricas. Las síntesis técnicas en inglés recogen el diseño y alcance de cada revisión. Los originales conservan los detalles de validación, umbrales y límites de cada etapa. R30 se escribió en inglés y se incluye su traducción al español. Para consultar los resultados actuales, abre el [informe de R106](r106-php-compatibility.md#español).
+**Español.** Elige un idioma para cada una de las 81 notas históricas. Las síntesis técnicas en inglés recogen el diseño y alcance de cada revisión. Los originales conservan los detalles de validación, umbrales y límites de cada etapa. R30 se escribió en inglés y se incluye su traducción al español. Para consultar los resultados actuales, abre el [informe de R109](r109-performance.md#español).
 
 [Public R105 verification / Verificación pública de R105](r105-public-verification.md)
+
+[R106 compatibility / Compatibilidad](r106-php-compatibility.md) · [R107 timings / Tiempos](r107-optimization.md) · [R108 dispatch / Despacho](r108-performance.md)
 
 ## Compiler and language / Compilador y lenguaje
 
