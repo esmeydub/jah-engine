@@ -123,6 +123,7 @@ mod property_references;
 mod property_access;
 mod property_write;
 mod array_write_locations;
+mod call_result_dimensions;
 mod property_iteration;
 mod variable_names;
 mod dynamic_constants;

@@ -540,6 +540,11 @@ impl Request {
         if destructuring::pattern(t).is_some() {
             return self.destructure(f, t, &mut v.share(), 0).map(|()| None);
         }
+        if !matches!(v, V::Undefined) {
+            if let Some(location) = call_result_dimensions::location(t) {
+                return location.write(self, f, |_, _| Ok(v)).map(Some);
+            }
+        }
         let mut end = t.len();
         while end > 0 && s(t, end - 1) == "[" {
             end -= 1
@@ -1270,6 +1275,9 @@ impl Request {
                 return self.destructure_expression(f, a, b);
             }
             if op == "=" {
+                if let Some(location) = call_result_dimensions::location(a) {
+                    return location.write(self, f, |request, frame| request.eval(frame, b));
+                }
                 let value = self.eval(f, b)?;
                 if a.len() >= 3 && s(a, a.len() - 2) == "::" {
                     let receiver = self.target(f, &a[..a.len() - 2])?;

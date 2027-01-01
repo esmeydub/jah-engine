@@ -137,7 +137,7 @@ impl Request {
     }
 
     pub(super) fn write_string_dimension(
-        &mut self, frame: &mut Frame, mut bytes: ByteString, dimensions: &Tokens, rhs: V,
+        &mut self, frame: &mut Frame, bytes: ByteString, dimensions: &Tokens, rhs: V,
     ) -> R<(Option<ByteString>, V)> {
         if matches!(rhs, V::Reference(_)) {
             return self.raise_error("Cannot create references to/from string offsets".into());
@@ -149,10 +149,19 @@ impl Request {
             return self.raise_error("[] operator not supported for strings".into());
         }
         let key = self.eval(frame, dimension.body())?;
+        self.write_string_offset(frame, bytes, &key, rhs)
+    }
+
+    pub(super) fn write_string_offset(
+        &mut self, frame: &Frame, mut bytes: ByteString, key: &V, rhs: V,
+    ) -> R<(Option<ByteString>, V)> {
+        if matches!(rhs, V::Reference(_)) {
+            return self.raise_error("Cannot create references to/from string offsets".into());
+        }
         if matches!(rhs, V::Undefined) {
             return self.raise_error("Cannot unset string offsets".into());
         }
-        let index = self.string_offset_index(frame, &key, false)?.ok_or("string offset")?;
+        let index = self.string_offset_index(frame, key, false)?.ok_or("string offset")?;
         if super::super::string_offset::before_start(&bytes, index) {
             self.unit_warning(frame, None, &format!("Illegal string offset {index}"))?;
             return Ok((None, V::Null));
