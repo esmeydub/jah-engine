@@ -7,8 +7,9 @@ impl Request {
         let declaration = self.reflected_property_owner(actual, field)?;
         let lexical = self.lookup_declared_type(&frame.ctx.class)?;
         if lexical.declared.eq_ignore_ascii_case(&declaration.declared)
-            || declaration.fields.contains_key(field)
-            || !declaration.hooks.keys().any(|(name, _)| name == field)
+            || (declaration.fields.contains_key(field) && lexical.fields.contains_key(field))
+            || ![declaration, lexical].into_iter()
+                .any(|owner| owner.hooks.keys().any(|(name, _)| name == field))
             || !self.is_a(actual, &lexical.declared)
         {
             return None;

@@ -34,3 +34,14 @@ El perfil opcional `--extended-ini` admite valores acotados para
 `zend.exception_ignore_args`. PHP 8.4.27 debe cumplir primero la expectativa
 original del PHPT con esos ajustes. Luego JAH Engine se ejecuta en ambos modos
 de arrays y debe coincidir con la expectativa y el código de salida de PHP.
+
+The optional `--architecture-skipif` profile admits simple integer-width
+checks with a literal skip message. The original SKIPIF runs first under PHP
+8.4.27 and under both array modes. The original FILE then runs in isolated
+directories and must meet its unchanged expectation and PHP exit status.
+
+El perfil opcional `--architecture-skipif` admite comprobaciones simples del
+ancho de enteros con un mensaje literal de omisión. El SKIPIF original se
+ejecuta primero en PHP 8.4.27 y en ambos modos de arrays. Después se ejecuta
+el FILE original en directorios aislados y debe coincidir con la expectativa
+original y el código de salida de PHP.

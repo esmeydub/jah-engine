@@ -58,38 +58,6 @@ impl Request {
         self.active_hooks.remove(&guard);
         result.map(Some)
     }
-    fn accessor(&mut self, f: &Frame, o: ObjectId, k: &str, write: bool) -> R<Option<Rc<Accessor>>> {
-        if f.ctx.property == k && matches!(f.vars.get("$this"),Some(V::Object(id)) if *id==o) {
-            return Ok(None);
-        }
-        let class = self.objects.get(&o).ok_or("accessor class")?;
-        let mut name = class.as_str();
-        if let Some(lexical) = self.lexical_private_hook_owner(f, o, k) {
-            let hook = lexical.hooks.get(&(k.to_owned(), write)).cloned();
-            if hook.is_some() || lexical.fields.contains_key(k) {
-                return Ok(hook);
-            }
-            let mode = if write { "read-only" } else { "write-only" };
-            let owner = &lexical.declared;
-            return self.raise_error(format!("Property {owner}::${k} is {mode}"));
-        }
-        let mut virtual_field = None;
-        while let Some(c) = self.classes.get(&name.to_ascii_lowercase()) {
-            if let Some(a) = c.hooks.get(&(k.to_string(), write)) {
-                return Ok(Some(a.clone()));
-            }
-            if c.hooks.contains_key(&(k.to_string(), !write)) && !c.fields.contains_key(k) {
-                virtual_field.get_or_insert(&c.declared);
-            }
-            if c.fields.contains_key(k) { virtual_field = None; }
-            name = &c.base;
-        }
-        if let Some(owner) = virtual_field {
-            let mode = if write { "read-only" } else { "write-only" };
-            return self.raise_error(format!("Property {owner}::${k} is {mode}"));
-        }
-        Ok(None)
-    }
     pub(super) fn run_accessor(&mut self, o: ObjectId, a: &Accessor, value: Option<V>) -> R<V> {
         self.run_accessor_result(o, a, value, false)
     }

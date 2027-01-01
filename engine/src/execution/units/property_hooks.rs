@@ -1,4 +1,5 @@
 //! Parse hook declarations and resolve their obligations when composing classes.
+mod dispatch;
 use super::*;
 
 type Key = (String, bool);

@@ -30,21 +30,24 @@ def supported_ini_flags(raw):
     return flags
 
 
+def php_reference_profile(reference_path):
+    return [
+        "-n", "-d", "display_errors=1", "-d", "error_reporting=32767", "-d", "log_errors=0",
+        "-d", f"open_basedir={reference_path.parent}", "-d", "allow_url_fopen=0",
+        "-d", "memory_limit=32M", "-d", "max_execution_time=3", "-d",
+        "disable_functions=exec,shell_exec,popen,proc_open,system,passthru,file_put_contents,unlink,rename,copy,fsockopen,stream_socket_client",
+    ]
+
+
 def measure_supported_ini(binary, php, matcher, path, sections, reference_exit, php_fatal, ini, reference_path):
     source = sections.get("FILE")
     if source is None:
         source = sections["FILEEOF"].rstrip(b"\r\n")
     reference_path.parent.mkdir(parents=True, exist_ok=True)
     reference_path.write_bytes(source)
-    profile = [
-        "-n", "-d", "display_errors=1", "-d", "error_reporting=32767", "-d", "log_errors=0",
-        "-d", f"open_basedir={reference_path.parent}", "-d", "allow_url_fopen=0",
-        "-d", "memory_limit=32M", "-d", "max_execution_time=3", "-d",
-        "disable_functions=exec,shell_exec,popen,proc_open,system,passthru,file_put_contents,unlink,rename,copy,fsockopen,stream_socket_client",
-    ]
     kind, = EXPECTATIONS & sections.keys()
     expected = normalize(sections[kind])
-    code, stdout, stderr = run_mode(php, [*profile, *ini], reference_path)
+    code, stdout, stderr = run_mode(php, [*php_reference_profile(reference_path), *ini], reference_path)
     matched, = official_matcher(php, matcher, expected, kind, [normalize(stdout + stderr)])
     if code is None or not 0 <= code <= 255 or stderr or not matched:
         return {"estado": "PENDIENTE_ARNES", "requisitos": ["INI", "PERFIL_PHP_NO_REPRODUCIDO"]}
