@@ -596,6 +596,9 @@ struct Request {
     peak_depth: usize,
     collect_at: usize,
     observes_collection: bool,
+    explicit_collection_depth: Option<usize>,
+    explicit_collection_values: Vec<V>,
+    explicit_collection_running: bool,
     work: usize,
     remaining: usize,
     loads: usize,
@@ -799,6 +802,9 @@ fn execute_request(
         peak_depth: 0,
         collect_at: 1,
         observes_collection: false,
+        explicit_collection_depth: None,
+        explicit_collection_values: Vec::new(),
+        explicit_collection_running: false,
         work: 1_000_000,
         remaining: 8 * 1024 * 1024,
         loads: 0,
@@ -996,9 +1002,11 @@ impl Request {
                 .values()
                 .chain(self.declared.values())
                 .chain(f.vars.values())
+                .chain(f.declared_constants.values())
                 .chain(f.args.iter())
                 .chain(self.locals.values())
                 .chain(self.stack.iter())
+                .chain(&self.explicit_collection_values)
                 .collect();
             self.ticks.roots(&mut roots);
             roots.extend(self.thrown.iter());
@@ -1016,10 +1024,20 @@ impl Request {
                     entries.extend(values.into_iter().map(|value| (id, id, value)));
                 }
             }
-            for (id, storage) in &self.array_objects { entries.push((*id, *id, &storage.value)); }
-            for (id, state) in &self.lazy_objects {
+            for (&id, storage) in &self.array_objects {
+                if self.observes_collection {
+                    owned.push((id, &storage.value));
+                } else {
+                    entries.push((id, id, &storage.value));
+                }
+            }
+            for (&id, state) in &self.lazy_objects {
                 if let Some(value) = state.ownership() {
-                    entries.push((*id, *id, value));
+                    if self.observes_collection {
+                        owned.push((id, value));
+                    } else {
+                        entries.push((id, id, value));
+                    }
                 }
             }
             for (id, map) in &self.object_maps {
@@ -1272,14 +1290,14 @@ impl Request {
                 self.collect_statement(f)?;
             }
             let a = &t[*i..];
-            if self.depth == self.collect_at
-                && s(a, 0).eq_ignore_ascii_case("gc_collect_cycles")
+            if self.depth == self.explicit_collection_depth()
+                && s(a, 0).trim_start_matches('\\').eq_ignore_ascii_case("gc_collect_cycles")
                 && self.function_at(&f.ctx, s(a, 0)).is_none()
                 && s(a, 1) == "("
                 && a[1].body().is_empty()
                 && s(a, 2) == ";"
             {
-                self.collect_reachable(f, false)?;
+                self.collect_explicit(f, None)?;
                 *i += 3;
                 continue;
             }
@@ -1416,7 +1434,7 @@ impl Request {
                             (&a[n..=end], end + 1)
                         };
                         if run {
-                            let flow = self.block(f, body)?;
+                            let flow = self.rooted_block(f, body)?;
                             if !matches!(flow, Flow::Next) {
                                 return Ok(flow);
                             }
@@ -1488,7 +1506,8 @@ impl Request {
                         if !yes(&test)? {
                             break;
                         }
-                        match self.block(f, a[2].body())? {
+                        drop(test);
+                        match self.rooted_block(f, a[2].body())? {
                             Flow::Break => break,
                             v @ (Flow::Return(_) | Flow::Jump(_)) => return Ok(v),
                             _ => {}
@@ -1503,7 +1522,7 @@ impl Request {
                 }
                 "do" if s(a,1)=="{" && s(a,2)=="while" && s(a,3)=="(" && s(a,4)==";" => {
                     loop {
-                        match self.block(f,a[1].body())? {
+                        match self.rooted_block(f,a[1].body())? {
                             Flow::Break=>break,
                             Flow::Next|Flow::Continue=>{},
                             other=>return Ok(other)

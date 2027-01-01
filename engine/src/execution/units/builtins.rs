@@ -1531,6 +1531,7 @@ impl Request {
                 self.highlight_source(f, &strarg(0)?, args.get(1).map(yes).transpose()?.unwrap_or(false))
             }
             "token_get_all" if args.len() == 1 => self.tokenize(&strarg(0)?),
+            "gc_collect_cycles" if self.explicit_collection_running && args.is_empty() => Ok(V::Int(0)),
             "ini_set" | "ini_get" => {
                 let option = strarg(0)?;
                 let old = match option.as_str() {

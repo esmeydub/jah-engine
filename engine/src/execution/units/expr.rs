@@ -1032,7 +1032,7 @@ impl Request {
     }
 
     pub(super) fn eval(&mut self, f: &mut Frame, t: &Tokens) -> R<V> {
-        if self.observes_collection && self.depth == self.collect_at {
+        if self.observes_collection && self.depth == self.explicit_collection_depth() {
             if let Some(result) = self.collection_expression(f, t) {
                 return result;
             }
@@ -1057,7 +1057,7 @@ impl Request {
             [x] if matches!(x.s().as_bytes(), [b'0'..=b'9']) => {
                 Ok(V::Int(i64::from(x.s().as_bytes()[0] - b'0')))
             }
-            [x] if x.s() == "(" => self.eval(f, x.body()),
+            [x] if x.s() == "(" => self.rooted_eval(f, x.body(), &[]),
             // Two simple operands have no precedence ambiguity. Evaluate
             // each normally so reads, references and work limits still apply.
             [lhs, op, rhs] if lhs.s().starts_with('$')
@@ -1275,15 +1275,7 @@ impl Request {
                 if let Some(location) = call_result_dimensions::location(a) {
                     return location.write(self, f, |request, frame| request.eval(frame, b));
                 }
-                let collection = if self.observes_collection && self.depth == self.collect_at + 1 {
-                    self.collection_expression(f, b)
-                } else {
-                    None
-                };
-                let value = match collection {
-                    Some(result) => result?,
-                    None => self.eval(f, b)?,
-                };
+                let value = self.rooted_eval(f, b, &[])?;
                 if a.len() >= 3 && s(a, a.len() - 2) == "::" {
                     let receiver = self.target(f, &a[..a.len() - 2])?;
                     let field = self.static_field_name(f, &a[a.len() - 1])?;
@@ -1311,25 +1303,25 @@ impl Request {
             let left = if matches!(op, "??" | "??=") {
                 self.access(f, a, Access::Coalesce)?
             } else {
-                self.eval(f, a)?
+                self.rooted_eval(f, a, &[])?
             };
             match op {
                 "??" | "??=" if !matches!(left, V::Null) => return Ok(left),
-                "??" => return self.eval(f, b),
+                "??" => return self.rooted_eval(f, b, &[]),
                 "?" => {
                     let colon = seek(b, ":")?;
                     return if yes(&left)? {
                         if colon == 0 {
                             Ok(left)
                         } else {
-                            self.eval(f, &b[..colon])
+                            self.rooted_eval(f, &b[..colon], &[])
                         }
                     } else {
-                        self.eval(f, &b[colon + 1..])
+                        self.rooted_eval(f, &b[colon + 1..], &[])
                     };
                 }
-                "&&" | "and" => return Ok(V::Bool(yes(&left)? && yes(&self.eval(f, b)?)?)),
-                "||" | "or" => return Ok(V::Bool(yes(&left)? || yes(&self.eval(f, b)?)?)),
+                "&&" | "and" => return Ok(V::Bool(yes(&left)? && yes(&self.rooted_eval(f, b, &[])?)?)),
+                "||" | "or" => return Ok(V::Bool(yes(&left)? || yes(&self.rooted_eval(f, b, &[])?)?)),
                 "instanceof" => {
                     let target = self.target(f, b)?;
                     return Ok(V::Bool(
@@ -1339,7 +1331,7 @@ impl Request {
                 }
                 _ => {}
             }
-            let right = self.eval(f, b)?;
+            let right = self.rooted_eval(f, b, std::slice::from_ref(&left))?;
             if matches!(op, "." | ".=") {
                 let value = self.concat_values(f, left, right)?;
                 if op == ".=" {
@@ -2006,19 +1998,27 @@ impl Request {
                             let args = self.bind_arguments(f, arg, None, true)?;
                             self.invoke_named_native(f, short, args, t[start].source_line())?
                         } else {
-                            let collection = if function.is_none() && self.observes_collection
-                                && self.depth == self.collect_at + 1
+                            let args = if self.observes_collection
+                                && self.depth == self.explicit_collection_depth() + 1
+                                && function.as_ref().is_none_or(|fun| !fun.params.has_ampersand())
+                                && !parts(arg).any(|part| s(part, 0) == "..." || s(part, 1) == ":")
                             {
-                                self.collection_expression(f, arg)
+                                let mut values = Vec::new();
+                                for argument in parts(arg) {
+                                    let value = self.rooted_eval(f, argument, &values)?;
+                                    values.push(value);
+                                }
+                                values.into()
                             } else {
-                                None
-                            };
-                            let args = match collection {
-                                Some(result) => vec![result?].into(),
-                                None => self.arguments_for(f, arg, function.as_deref())?,
+                                self.arguments_for(f, arg, function.as_deref())?
                             };
                             if let Some(function) = function {
-                                self.call_bound(function, "", None, args, capture_return_reference && i == t.len())?
+                                let reference = capture_return_reference && i == t.len();
+                                if self.observes_collection && self.depth == self.explicit_collection_depth() + 1 {
+                                    self.call_rooted_function(f, function, args, reference)?
+                                } else {
+                                    self.call_bound(function, "", None, args, reference)?
+                                }
                             } else {
                                 self.named_at(f, short, args.values, t[start].source_line(), capture_return_reference && i == t.len())?
                             }

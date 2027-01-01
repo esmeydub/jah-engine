@@ -50,7 +50,7 @@ impl Request {
             let body = code[entry].body();
             let mut result = match target.take() {
                 Some(target) => self.enter_at_label(frame, body, target),
-                None => self.block(frame, body),
+                None => self.rooted_block(frame, body),
             };
             if entry == 1 {
                 let unwind = result.is_err() && self.thrown.is_some() && !self.generators.is_empty();

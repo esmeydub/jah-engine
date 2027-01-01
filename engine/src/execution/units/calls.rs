@@ -824,13 +824,27 @@ impl Request {
         &mut self, fun: Rc<Function>, class: &str, obj: Option<ObjectId>,
         arguments: call_arguments::Arguments, capture_return_reference: bool,
     ) -> R<V> {
+        self.call_bound_in_scope(fun, class, obj, arguments, capture_return_reference, None)
+    }
+
+    pub(super) fn call_rooted_function(
+        &mut self, caller: &Frame, function: Rc<Function>, arguments: call_arguments::Arguments,
+        capture_return_reference: bool,
+    ) -> R<V> {
+        self.call_bound_in_scope(function, "", None, arguments, capture_return_reference, Some(caller))
+    }
+
+    fn call_bound_in_scope(
+        &mut self, fun: Rc<Function>, class: &str, obj: Option<ObjectId>,
+        arguments: call_arguments::Arguments, capture_return_reference: bool, caller: Option<&Frame>,
+    ) -> R<V> {
         self.deprecate_callable(&fun.ctx,None)?;
         let args: Rc<[V]> = arguments.values.into();
         let trace_args = self.trace_arguments(&fun, &args)?;
         let named_trace = self.trace_named_arguments(&fun,&arguments.named)?;
         self.call_trace.enter_named(&fun.ctx, obj, trace_args,named_trace)?;
         let caller_site = self.call_trace.site;
-        let result = self.call_frame(fun, class, obj, args, &arguments.named, capture_return_reference);
+        let result = self.call_frame(fun, class, obj, args, &arguments.named, capture_return_reference, caller);
         self.call_trace.site = caller_site;
         self.call_trace.leave();
         result
@@ -838,13 +852,18 @@ impl Request {
 
     fn call_frame(
         &mut self, fun: Rc<Function>, class: &str, obj: Option<ObjectId>,
-        args: Rc<[V]>, named: &[(String,V)], capture_return_reference: bool,
+        args: Rc<[V]>, named: &[(String,V)], capture_return_reference: bool, caller: Option<&Frame>,
     ) -> R<V> {
         let mut f = self.prepare_call_frame(&fun, class, obj, args, named, capture_return_reference)?;
         let returned = if fun.body.is_generator() {
             return self.generator(f, fun.body.code.clone());
         } else {
-            match self.block(&mut f, &fun.body.code)? {
+            let flow = if let Some(caller) = caller {
+                self.function_body_with_parent(&mut f, &fun.body.code, caller)
+            } else {
+                self.block(&mut f, &fun.body.code)
+            }?;
+            match flow {
                 Flow::Next => None,
                 Flow::Return(value) => Some(value),
                 _ => return Err("function flow".into()),

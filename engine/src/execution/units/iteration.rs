@@ -73,7 +73,7 @@ impl Request {
     ) -> R<Flow> {
         if keyword.s() == "while" {
             while yes(&self.eval(f, h)?)? {
-                match self.block(f, body)? {
+                match self.rooted_block(f, body)? {
                     Flow::Break => break,
                     v @ (Flow::Return(_) | Flow::Jump(_)) => return Ok(v),
                     _ => {}
