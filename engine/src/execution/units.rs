@@ -40,6 +40,9 @@ mod method_scope;
 mod shutdown;
 mod casts;
 mod call_arguments;
+mod integer_update;
+
+const UNIT_DEPTH_LIMIT: usize = 192;
 mod callback_contracts;
 mod call_trace;
 mod throwable_values;
@@ -365,12 +368,14 @@ impl Frame {
 struct Body {
     code: Code,
     generator: OnceCell<bool>,
+    integer_update: OnceCell<Option<integer_update::Plan>>,
 }
 impl Body {
     fn new(code: Code) -> Self {
         Self {
             code,
             generator: OnceCell::new(),
+            integer_update: OnceCell::new(),
         }
     }
     fn is_generator(&self) -> bool {
@@ -1189,7 +1194,7 @@ impl Request {
     }
     fn enter(&mut self, cost: usize) -> R<()> {
         self.work = self.work.checked_sub(cost).ok_or("unit work limit")?;
-        if self.depth >= 192 {
+        if self.depth >= UNIT_DEPTH_LIMIT {
             return Err("unit call limit".into());
         }
         self.depth += 1;

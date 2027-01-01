@@ -902,6 +902,11 @@ impl Request {
         arguments: call_arguments::Arguments, capture_return_reference: bool, caller: Option<&Frame>,
     ) -> R<V> {
         self.deprecate_callable(&fun.ctx,None)?;
+        if obj.is_some() && caller.is_none() && !capture_return_reference
+            && self.try_integer_reference_update(&fun, &arguments)
+        {
+            return Ok(V::Null);
+        }
         let args: Rc<[V]> = arguments.values.into();
         let trace_args = self.trace_arguments(&fun, &args)?;
         let named_trace = self.trace_named_arguments(&fun,&arguments.named)?;

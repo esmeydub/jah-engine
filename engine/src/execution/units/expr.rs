@@ -9,7 +9,7 @@ fn literal(raw: &str) -> R<V> {
         text(&decode(raw, false)?)
     }
 }
-fn global(n: &str) -> bool {
+pub(super) fn global(n: &str) -> bool {
     matches!(
         n,
         "$GLOBALS"
