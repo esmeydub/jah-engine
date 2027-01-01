@@ -280,6 +280,9 @@ impl<'a> Parser<'a> {
         }}
         let mut value=root;
         if let Some(n)=name{
+            if !quiet && self.handlers.is_some() {
+                return Err(self.error("property update with a diagnostic callback"));
+            }
             value=self.slot()?;
             self.emit(if quiet {I::QuietPropertyGet{dst:value,object:root,name:n.share(),mode:execution::QuietPropertyMode::Value}}else{I::PropertyGet{dst:value,object:root,name:n.share()}})?;
         }

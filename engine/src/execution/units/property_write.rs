@@ -96,8 +96,7 @@ impl Request {
         let value = if operator == "=" {
             value
         } else {
-            let current = self.property(frame, object, &name, Access::Read, true)?;
-            let current = self.dynamic_return(current)?;
+            let current = self.read_property_for_update(frame, object, &name)?;
             if operator == ".=" {
                 self.concat_values(frame, current, value)?
             } else {
@@ -138,16 +137,51 @@ impl Request {
         let name = self.field_name(frame, member)?;
         let object = receiver.read(self, frame)?;
         let object = self.property_write_object(object, &name, "increment/decrement")?;
-        let current = self.property(frame, object, &name, Access::Read, true)?;
-        let current = self.dynamic_return(current)?;
+        let class = self.object_class(&V::Object(object))?;
+        let current = self.read_property_for_update(frame, object, &name)?;
         if matches!((&current, increment), (V::Int(i64::MAX), true) | (V::Int(i64::MIN), false)) {
             let cell = self.property_reference_id(object, &name);
             let owner = super::property_references::Owner::Object { object, field: name.clone() };
             self.check_property_increment(Some(owner), cell, &current, increment)?;
         }
         let next = self.update_number(frame, &current, increment)?;
-        self.write_field(frame, object, &name, next.share())?;
+        let removed_during_warning = !increment
+            && matches!(current, V::Null)
+            && self.reflected_property_owner(&class, &name).is_none()
+            && self.method(&class, "__get").is_none()
+            && self.heap.property(object, name.as_bytes()).map_err(|_| "property update")?.is_none();
+        if !removed_during_warning {
+            self.write_field(frame, object, &name, next.share())?;
+        }
         Ok(Some(if prefix { next } else { current }))
+    }
+
+    fn read_property_for_update(&mut self, frame: &Frame, object: ObjectId, name: &str) -> R<V> {
+        let class = self.object_class(&V::Object(object))?;
+        let field = self.heap.property(object, name.as_bytes()).map_err(|_| "property update")?;
+        let missing = field.is_none_or(|value| matches!(value, V::Undefined));
+        if missing
+            && !self.lazy_objects.contains_key(&object)
+            && self.visible(object, name, frame)
+            && self.declared_field_contract(object, name).is_none()
+            && self.method(&class, "__get").is_none()
+            && self.method(&class, "__set").is_none()
+            && self.accessor(frame, object, name, false)?.is_none()
+            && self.accessor(frame, object, name, true)?.is_none()
+        {
+            self.check_field_write(frame, &class, object, name, false)?;
+            self.unit_warning(frame, None, &format!("Undefined property: {class}::${name}"))?;
+            // The handler may have installed a backing value before returning.
+            if let Some(value) = self.heap.property(object, name.as_bytes()).map_err(|_| "property update")? {
+                if !matches!(value, V::Undefined) {
+                    return Ok(value.share());
+                }
+            }
+            self.heap.set_property(object, &bytes(name)?, &V::Null).map_err(|_| "property update")?;
+            return Ok(V::Null);
+        }
+        let current = self.property(frame, object, name, Access::Read, true)?;
+        self.dynamic_return(current)
     }
 
     pub(super) fn property_write_object(

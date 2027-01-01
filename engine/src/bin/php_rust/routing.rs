@@ -51,6 +51,7 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
         | "class metadata or method domain invalid"
         | "unknown static instance method"
         | "compound assignment append unsupported"
+        | "property update with a diagnostic callback"
         | "late static return type unsupported"
         | "Throwable construction outside closed scalar method domain"
         | "arrow lexical variable not in enclosing scope"
