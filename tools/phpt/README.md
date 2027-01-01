@@ -1,0 +1,14 @@
+# Isolated PHPT workers / Trabajadores PHPT aislados
+
+Generate the worker adapter from the pinned laboratory runner. Pass the runner path and its SHA-256 from the laboratory input manifest, followed by a new output path. Invoke the generated adapter with the laboratory runner arguments and `--jobs 4`. Each PHPT uses its own directory, both array modes run in order, and reports retain catalog order.
+
+Genera el adaptador a partir del arnés fijado en el laboratorio. Pasa la ruta y el SHA-256 del arnés tomados del manifiesto de entradas, seguidos de una ruta de salida nueva. Ejecuta el adaptador con los argumentos del arnés del laboratorio y `--jobs 4`. Cada PHPT tiene su propio directorio, ambos modos se ejecutan en orden y los informes conservan el orden del catálogo.
+
+```text
+python3 build_parallel_runner.py RUNNER RUNNER_SHA256 NEW_ADAPTER
+python3 check_parallel_harness.py SERIAL_REPORT_DIR PARALLEL_REPORT_DIR
+```
+
+The audit compares catalog and test identities, verdicts, exit codes and expectation matches per mode. It reports differences in the observed equality of output between modes. In the R106 trial, the two affected cases use `random_int` and their expectations accept either result. The sequential run took 41.505 s and the four-worker run took 8.790 s on the same Release CLI. All 5,050 catalog entries matched by verdict.
+
+La auditoría compara la identidad del catálogo y de cada caso, el veredicto, el código de salida y la coincidencia con la expectativa por modo. También informa cambios en la igualdad observada de la salida entre modos. En la prueba de R106, los dos casos afectados usan `random_int` y sus expectativas admiten ambos resultados. Con la misma CLI Release, la ejecución secuencial tardó 41,505 s y la de cuatro trabajadores tardó 8,790 s. Coincidieron los veredictos de las 5.050 entradas.
