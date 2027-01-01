@@ -256,7 +256,7 @@ impl Decoder<'_> {
             Item::Enum(symbol) => {
                 let (class, name) = symbol
                     .rsplit_once(':')
-                    .ok_or("invalid serialized enum case")?;
+                    .ok_or_else(|| format!("Invalid enum name '{symbol}' (missing colon)"))?;
                 request.ensure(class)?;
                 let decl = request
                     .classes

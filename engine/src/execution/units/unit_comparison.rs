@@ -10,13 +10,6 @@ impl Request {
         left: V,
         right: V,
     ) -> R<V> {
-        if matches!(op, "==" | "!=")
-            && (matches!(&left, V::Bool(_)) || matches!(&right, V::Bool(_)))
-            && (matches!(&left, V::Object(id) if self.enum_object(*id))
-                || matches!(&right, V::Object(id) if self.enum_object(*id)))
-        {
-            return Ok(V::Bool((op == "==") == (yes(&left)? == yes(&right)?)));
-        }
         let mut visited = HashSet::new();
         let order = self.compare_object_values(frame, &left, &right, &mut visited, 0)?;
         Ok(match op {
@@ -57,6 +50,8 @@ impl Request {
         {
             return Ok(match (&left,&right) {
                 (V::Object(a), V::Object(b)) if a == b => Some(Ordering::Equal),
+                (V::Object(_), V::Null) => Some(Ordering::Greater),
+                (V::Null, V::Object(_)) => Some(Ordering::Less),
                 _ => None,
             });
         }

@@ -2,6 +2,42 @@
 use super::*;
 
 impl Request {
+    pub(super) fn resolve_global_constant(&mut self, frame: &Frame, spelling: &str) -> R<V> {
+        let name = qualify(&frame.ctx.ns, spelling);
+        if let Some(value) = self.declared.get(&name) {
+            return Ok(value.share());
+        }
+        if let Some(value) = self.constants.lookup(name.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
+            return Ok(value);
+        }
+        if !frame.ctx.ns.is_empty() && !spelling.contains('\\') {
+            if let Some(value) = self.declared.get(spelling) {
+                return Ok(value.share());
+            }
+            if let Some(value) = self.constants.lookup(spelling.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
+                return Ok(value);
+            }
+        }
+        self.raise_error(format!("Undefined constant \"{name}\""))
+    }
+
+    pub(super) fn construction_target(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
+        if let [token] = tokens {
+            let keyword = token.s();
+            if ["self", "parent", "static"].iter().any(|name| keyword.eq_ignore_ascii_case(name)) {
+                if frame.ctx.class.is_empty() {
+                    return self.raise_error(format!("Cannot access \"{keyword}\" when no class scope is active"));
+                }
+                if keyword.eq_ignore_ascii_case("parent")
+                    && self.classes.get(&frame.ctx.class.to_ascii_lowercase()).is_none_or(|class| class.base.is_empty())
+                {
+                    return self.raise_error("Cannot access \"parent\" when current class scope has no parent".into());
+                }
+            }
+        }
+        self.target(frame, tokens)
+    }
+
     pub(super) fn dynamic_class_constant(&mut self, frame: &Frame, class: &str, name: V) -> R<V> {
         let V::Bytes(name) = name else {
             let kind = self.value_type(&name)?;

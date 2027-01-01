@@ -186,6 +186,17 @@ impl Request {
             if c.kind == "enum" && s(case_tokens, 0) == "case" {
                 let name = at(case_tokens, 1)?.s();
                 if c.constants.contains_key(name) {
+                    let origin = composition.traits.iter().find_map(|trait_name| {
+                        self.classes.get(trait_name).filter(|decl| decl.constants.contains_key(name))
+                    });
+                    if let Some(origin) = origin {
+                        let class = &c.declared;
+                        let trait_name = &origin.declared;
+                        let line = h[0].source_line().unwrap_or(1);
+                        return self.composition_error(&env.ctx, line, format!(
+                            "Cannot use trait {trait_name}, because {trait_name}::{name} conflicts with enum case {class}::{name}"
+                        ));
+                    }
                     return Err("duplicate case".into());
                 }
                 if let Some(attrs) = super::reflection_attributes::Declaration::read(&member[..attributes_end], &env.ctx) {
@@ -251,6 +262,14 @@ impl Request {
                         c.member_comments.entry(name.clone()).or_insert_with(|| comment.clone());
                     }
                     for k in &base.constant_order {
+                        if c.enum_values.contains_key(k) {
+                            let class = &c.declared;
+                            let trait_name = &base.declared;
+                            let line = h[0].source_line().unwrap_or(1);
+                            return self.composition_error(&env.ctx, line, format!(
+                                "Cannot use trait {trait_name}, because {trait_name}::{k} conflicts with enum case {class}::{k}"
+                            ));
+                        }
                         let v = &base.constants[k];
                         if !c.modifiers.contains_key(k) {
                             if c.constants.insert(k.clone(), v.share()).is_none() {

@@ -16,6 +16,30 @@ pub(super) fn applies_with_heap(op: Op, a: &Value, b: &Value) -> bool {
     applies(op,a,b) || (matches!(op, Op::LooseEq | Op::LooseNe | Op::Spaceship | Op::Less | Op::LessEq | Op::Greater | Op::GreaterEq)
         && (matches!(a, Value::Object(_)) || matches!(b, Value::Object(_))))
 }
+/// Enum cases compare by identity. Null retains its ordinary ordering against objects.
+pub(super) fn enum_comparison(
+    op: Op, left: &Value, right: &Value, enum_mask: u64, heap: &Heap,
+) -> Result<Option<Value>, Error> {
+    if enum_mask == 0 || matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(None);
+    }
+    let is_enum = |value: &Value| -> Result<bool, Error> {
+        let Value::Object(object) = value else { return Ok(false); };
+        let tag = heap.object_class(*object)?;
+        Ok(tag > 0 && tag <= 64 && enum_mask & (1 << (tag - 1)) != 0)
+    };
+    if !is_enum(left)? && !is_enum(right)? {
+        return Ok(None);
+    }
+    let equal = matches!((left, right), (Value::Object(a), Value::Object(b)) if a == b);
+    Ok(Some(match op {
+        Op::LooseEq | Op::LessEq | Op::GreaterEq => Value::Bool(equal),
+        Op::LooseNe => Value::Bool(!equal),
+        Op::Spaceship => Value::Int(i64::from(!equal)),
+        _ => Value::Bool(false),
+    }))
+}
+
 fn charge(remaining: &mut usize, n: usize) -> Result<(), Error> {
     *remaining = remaining.checked_sub(n).ok_or(Error::ResourceLimit)?;
     Ok(())

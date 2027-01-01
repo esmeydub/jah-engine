@@ -2633,13 +2633,11 @@ fn execute_into<'a>(
                 }else if array_union::applies(*op,a,b) {
                     array_union::union(a,b,dst==left,&mut array_union_remaining)?
                 } else if array_compare::applies_with_heap(*op,a,b) {
-                    let distinct_enum=if let (Value::Object(x),Value::Object(y))=(a,b){
-                        let tag=heap.object_class(*x)?;
-                        x!=y&&tag>0&&tag<=64&&source.is_some_and(|s|s.layout.enum_mask&(1u64<<(tag-1))!=0)
-                    }else{false};
-                    if distinct_enum {
-                        if *op==Op::Spaceship {Value::Int(1)}else{Value::Bool(*op==Op::LooseNe)}
-                    }else{array_compare::compare_with_heap(*op,a,b,&mut comparison_remaining,limits.string_bytes,&heap)?}
+                    let enum_mask = source.map_or(0, |context| context.layout.enum_mask);
+                    match array_compare::enum_comparison(*op, a, b, enum_mask, &heap)? {
+                        Some(comparison) => comparison,
+                        None => array_compare::compare_with_heap(*op,a,b,&mut comparison_remaining,limits.string_bytes,&heap)?,
+                    }
                 } else if strict_array::applies(*op,a,b) {
                     if strict_array::carries_identity(a,b) {
                         match strict_array::compare_references(*op,a,b,&heap,&mut comparison_remaining) {

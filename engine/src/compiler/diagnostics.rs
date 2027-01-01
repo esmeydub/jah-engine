@@ -1562,6 +1562,28 @@ impl Tree<'_> {
                 }
             }
         }
+        if k == Scope && matches!(n, Name(_) | Class) {
+            let mut end = i + 2;
+            if matches!(self.k(end), Member | Ls) {
+                loop {
+                    match self.k(end) {
+                        Member => end += 2,
+                        Ls if self.pair[end] > end => end = self.pair[end] + 1,
+                        _ => break,
+                    }
+                }
+                let mut start = i - 1;
+                while start > 0 && self.is(start - 1, "\\") {
+                    start = start.saturating_sub(2);
+                }
+                if (unset && matches!(self.k(end), Rp | Comma))
+                    || write(self.k(end))
+                    || start > 0 && matches!(self.k(start - 1), Inc | Dec)
+                {
+                    return self.fatal(i, "Cannot use temporary expression in write context");
+                }
+            }
+        }
         if k == NullsafeMember {
             let start = (1..i)
                 .rev()

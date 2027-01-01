@@ -1593,7 +1593,7 @@ impl Request {
                     }
                 }
                 let class = if i == plain_end {
-                    self.target(f, names)?
+                    self.construction_target(f, names)?
                 } else {
                     self.eval(f, &t[start..i])?
                 };
@@ -2122,24 +2122,7 @@ impl Request {
                             .and_then(Path::to_str)
                             .ok_or("directory")?,
                     )?,
-                    _ if self.declared.contains_key(&qualify(&f.ctx.ns, &name)) => {
-                        lookup(&self.declared, &qualify(&f.ctx.ns, &name))
-                    }
-                    _ if self.declared.contains_key(short) => lookup(&self.declared, short),
-                    _ => {
-                        let exposed = if short.starts_with('\\') {
-                            short.trim_start_matches('\\')
-                        } else {
-                            short
-                        };
-                        match self.constants.lookup(exposed.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
-                            Some(value) => value,
-                            None => {
-                                let resolved = qualify(&f.ctx.ns, short);
-                                return self.raise_error(format!("Undefined constant \"{resolved}\""));
-                            }
-                        }
-                    }
+                    _ => self.resolve_global_constant(f, name)?,
                 }
             }
         };
@@ -2156,6 +2139,9 @@ impl Request {
                         return self.raise_error("Cannot use [] for reading".into());
                     }
                     let k = self.eval(f, t[i].body())?;
+                    if matches!(v, V::Object(_)) && !self.resolving_constants.is_empty() {
+                        return self.raise_error("Cannot use [] on objects in constant expression".into());
+                    }
                     if matches!(v, V::Object(_))
                         && self.is_a(&self.object_class(&v)?, "ArrayAccess")
                     {
