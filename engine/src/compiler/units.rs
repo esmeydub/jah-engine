@@ -270,10 +270,29 @@ fn binary(raw: &[u8], literal: LiteralKind, pos: usize) -> Result<Spelling, Stri
 
 pub(crate) type DocComments = Rc<[(u32, Rc<[u8]>)]>;
 
+pub(crate) fn source_lines(bytes: &[u8]) -> Rc<[u32]> {
+    let mut lines = vec![0];
+    for (offset, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' || (*byte == b'\r' && bytes.get(offset + 1) != Some(&b'\n')) {
+            lines.push(offset as u32 + 1);
+        }
+    }
+    lines.into()
+}
+
+fn needs_load_preflight(word: &str) -> bool {
+    matches!(word, "class" | "trait" | "interface" | "enum" | "namespace" | "use" | "declare")
+        || word.eq_ignore_ascii_case("function")
+        || word.eq_ignore_ascii_case("unset")
+}
+
+
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub code: Code,
     pub globals: bool,
+    pub line_starts: Rc<[u32]>,
+    pub needs_load_preflight: bool,
     pub comments: DocComments,
     pub block_ends: Rc<[(u32, u32)]>,
     pub anonymous_classes: Rc<[u32]>,
@@ -369,6 +388,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
         })
     };
     let mut globals = false;
+    let mut load_preflight = false;
     let prepared = super::document::prepare_all(&docs).map_err(|e| e.message)?;
     // Mano Amiga: keep every open group's prefix in one scratch vector.
     // Closing a group consumes only its suffix, leaving capacity for siblings.
@@ -554,6 +574,7 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
             }
             _ => punctuation(kind, tail)?,
         };
+        load_preflight |= needs_load_preflight(spelling.as_str());
         active.push(Item {
             spelling,
             pos: t.pos as u32,
@@ -566,6 +587,8 @@ fn prepare(source: &[u8], owner: Option<&Rc<String>>) -> Result<Prepared, String
     Ok(Prepared {
         code: active.into(),
         globals,
+        line_starts: source_lines(source),
+        needs_load_preflight: load_preflight,
         comments,
         block_ends: block_ends.into(),
         anonymous_classes: anonymous_classes.into(),

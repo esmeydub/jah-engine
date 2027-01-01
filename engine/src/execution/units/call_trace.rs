@@ -44,7 +44,7 @@ pub(super) struct Raised {
 
 struct Source {
     file: Rc<PathBuf>,
-    lines: Vec<u32>,
+    lines: Rc<[u32]>,
     strict: bool,
     comments: crate::compiler::units::DocComments,
     block_ends: Rc<[(u32, u32)]>,
@@ -64,12 +64,10 @@ pub(super) struct CallTrace {
 
 impl CallTrace {
     pub(super) fn source(&mut self, file: Rc<PathBuf>, bytes: &[u8]) -> usize {
-        let mut lines = vec![0];
-        for (offset, byte) in bytes.iter().enumerate() {
-            if *byte == b'\n' || (*byte == b'\r' && bytes.get(offset + 1) != Some(&b'\n')) {
-                lines.push(offset as u32 + 1);
-            }
-        }
+        self.source_with_lines(file, crate::compiler::units::source_lines(bytes))
+    }
+
+    pub(super) fn source_with_lines(&mut self, file: Rc<PathBuf>, lines: Rc<[u32]>) -> usize {
         let source = self.sources.len();
         self.sources.push(Source {
             file,

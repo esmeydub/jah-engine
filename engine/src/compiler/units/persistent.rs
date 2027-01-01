@@ -41,7 +41,7 @@ fn charge(code: &Code) -> usize {
 
 impl Cache {
     fn insert(&mut self, key: Rc<String>, unit: Prepared, count: usize, limit: usize) {
-        let weight = key.capacity() + 128 + charge(&unit.code);
+        let weight = key.capacity() + 128 + charge(&unit.code) + std::mem::size_of_val(&*unit.line_starts);
         if weight > limit || self.entries.try_reserve(1).is_err() {
             self.skipped += 1;
             return;

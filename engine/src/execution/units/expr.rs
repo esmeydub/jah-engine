@@ -1193,8 +1193,12 @@ impl Request {
             "require" | "require_once" | "include" | "include_once"
         ) {
             let name = self.eval(f, &t[1..])?;
-            let name = string(&self.cast_value(f, "string", name)?)?;
-            return self.include_file(f, first, &name);
+            let name = self.cast_value(f, "string", name)?;
+            if let V::Bytes(bytes) = &name {
+                let path = std::str::from_utf8(bytes.as_bytes()).map_err(|_| "string encoding")?;
+                return self.include_file(f, first, path);
+            }
+            return self.include_file(f, first, &string(&name)?);
         }
         if callable_kind == "fn" {
             let n = seek(t, "=>")?;

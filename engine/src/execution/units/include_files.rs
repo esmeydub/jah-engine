@@ -100,15 +100,24 @@ mod pinned {
     use std::{
         fs::{self, OpenOptions},
         io,
-        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        os::{
+            fd::AsRawFd,
+            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        },
     };
 
     // Linux O_PATH on x86-64 and AArch64. Opening the path alone does not
     // read file contents or open FIFOs or devices for I/O.
     const O_PATH: i32 = 0o10000000;
 
-    fn proc_path(file: &File) -> PathBuf {
-        Path::new("/proc/self/fd").join(file.as_raw_fd().to_string())
+    fn proc_path<'a>(file: &File, path: &'a mut [u8; 32]) -> &'a Path {
+        const PREFIX: &[u8] = b"/proc/self/fd/";
+        let mut decimal = [0; 20];
+        let number = crate::execution::integer_bytes(i64::from(file.as_raw_fd()), &mut decimal);
+        let end = PREFIX.len() + number.len();
+        path[..PREFIX.len()].copy_from_slice(PREFIX);
+        path[PREFIX.len()..end].copy_from_slice(number);
+        Path::new(std::ffi::OsStr::from_bytes(&path[..end]))
     }
 
     pub(super) fn resolve(candidate: &Path) -> Option<(PathBuf, File)> {
@@ -117,7 +126,7 @@ mod pinned {
             .custom_flags(O_PATH)
             .open(candidate)
             .ok()?;
-        let path = fs::read_link(proc_path(&descriptor)).ok()?;
+        let path = fs::read_link(proc_path(&descriptor, &mut [0; 32])).ok()?;
         // An unavailable procfs, non-path handle, or deleted file falls
         // through to standard canonicalization and its ordinary errors.
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
@@ -127,7 +136,7 @@ mod pinned {
     }
 
     pub(super) fn open(descriptor: &File) -> io::Result<File> {
-        File::open(proc_path(descriptor))
+        File::open(proc_path(descriptor, &mut [0; 32]))
     }
 }
 
@@ -168,11 +177,13 @@ impl Request {
         path: Rc<PathBuf>,
         data: Vec<u8>,
     ) -> R<V> {
-        let origin = self.call_trace.source(path.clone(), &data);
         let unit = self
             .units
             .prepare(data)
             .map_err(|e| format!("{} {e}", path.display()))?;
+        let origin = self
+            .call_trace
+            .source_with_lines(path.clone(), unit.line_starts.clone());
         self.call_trace.register_declarations(origin, &unit);
         let old = std::mem::replace(
             &mut f.ctx,
@@ -190,8 +201,10 @@ impl Request {
                 }
                 self.collect_at = self.depth + 1;
             }
-            self.validate_unit_initializers(&f.ctx, &unit.code)?;
-            self.index_functions(&f.ctx, &unit.code)?;
+            if unit.needs_load_preflight {
+                self.validate_unit_initializers(&f.ctx, &unit.code)?;
+                self.index_functions(&f.ctx, &unit.code)?;
+            }
             self.block(f, &unit.code)
         })();
         self.collect_at = level;

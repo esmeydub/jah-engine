@@ -847,12 +847,12 @@ fn execute_request(
         req.globals.insert(k.into(), V::Array(req.array()));
     }
     let mut frame = Frame { entry: true, ..Frame::default() };
-    let origin = req.call_trace.source(file.clone(), &source);
+    let unit = req.units.prepare(source)?;
+    let origin = req.call_trace.source_with_lines(file.clone(), unit.line_starts.clone());
     frame.ctx.source = Some(origin);
     frame.ctx.file = file;
     frame.vars.insert("$argc".into(), V::Int(1));
     frame.vars.insert("$argv".into(), req.list(&[text(&frame.ctx.file.to_string_lossy())?])?);
-    let unit = req.units.prepare(source)?;
     req.call_trace.register_declarations(origin, &unit);
     req.observes_collection = gc_boundaries::mentions_collection(&unit.code);
     req.tracks_finalizer_boundaries = gc_boundaries::declares_destructor(&unit.code);

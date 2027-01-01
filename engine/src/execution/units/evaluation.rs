@@ -38,7 +38,10 @@ impl Request {
             site.source_line().unwrap_or(1)
         ));
         let file = Rc::new(std::path::PathBuf::from(file));
-        let origin = self.call_trace.source(file.clone(), &code);
+        let origin = match &unit {
+            Ok(unit) => self.call_trace.source_with_lines(file.clone(), unit.line_starts.clone()),
+            Err(_) => self.call_trace.source(file.clone(), &code),
+        };
         let needs_parser_check = unit.as_ref().map_or(true, |unit| unit.code.iter().any(|token| {
             matches!(token.s(), "function" | "class" | "enum" | "interface" | "trait")
         }));
