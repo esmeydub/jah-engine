@@ -32,6 +32,7 @@ fn signature(name: &str) -> Option<Signature> {
         "array_merge" | "array_diff_key" | "array_intersect_key" | "array_replace" => Signature::PositionalOnly,
         "call_user_func" => Signature::Callback,
         "assert" => Signature::Assertion,
+        "exit" | "die" => Signature::Fixed(&[("status", Int(0))]),
         _ => return None,
     })
 }

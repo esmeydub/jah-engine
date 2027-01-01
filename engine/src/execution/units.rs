@@ -853,7 +853,7 @@ fn execute_request(
     let mut status = req.run_shutdown(status)?;
     for _ in 0..4096 {
         if req.skip_finalizers { break; }
-        let Some(id) = req.finalizers().pop() else {
+        let Some(id) = req.finalizers(false).pop() else {
             break;
         };
         let outcome = req.destruct(id);
@@ -862,7 +862,7 @@ fn execute_request(
             status = code;
         }
     }
-    if !req.skip_finalizers && !req.finalizers().is_empty() {
+    if !req.skip_finalizers && !req.finalizers(false).is_empty() {
         return Err("destructor limit".into());
     }
     if !req.skip_finalizers {
@@ -960,8 +960,11 @@ impl Request {
         self.thrown = Some(self.new_object("Error", vec![text(&msg)?])?);
         Err(msg)
     }
-    fn finalizers(&self) -> Vec<ObjectId> {
-        if self.fibers.is_empty() && !self.classes.values().any(|c| c.methods.contains_key("__destruct")) {
+    fn finalizers(&self, collect: bool) -> Vec<ObjectId> {
+        let close_generators = collect && self.observes_collection && !self.generators.is_empty();
+        if !close_generators && self.fibers.is_empty()
+            && !self.classes.values().any(|c| c.methods.contains_key("__destruct"))
+        {
             return Vec::new();
         }
         let mut ids: Vec<_> = self
@@ -970,6 +973,7 @@ impl Request {
             .filter_map(|(id, c)| {
                 (!self.finalized.contains(id) && !self.lazy_objects.contains_key(id)
                     && (self.fibers.get(id).is_some_and(fibers::State::needs_close)
+                        || close_generators && self.generators.get(id).is_some_and(generators::Generator::needs_close)
                         || self.method(c, "__destruct").is_some()))
                     .then_some(*id)
             })
@@ -981,6 +985,9 @@ impl Request {
         self.finalized.insert(id);
         if self.fibers.get(&id).is_some_and(fibers::State::needs_close) {
             return self.force_close_fiber(id);
+        }
+        if self.generators.get(&id).is_some_and(generators::Generator::needs_close) {
+            return self.force_close_generator(id);
         }
         self.dispatch(&Frame::default(), &V::Object(id), "__destruct", vec![])?;
         Ok(())
@@ -1061,8 +1068,14 @@ impl Request {
             for holder in self.spl.values() {
                 roots.extend(&holder.inner)
             }
-            for g in self.generators.values() {
-                g.roots(&mut roots)
+            for (&owner, generator) in &self.generators {
+                if self.observes_collection {
+                    let mut values = Vec::new();
+                    generator.roots(&mut values);
+                    owned.extend(values.into_iter().map(|value| (owner, value)));
+                } else {
+                    generator.roots(&mut roots);
+                }
             }
             for (items, _) in self.iterators.values() {
                 for (k, v) in items {
@@ -1104,7 +1117,7 @@ impl Request {
             for call in &self.shutdown {
                 call.roots(&mut roots);
             }
-            let finalizers = self.finalizers();
+            let finalizers = self.finalizers(true);
             let result = if self.observes_collection || count.is_some() {
                 self.heap.collect_unit_cycles(roots, entries, &owned, &finalizers, self.work, preserve_cycles, count.as_deref_mut())
             } else {
@@ -1604,7 +1617,7 @@ impl Request {
                     return Ok(Flow::Return(result))
                 }
                 "goto" if body.len()==1 && control::label(body[0].s()) => return Ok(Flow::Jump(body[0].s().into())),
-                "exit" | "die" => return self.terminate(f,body),
+                name if control::exit_name(name) && !control::exit_callable(body) => return self.terminate(f, body),
                 "continue" => return Ok(Flow::Continue),
                 "break" => return Ok(Flow::Break),
                 "echo" | "print" => {

@@ -1,6 +1,8 @@
 //! Suspended PHP calls. The continuation owns its frame and the unfinished
 //! blocks. Each pull runs up to one yield, including inside delegated loops.
 use super::*;
+
+mod lifecycle;
 pub(super) fn yields(t: &Tokens) -> bool {
     let mut i = 0;
     while i < t.len() {
@@ -87,9 +89,14 @@ impl Generator {
         Self { frame, stack: vec![Step::Block(body, 0)], item: None, index: -1, count: 0, result: None, implicit_result: false, aborted: false, fiber_trace_args: Some(trace_args), yields_reference: false, trace_args: None }
     }
 
+    pub(super) fn needs_close(&self) -> bool {
+        self.result.is_none() && self.stack.iter().any(|step| matches!(step, Step::Finally(_)))
+    }
+
     pub(super) fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
         r.extend(self.frame.vars.values());
         r.extend(self.frame.args.iter());
+        r.extend(self.frame.declared_constants.values());
         if let Some(args) = &self.trace_args {
             r.extend(args.iter());
         }
@@ -486,43 +493,6 @@ impl Request {
             },
             _ => Err(format!("unknown generator method {name}")),
         }
-    }
-    pub(super) fn close_generators(&mut self, shutdown: bool) -> R<()> {
-        let mut ids: Vec<_> = self
-            .generators
-            .keys()
-            .copied()
-            .filter(|id| shutdown || !self.heap.is_live(*id))
-            .collect();
-        ids.sort_by_key(|id| {
-            std::cmp::Reverse(self.heap.object_display_handle(*id).unwrap_or_default())
-        });
-        for id in ids {
-            if let Some(mut g) = self.generators.remove(&id) {
-                if g.result.is_none() {
-                    self.gen_return(&mut g, V::Null)?
-                }
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn gen_return(&mut self, g: &mut Generator, value: V) -> R<()> {
-        g.item = None;
-        let mut result = value;
-        while let Some(step) = g.stack.pop() {
-            match step {
-                Step::Finally(body) => {
-                    if let Flow::Return(value) = self.block(&mut g.frame,&body)? {
-                        result = value;
-                    }
-                }
-                Step::FiberCall(mut child) => self.close_fiber_call(&mut child)?,
-                _ => {}
-            }
-        }
-        g.result = Some(result);
-        g.frame = Frame::default();
-        Ok(())
     }
     pub(super) fn gen_catch(&mut self, g: &mut Generator, mut value: V) -> R<()> {
         let mut class = self.object_class(&value)?;

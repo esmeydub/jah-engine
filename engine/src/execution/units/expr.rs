@@ -1094,7 +1094,7 @@ impl Request {
             self.emit_value(f, value)?;
             return Ok(V::Int(1));
         }
-        if (first.eq_ignore_ascii_case("exit") || first.eq_ignore_ascii_case("die"))
+        if control::exit_name(first) && !control::exit_callable(&t[1..])
             && (t.len() == 1 || t.len() == 2 && s(t, 1) == "(")
         {
             return self.terminate(f, &t[1..]).map(|_| V::Null);
@@ -1724,7 +1724,7 @@ impl Request {
                             let id = self.heap.object().map_err(|_| "closure limit")?;
                             self.objects.insert(id, "Closure".into());
                             self.named_callbacks
-                                .insert(id, (f.ctx.clone(), short.into()));
+                                .insert(id, (f.ctx.clone(), if control::exit_name(short) { "exit" } else { short }.into()));
                             V::Object(id)
                         }
                     }

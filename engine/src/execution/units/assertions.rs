@@ -90,7 +90,8 @@ fn expression_label(tokens: &Tokens, depth: usize) -> R<String> {
     let mut label = String::new();
     let mut previous = "";
     let mut new_class = false;
-    for token in tokens {
+    let mut tokens = tokens.iter().peekable();
+    while let Some(token) = tokens.next() {
         let word = token.s();
         if new_class && word != "(" && word != "\\" && previous != "new" && previous != "\\" {
             label.push_str("()");
@@ -115,6 +116,18 @@ fn expression_label(tokens: &Tokens, depth: usize) -> R<String> {
             if !label.is_empty() && !label.ends_with(' ') {
                 label.push(' ');
             }
+        }
+        if matches!(word.to_ascii_lowercase().as_str(), "exit" | "die")
+            && !matches!(previous, "->" | "?->" | "::" | "\\" | "function" | "const")
+        {
+            label.push_str("\\exit(");
+            if tokens.peek().is_some_and(|args| args.s() == "(") {
+                let args = tokens.next().expect("peeked argument group");
+                label.push_str(&expression_label(args.body(), depth + 1)?);
+            }
+            label.push(')');
+            previous = ")";
+            continue;
         }
         match word {
             "(" | "[" | "{" => {

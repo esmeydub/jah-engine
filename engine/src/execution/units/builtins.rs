@@ -260,6 +260,7 @@ impl Request {
         };
         let name = lower.as_str();
         match lower.as_str() {
+            "exit" | "die" => self.terminate_native(f, args),
             "max" | "min" if args.len() >= 2 => {
                 let mut best = &args[0];
                 for candidate in &args[1..] {

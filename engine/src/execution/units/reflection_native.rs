@@ -18,6 +18,7 @@ pub(super) fn parameter_specs(name: &str) -> &'static [NativeParameter] {
     match name {
         "sin" | "cos" | "is_finite" | "is_infinite" | "is_nan" => const { &[required("num", "float")] },
         "strlen" => const { &[required("string", "string")] },
+        "exit" | "die" => const { &[optional("status", "string|int")] },
         "str_pad" => const { &[required("string", "string"), required("length", "int"), optional("pad_string", "string"), optional("pad_type", "int")] },
         "substr" => const { &[required("string", "string"), required("offset", "int"), optional("length", "?int")] },
         "iterator_to_array" => const { &[required("iterator", "Traversable|array"), optional("preserve_keys", "bool")] },

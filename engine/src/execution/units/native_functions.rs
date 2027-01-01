@@ -58,6 +58,8 @@ functions!(
     "error_clear_last",
     "error_get_last",
     "error_reporting",
+    "exit",
+    "die",
     "extract",
     "fclose",
     "feof",
