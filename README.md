@@ -8,7 +8,7 @@ JAH Engine is an experimental PHP runtime built in safe Rust. Its own compiler, 
 
 ### Build and run
 
-Use a current stable Rust toolchain with Cargo on Linux. The engine has no third-party Cargo dependencies. From the repository root, verify the 1,617 engine files and run a sample that prints `50000`.
+Use a current stable Rust toolchain with Cargo on Linux. The engine has no third-party Cargo dependencies. From the repository root, verify the engine files against the manifest and run a sample that prints `50000`.
 
 ```sh
 sha256sum --quiet -c ENGINE.sha256
@@ -16,11 +16,11 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### R105 results
+### R106 results
 
-In the maintainer's laboratory, R105 passes **3,446 of 4,920 PHPT cases (70.04%)** with PHP 8.4.27 expectations in both array modes. It adds 490 cases over R104 and preserves all 2,956 R104 passes. The laboratory also recorded 2,781 Rust tests in Release and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight.
+In the maintainer's laboratory, R106 passes **3,938 of 4,920 PHPT cases (80.04%)** against PHP 8.4.27 expectations in both array modes. It adds 492 passes over R105 and retains all 3,446 R105 passes. The same Release build passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight, including `GET /ping` in both array modes.
 
-The compatibility total uses the fixed catalog, which includes 310 cases awaiting test harness support. The report contains median CLI times for 17 workloads compared with R104 and PHP 8.4.27. [R105 compatibility and performance report](docs/r105-php-compatibility.md#english)
+The fixed catalog includes 167 cases awaiting harness support. The report compares median and 95th-percentile CLI times for 17 workloads against R105 and PHP 8.4.27. [R106 compatibility and performance report](docs/r106-php-compatibility.md#english) · [R105 report](docs/r105-php-compatibility.md#english)
 
 ### Tests and documentation
 
@@ -30,7 +30,7 @@ bash tools/verify-r105.sh --rust-tests
 
 From the repository root, the command runs the public Rust suite and verifies exact CLI output for three PHP programs in both array modes. Run it without `--rust-tests` for the CLI checks alone. [Public R105 verification](docs/r105-public-verification.md#english)
 
-For incremental development, run `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` in `engine`. Use `python3 tools/group_tests.py` to verify the integration test inventory. Reproducing the PHPT, framework and performance results requires the external laboratory with its pinned inputs and reference binaries.
+For incremental development, run `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` in `engine`. Use `python3 engine/tools/group_tests.py` from the repository root to verify the integration test inventory. Reproducing the PHPT, framework and performance results requires the external laboratory with its pinned inputs and reference binaries.
 
 - [Source](engine/src) · [Tests](engine/tests) · [Fixtures](engine/fixtures) · [Technical notes](docs/README.md)
 - [Historical R87 benchmarks](benchmark/INFORME.md#english) · [R87 protocol](benchmark/PROTOCOLO.md#english) · [PHP workloads](benchmark)
@@ -48,7 +48,7 @@ JAH Engine es un motor experimental de PHP escrito en Rust seguro. Su compilador
 
 ### Compilar y ejecutar
 
-Usa una versión estable reciente de Rust con Cargo en Linux. El motor no requiere dependencias externas de Cargo. Desde la raíz del repositorio, verifica los 1.617 archivos del motor y ejecuta un ejemplo que imprime `50000`.
+Usa una versión estable reciente de Rust con Cargo en Linux. El motor no requiere dependencias externas de Cargo. Desde la raíz del repositorio, verifica los archivos del motor con el manifiesto y ejecuta un ejemplo que imprime `50000`.
 
 ```sh
 sha256sum --quiet -c ENGINE.sha256
@@ -56,11 +56,11 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### Resultados de R105
+### Resultados de R106
 
-En el laboratorio del mantenedor, R105 aprueba **3.446 de 4.920 PHPT (70,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Suma 490 casos frente a R104 y conserva sus 2.956 aprobaciones. El laboratorio también registró 2.781 pruebas de Rust en Release y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight.
+En el laboratorio del mantenedor, R106 aprueba **3.938 de 4.920 PHPT (80,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Suma 492 aprobaciones frente a R105 y conserva sus 3.446 casos aprobados. La misma compilación Release pasó 2.781 pruebas Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight, incluida la petición `GET /ping` en ambos modos.
 
-El catálogo fijo incluye 310 casos pendientes de soporte en el arnés. El informe recoge las medianas de 17 cargas CLI comparadas con R104 y PHP 8.4.27. [Informe de compatibilidad y rendimiento de R105](docs/r105-php-compatibility.md#español)
+El catálogo fijo incluye 167 casos pendientes de soporte en el arnés. El informe compara las medianas y los percentiles 95 de 17 cargas CLI con R105 y PHP 8.4.27. [Informe de compatibilidad y rendimiento de R106](docs/r106-php-compatibility.md#español) · [Informe de R105](docs/r105-php-compatibility.md#español)
 
 ### Pruebas y documentación
 
@@ -70,7 +70,7 @@ bash tools/verify-r105.sh --rust-tests
 
 Desde la raíz del repositorio, el comando ejecuta la suite pública de Rust y comprueba la salida exacta de tres programas PHP por CLI en ambos modos de arrays. Ejecútalo sin `--rust-tests` si solo necesitas las comprobaciones de CLI. [Verificación pública de R105](docs/r105-public-verification.md#español)
 
-Para desarrollo incremental, ejecuta `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` en `engine`. Usa `python3 tools/group_tests.py` para comprobar el inventario de pruebas de integración. Reproducir los resultados de PHPT, frameworks y rendimiento requiere el laboratorio externo con sus entradas y binarios de referencia fijados.
+Para desarrollo incremental, ejecuta `CARGO_INCREMENTAL=1 cargo test --profile desarrollo --offline --locked` en `engine`. Usa `python3 engine/tools/group_tests.py` desde la raíz del repositorio para comprobar el inventario de pruebas de integración. Reproducir los resultados de PHPT, frameworks y rendimiento requiere el laboratorio externo con sus entradas y binarios de referencia fijados.
 
 - [Código](engine/src) · [Pruebas](engine/tests) · [Ejemplos](engine/fixtures) · [Notas técnicas](docs/README.md)
 - [Rendimiento histórico de R87](benchmark/INFORME.md#español) · [Protocolo de R87](benchmark/PROTOCOLO.md#español) · [Cargas PHP](benchmark)
