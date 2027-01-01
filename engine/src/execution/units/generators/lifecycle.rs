@@ -42,9 +42,14 @@ impl Request {
                 }
                 Step::FiberCall(mut child) => self.close_fiber_call(&mut child)?,
                 Step::GeneratorCall(child) => self.close_generator_call(&child)?,
-                Step::Delegate(Cursor::Object(_, _, _, _, Some(child)), _)
-                | Step::DelegatedExpression(Cursor::Object(_, _, _, _, Some(child)), _)
-                    => self.close_generator_call(&child)?,
+                Step::Delegate(Cursor::Object(_, _, _, _, activation), _)
+                | Step::DelegatedExpression(Cursor::Object(_, _, _, _, activation), _) => {
+                    match activation {
+                        CursorActivation::Idle => {}
+                        CursorActivation::Generator(child) => self.close_generator_call(&child)?,
+                        CursorActivation::Iterator(child) => self.close_iterator_call(*child)?,
+                    }
+                }
                 _ => {}
             }
         }

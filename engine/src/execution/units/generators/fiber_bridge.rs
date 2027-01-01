@@ -27,7 +27,7 @@ pub(in crate::execution::units) struct Pending {
     site: Option<call_trace::Site>,
     owner: ObjectId,
     external: bool,
-    pub(super) delivery: fibers::Delivery,
+    pub(in crate::execution::units) delivery: fibers::Delivery,
 }
 
 impl Pending {
@@ -46,7 +46,7 @@ impl Pending {
 }
 
 impl Request {
-    pub(super) fn prepare_generator_call(
+    pub(in crate::execution::units) fn prepare_generator_call(
         &mut self, frame: &mut Frame, statement: &Tokens,
     ) -> R<Option<Pending>> {
         let Some(V::Object(owner)) = self.active_fibers.last().map(V::share) else { return Ok(None) };
@@ -195,9 +195,9 @@ impl Request {
         };
         let id = *id;
         if !self.generators.contains_key(&id) {
-            return self.pull(cursor, sent).map(Pull::Ready);
+            return self.pull_fiber_iterator(cursor, sent);
         }
-        let (mut pending, input) = if let Some(pending) = stored.take() {
+        let (mut pending, input) = if let CursorActivation::Generator(pending) = std::mem::take(stored) {
             (pending, sent)
         } else {
             let method = if !*started { "current" } else if sent.is_some() { "send" } else { "next" };
@@ -220,7 +220,7 @@ impl Request {
                 .and_then(|generator| generator.item.as_ref())
                 .map(|(key, value)| (key.share(), value.share())))),
             Progress::Suspended(value) => {
-                *stored = Some(pending);
+                *stored = CursorActivation::Generator(pending);
                 Ok(Pull::Suspended(value))
             }
         }

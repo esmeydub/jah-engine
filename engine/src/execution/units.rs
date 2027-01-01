@@ -65,6 +65,7 @@ mod gc_boundaries;
 mod generator_expressions;
 mod fibers;
 mod fiber_calls;
+mod fiber_arguments;
 mod iteration;
 mod introspection;
 mod interpolation;

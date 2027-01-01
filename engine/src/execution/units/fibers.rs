@@ -31,6 +31,7 @@ pub(super) enum Delivery {
     Echo,
     Operation(&'static str, V, Box<Self>),
     Invoke(String, Option<u32>, Box<Self>),
+    Arguments(Box<fiber_arguments::Invocation>, fiber_arguments::Argument),
 }
 
 impl Delivery {
@@ -41,6 +42,7 @@ impl Delivery {
                 next.roots(roots);
             }
             Self::Invoke(_, _, next) => next.roots(roots),
+            Self::Arguments(call, _) => call.roots(roots),
             _ => {}
         }
     }
@@ -61,6 +63,20 @@ pub(super) fn delivery(stmt: &Tokens) -> (&Tokens, Delivery) {
             }
         }
     }
+}
+
+pub(super) fn split_echo_outputs(statement: &Tokens, semicolon: &T) -> Option<Code> {
+    let [keyword, operands @ ..] = statement else { return None };
+    if keyword.s() != "echo" || seek(operands, ",").is_err() {
+        return None;
+    }
+    let mut statements = Vec::new();
+    for operand in parts(operands) {
+        statements.push(keyword.clone());
+        statements.extend_from_slice(operand);
+        statements.push(semicolon.clone());
+    }
+    Some(statements.into())
 }
 
 impl Request {

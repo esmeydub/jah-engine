@@ -69,6 +69,8 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
         | "unsupported operation in global constant expression"
         | "expected literal array in constant unpack"
         | "reference append unsupported"
+        | "foreach reference requires distinct named root and destinations"
+        | "classes outside closed element reference domain"
         | "unknown function"
         | "expected method name"
         | "expected function name"

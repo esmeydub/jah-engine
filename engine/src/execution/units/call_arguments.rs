@@ -293,7 +293,7 @@ impl Request {
         Ok(binding.arguments)
     }
 
-    fn reference_argument_error<T>(
+    pub(super) fn reference_argument_error<T>(
         &mut self, callable: &Function, destination: &Destination, binding: &Binding,
     ) -> R<T> {
         let slots = callable.params.slots();

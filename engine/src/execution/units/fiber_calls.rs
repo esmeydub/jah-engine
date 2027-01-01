@@ -54,7 +54,7 @@ impl Pending {
 }
 
 impl Request {
-    fn reaches_suspend(
+    pub(super) fn reaches_suspend(
         &self,
         scope: &Context,
         code: &Tokens,
@@ -186,6 +186,28 @@ impl Request {
                 return Err(error);
             }
         };
+        self.prepare_fiber_function(function, &called, receiver, arguments, target, reporting).map(Some)
+    }
+
+    pub(super) fn prepared_named_fiber_call(
+        &mut self, function: Rc<Function>, arguments: call_arguments::Arguments, delivery: fibers::Delivery,
+    ) -> R<Pending> {
+        self.prepare_fiber_function(function, "", None, arguments, delivery, None)
+    }
+
+    pub(super) fn prepared_method_fiber_call(
+        &mut self, function: Rc<Function>, class: &str, object: ObjectId,
+    ) -> R<Pending> {
+        self.prepare_fiber_function(
+            function, class, Some(object), call_arguments::Arguments::default(),
+            fibers::Delivery::Discard, None,
+        )
+    }
+
+    fn prepare_fiber_function(
+        &mut self, function: Rc<Function>, called: &str, receiver: Option<ObjectId>,
+        arguments: call_arguments::Arguments, target: fibers::Delivery, mut reporting: Option<DeferredSilence>,
+    ) -> R<Pending> {
         let values: Rc<[V]> = arguments.values.into();
         let caller = self.call_trace.site;
         let visible = self.trace_arguments(&function, &values)?;
@@ -193,7 +215,7 @@ impl Request {
         self.call_trace
             .enter(&function.ctx, receiver, visible.clone())?;
         let prepare = |request: &mut Self| request.prepare_call_frame(
-            &function, &called, receiver, values, &arguments.named, false,
+            &function, called, receiver, values, &arguments.named, false,
         );
         let prepared = match &mut reporting {
             Some(report) => report.run(self, prepare),
@@ -208,7 +230,7 @@ impl Request {
                 return Err(error);
             }
         };
-        Ok(Some(Pending {
+        Ok(Pending {
             context: frame.ctx.clone(),
             caller,
             target,
@@ -216,7 +238,7 @@ impl Request {
             result: function.result_contract.clone(),
             reporting,
             execution: generators::Generator::fiber(frame, function.body.code.clone(), visible),
-        }))
+        })
     }
 
     pub(super) fn unwind_fiber_call(&mut self, call: &mut Pending, exception: V) -> R<()> {

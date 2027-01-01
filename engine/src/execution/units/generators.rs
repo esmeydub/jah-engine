@@ -3,7 +3,8 @@
 use super::*;
 
 mod lifecycle;
-mod fiber_bridge;
+mod fiber_iterator;
+pub(super) mod fiber_bridge;
 pub(super) fn yields(t: &Tokens) -> bool {
     let mut i = 0;
     while i < t.len() {
@@ -38,10 +39,28 @@ pub(super) fn yields(t: &Tokens) -> bool {
 type Pair = (V, V);
 pub(super) enum Cursor {
     Array(std::vec::IntoIter<Pair>),
-    Object(V, bool, bool, bool, Option<Box<fiber_bridge::Pending>>),
+    Object(V, bool, bool, bool, CursorActivation),
     Properties(Box<property_iteration::PropertyCursor>),
     Map(object_map_store::Cursor),
 }
+#[derive(Default)]
+pub(super) enum CursorActivation {
+    #[default]
+    Idle,
+    Generator(Box<fiber_bridge::Pending>),
+    Iterator(Box<fiber_iterator::Pending>),
+}
+
+impl CursorActivation {
+    fn roots<'a>(&'a self, roots: &mut Vec<&'a V>) {
+        match self {
+            Self::Idle => {}
+            Self::Generator(pending) => pending.roots(roots),
+            Self::Iterator(pending) => pending.roots(roots),
+        }
+    }
+}
+
 impl Cursor {
     pub(super) fn roots<'a>(&'a self, r: &mut Vec<&'a V>) {
         match self {
@@ -53,9 +72,7 @@ impl Cursor {
             }
             Self::Object(o, _, _, _, pending) => {
                 r.push(o);
-                if let Some(pending) = pending {
-                    pending.roots(r);
-                }
+                pending.roots(r);
             }
             Self::Map(cursor) => r.push(&cursor.owner),
             Self::Properties(cursor) => cursor.roots(r),
@@ -96,6 +113,15 @@ pub(super) struct Generator {
 impl Generator {
     pub(super) fn fiber(frame: Frame, body: Code, trace_args: Rc<[V]>) -> Self {
         Self { frame, stack: vec![Step::Block(body, 0)], item: None, index: -1, count: 0, result: None, implicit_result: false, aborted: false, fiber_trace_args: Some(trace_args), yields_reference: false, trace_args: None, fiber_owner: None, fiber_pause: None }
+    }
+
+    fn pause_in_fiber(&mut self, value: V) {
+        if self.fiber_owner.is_some() {
+            self.fiber_pause = Some(value);
+        } else {
+            self.item = Some((V::Null, value));
+            self.count += 1;
+        }
     }
 
     pub(super) fn needs_close(&self) -> bool {
@@ -188,7 +214,7 @@ impl Request {
                 if !delegate && self.generators.get(&id).is_some_and(|generator| generator.result.is_some()) {
                     return self.native_exception("Exception", "Cannot traverse an already closed generator".into());
                 }
-                return Ok(Cursor::Object(source, false, delegate, false, None));
+                return Ok(Cursor::Object(source, false, delegate, false, CursorActivation::Idle));
             }
             if !delegate && (name == "stdClass" || self.classes.contains_key(&name.to_ascii_lowercase())) {
                 let props = self.mangled_object_vars(&Frame::default(), id, false)?;
@@ -566,8 +592,15 @@ impl Request {
                         Step::Delegate(cursor, _) | Step::DelegatedExpression(cursor, _) => cursor,
                         _ => unreachable!("delegation step"),
                     };
-                    if let Cursor::Object(_, _, _, _, Some(pending)) = cursor {
-                        match self.inject_generator_exception(pending, value.share()) {
+                    let action = match cursor {
+                        Cursor::Object(_, _, _, _, CursorActivation::Generator(pending)) =>
+                            Some(self.inject_generator_exception(pending, value.share())),
+                        Cursor::Object(_, _, _, _, CursorActivation::Iterator(pending)) =>
+                            Some(self.throw_into_iterator(pending, value.share())),
+                        _ => None,
+                    };
+                    if let Some(action) = action {
+                        match action {
                             Ok(()) => {
                                 g.stack.push(delegated);
                                 return Ok(());
@@ -670,13 +703,13 @@ impl Request {
                 Step::FiberCall(mut call) => {
                     match self.run_fiber_call(&mut call,sent.take())? {
                         Some(output) => {
-                            if let Some(value) = self.deliver_fiber_result(f,call.target,output)? {
-                                if self.finish_generator_return(g,value) { return Ok(()); }
-                                continue;
+                            if self.deliver_fiber_result(g, call.target, output)? {
+                                return Ok(());
                             }
                         }
                         None => {
-                            g.item = call.execution.item.take();
+                            let output = call.execution.item.take().map_or(V::Null, |pair| pair.1);
+                            g.pause_in_fiber(output);
                             g.stack.push(Step::FiberCall(call));
                             return Ok(());
                         }
@@ -685,14 +718,12 @@ impl Request {
                 Step::GeneratorCall(mut call) => {
                     match self.continue_generator_call(&mut call, sent.take())? {
                         fiber_bridge::Progress::Returned(value) => {
-                            if let Some(value) = self.deliver_fiber_result(f, call.delivery, value)? {
-                                if self.finish_generator_return(g, value) {
-                                    return Ok(());
-                                }
+                            if self.deliver_fiber_result(g, call.delivery, value)? {
+                                return Ok(());
                             }
                         }
                         fiber_bridge::Progress::Suspended(value) => {
-                            g.item = Some((V::Null, value));
+                            g.pause_in_fiber(value);
                             g.stack.push(Step::GeneratorCall(call));
                             return Ok(());
                         }
@@ -700,9 +731,8 @@ impl Request {
                 }
                 Step::FiberDelivery(delivery) => {
                     let input = sent.take().unwrap_or(V::Null);
-                    if let Some(value) = self.deliver_fiber_result(f,delivery,input)? {
-                        if self.finish_generator_return(g,value) { return Ok(()); }
-                                continue;
+                    if self.deliver_fiber_result(g, delivery, input)? {
+                        return Ok(());
                     }
                 }
 
@@ -891,16 +921,21 @@ impl Request {
                         }
                         if let Some((value, next)) = self.fiber_suspend_statement(f, stmt)? {
                             g.stack.push(Step::FiberDelivery(next));
-                            if g.fiber_owner.is_some() {
-                                g.fiber_pause = Some(value);
-                            } else {
-                                g.item = Some((V::Null, value));
-                                g.count += 1;
-                            }
+                            g.pause_in_fiber(value);
                             return Ok(());
                         }
                     }
-                    if g.fiber_trace_args.is_some() {
+                    if g.fiber_trace_args.is_some() || g.fiber_owner.is_some() {
+                        if let Some(statements) = fibers::split_echo_outputs(stmt, &a[n]) {
+                            g.stack.push(Step::Block(statements, 0));
+                            continue;
+                        }
+                        if let Some(progress) = self.fiber_argument_call(f, stmt)? {
+                            if self.continue_fiber_delivery(g, progress)? {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                         if let Some(call) = self.prepare_generator_call(f, stmt)? {
                             g.stack.push(Step::GeneratorCall(Box::new(call)));
                             continue;
@@ -1038,25 +1073,60 @@ impl Request {
         true
     }
 
-    fn deliver_fiber_result(&mut self, frame: &mut Frame, mut target: fibers::Delivery, mut input: V) -> R<Option<V>> {
+    fn deliver_fiber_result(
+        &mut self, generator: &mut Generator, target: fibers::Delivery, input: V,
+    ) -> R<bool> {
+        self.continue_fiber_delivery(generator, fiber_arguments::Progress::Returned(input, target))
+    }
+
+    fn continue_fiber_delivery(
+        &mut self, generator: &mut Generator, mut progress: fiber_arguments::Progress,
+    ) -> R<bool> {
+        use fiber_arguments::Progress;
+        let frame = &mut generator.frame;
         loop {
-            match target {
-                fibers::Delivery::Discard => return Ok(None),
-                fibers::Delivery::Assign(place) => { self.assign(frame,&place,input)?; return Ok(None); }
-                fibers::Delivery::Echo => { self.emit_value(frame,input)?; return Ok(None); }
-                fibers::Delivery::Return => return Ok(Some(input)),
+            let (input, target) = match progress {
+                Progress::Returned(value, target) => (value, target),
+                Progress::Suspended(value, target) => {
+                    generator.stack.push(Step::FiberDelivery(target));
+                    generator.pause_in_fiber(value);
+                    return Ok(true);
+                }
+                Progress::User(call) => {
+                    generator.stack.push(Step::FiberCall(call));
+                    return Ok(false);
+                }
+                Progress::Generator(call) => {
+                    generator.stack.push(Step::GeneratorCall(call));
+                    return Ok(false);
+                }
+            };
+            progress = match target {
+                fibers::Delivery::Discard => return Ok(false),
+                fibers::Delivery::Assign(place) => {
+                    self.assign(frame, &place, input)?;
+                    return Ok(false);
+                }
+                fibers::Delivery::Echo => {
+                    self.emit_value(frame, input)?;
+                    return Ok(false);
+                }
+                fibers::Delivery::Return => return Ok(self.finish_generator_return(generator, input)),
                 fibers::Delivery::Invoke(name, line, next) => {
                     let argument = self.dynamic_return(input)?;
-                    input = self.named_at(frame, &name, vec![argument], line, false)?;
-                    target = *next;
+                    let value = self.named_at(frame, &name, vec![argument], line, false)?;
+                    Progress::Returned(value, *next)
                 }
-                fibers::Delivery::Operation(op,left,next) => {
-                    input = expr::binary(op,&left,&input)?;
-                    target = *next;
+                fibers::Delivery::Arguments(call, slot) => {
+                    self.resume_fiber_arguments(frame, *call, slot, input)?
                 }
-            }
+                fibers::Delivery::Operation(op, left, next) => {
+                    Progress::Returned(expr::binary(op, &left, &input)?, *next)
+                }
+            };
         }
     }
+
 }
 pub(super) fn statement_body(a: &Tokens, i: usize) -> R<(Code, usize)> {
     if s(a, i) == "{" {
