@@ -16,13 +16,13 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### R109 results
+### R114 compatibility and performance
 
-In the maintainer's laboratory, R109 passes **3,938 of 4,920 PHPT cases (80.04%)** against PHP 8.4.27 expectations in both array modes, retaining every R108 pass. The same Release build passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight, including `GET /ping` in both array modes.
+In the maintainer's laboratory, R114 passes **3,938 of 4,920 PHPT cases (80.04%)** against PHP 8.4.27 in both array modes. It retains every R109 pass. The same Release build passed 2,781 Rust tests and 72 checks across Laravel, Symfony, CodeIgniter, Slim and Flight, including `GET /ping` in both array modes. The fixed catalog includes 167 cases awaiting harness support.
 
-In three repeated benchmark series, R109 reduced median CLI time compared with PHP 8.4.27 by **3.1% for method alternation** and **7.5% for polymorphic dispatch** with contiguous arrays. With segmented arrays, the respective reductions were **7.4%** and **6.2%**. R109 also had lower 95th-percentile times in all four comparisons.
+On the Linux x86-64 CLI benchmark, R114 reduced median time compared with PHP 8.4.27 by **10.8% for dense array reads**, **18.1% for mixed array writes**, **24.3% for the main inclusion workload** and **4.4% for direct closures**. In three accepted series per mode, the relative inclusion workload took **1.00% less time** with contiguous arrays and **0.12% more time** with segmented arrays. The relative comparison uses the median of the changes measured within each series.
 
-The fixed catalog includes 167 cases awaiting harness support. The report covers 17 workloads against R108 and PHP 8.4.27 as well as the offline Transformer experiment. [R109 compatibility and performance report](docs/r109-performance.md#english) · [R106 report](docs/r106-php-compatibility.md#english)
+[R114 compatibility and performance report](docs/r114-performance.md#english) · [R110–R114 reports](docs/README.md) · [R106 compatibility milestone](docs/r106-php-compatibility.md#english)
 
 ### Tests and documentation
 
@@ -58,13 +58,13 @@ cargo build --manifest-path engine/Cargo.toml --release --offline --locked --bin
 ./engine/target/release/php_rust --php-fatal benchmark/funcion.php
 ```
 
-### Resultados de R109
+### Compatibilidad y rendimiento de R114
 
-En el laboratorio del mantenedor, R109 aprueba **3.938 de 4.920 PHPT (80,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays y conserva todas las aprobaciones de R108. La misma compilación Release pasó 2.781 pruebas Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight, incluida la petición `GET /ping` en ambos modos.
+En el laboratorio del mantenedor, R114 aprueba **3.938 de 4.920 PHPT (80,04 %)** con las expectativas de PHP 8.4.27 en ambos modos de arrays. Conserva todas las aprobaciones de R109. La misma compilación Release pasó 2.781 pruebas Rust y 72 comprobaciones en Laravel, Symfony, CodeIgniter, Slim y Flight, incluida la petición `GET /ping` en ambos modos. El catálogo fijo incluye 167 casos pendientes de soporte en el arnés.
 
-En tres series repetidas de medición, R109 redujo el tiempo mediano frente a PHP 8.4.27 un **3,1 % en alternancia de métodos** y un **7,5 % en despacho polimórfico** con arrays contiguos. Con arrays segmentados, las reducciones fueron de **7,4 %** y **6,2 %**, respectivamente. R109 también registró un percentil 95 menor en las cuatro comparaciones.
+En las pruebas por CLI en Linux x86-64, R114 redujo el tiempo mediano frente a PHP 8.4.27 un **10,8 % en lecturas de arrays densos**, un **18,1 % en escrituras de arrays mixtos**, un **24,3 % en la carga principal de inclusiones** y un **4,4 % en llamadas directas a cierres**. En tres series aceptadas por modo, la carga de inclusiones relativas tardó un **1,00 % menos** con arrays contiguos y un **0,12 % más** con arrays segmentados. La comparación de inclusiones relativas usa la mediana de los cambios medidos dentro de cada serie.
 
-El catálogo fijo incluye 167 casos pendientes de soporte en el arnés. El informe compara 17 cargas con R108 y PHP 8.4.27 y documenta el experimento offline con Transformer. [Informe de compatibilidad y rendimiento de R109](docs/r109-performance.md#español) · [Informe de R106](docs/r106-php-compatibility.md#español)
+[Informe de compatibilidad y rendimiento de R114](docs/r114-performance.md#español) · [Informes de R110 a R114](docs/README.md) · [Hito de compatibilidad de R106](docs/r106-php-compatibility.md#español)
 
 ### Pruebas y documentación
 

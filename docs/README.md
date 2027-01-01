@@ -2,13 +2,15 @@
 
 [README](../README.md) · [Rules / Reglas](../REGLAS_DE_TRABAJO_PHP_RUST.md) · [R87 benchmarks / Rendimiento de R87](../benchmark/INFORME.md)
 
-**English.** Choose a language for each of the 81 historical notes. The English technical digests cover the design and scope of each revision. The original records preserve detailed validation logs, thresholds and historical limitations. R30 was written in English. For current results see the [R109 report](r109-performance.md#english).
+**English.** Choose a language for each of the 81 historical notes. The English technical digests cover the design and scope of each revision. The original records preserve detailed validation logs, thresholds and historical limitations. R30 was written in English. For current results see the [R114 report](r114-performance.md#english).
 
-**Español.** Elige un idioma para cada una de las 81 notas históricas. Las síntesis técnicas en inglés recogen el diseño y alcance de cada revisión. Los originales conservan los detalles de validación, umbrales y límites de cada etapa. R30 se escribió en inglés y se incluye su traducción al español. Para consultar los resultados actuales, abre el [informe de R109](r109-performance.md#español).
+**Español.** Elige un idioma para cada una de las 81 notas históricas. Las síntesis técnicas en inglés recogen el diseño y alcance de cada revisión. Los originales conservan los detalles de validación, umbrales y límites de cada etapa. R30 se escribió en inglés y se incluye su traducción al español. Para consultar los resultados actuales, abre el [informe de R114](r114-performance.md#español).
 
 [Public R105 verification / Verificación pública de R105](r105-public-verification.md)
 
-[R106 compatibility / Compatibilidad](r106-php-compatibility.md) · [R107 timings / Tiempos](r107-optimization.md) · [R108 dispatch / Despacho](r108-performance.md)
+[R106 compatibility / Compatibilidad](r106-php-compatibility.md) · [R107 timings / Tiempos](r107-optimization.md) · [R108 dispatch / Despacho](r108-performance.md) · [R109 dispatch / Despacho](r109-performance.md)
+
+[R110 closures / Cierres](r110-performance.md) · [R111 includes / Inclusiones](r111-performance.md) · [R112 mixed arrays / Arrays mixtos](r112-performance.md) · [R113 dense reads / Lecturas densas](r113-performance.md) · [R114 relative includes / Inclusiones relativas](r114-performance.md)
 
 ## Compiler and language / Compilador y lenguaje
 
