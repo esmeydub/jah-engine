@@ -350,8 +350,13 @@ impl Request {
                 return self.assign_tracked_reference(cell,&value);
             }
             let value = self.checked_field_value(o, k, value)?;
-            self.heap.set_property(o, &bytes(k)?, &value)
-                .map_err(|_| "property write".into())
+            self.heap.set_property(o, &bytes(k)?, &value).map_err(|_| "property write")?;
+            if self.clone_writes.contains_key(&o) && self.reflected_property_owner(&class, k)
+                .is_some_and(|owner| owner.hook_contract.readonly.contains(k))
+            {
+                self.clone_writes.get_mut(&o).ok_or("clone write scope")?.insert(k.into());
+            }
+            Ok(())
         }
     }
     fn check_variable_increment(&mut self, f: &Frame, place: &Tokens, value: &V, increment: bool) -> R<()> {
@@ -1549,25 +1554,8 @@ impl Request {
         } else if first.starts_with('$') {
             let name = self.variable_name(f, &t[0], false)?;
             self.read_variable_mode(f, &name, how)?
-        } else if first.starts_with("0b") || first.starts_with("0B") {
-            V::Int(i64::from_str_radix(&first[2..], 2).map_err(|_| "binary literal")?)
-        } else if first.starts_with("0o") || first.starts_with("0O") {
-            V::Int(i64::from_str_radix(&first[2..], 8).map_err(|_| "octal literal")?)
-        } else if first.starts_with("0x") || first.starts_with("0X") {
-            V::Int(i64::from_str_radix(&first[2..], 16).map_err(|_| "hexadecimal literal")?)
-        } else if let Ok(n) = first.parse::<i64>() {
-            V::Int(if first.starts_with("0") && first.len() > 1 {
-                i64::from_str_radix(first, 8).map_err(|_| "octal literal")?
-            } else {
-                n
-            })
-        } else if first
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-            && first.contains(['.', 'e', 'E'])
-        {
-            V::Float(first.parse().map_err(|_| "floating point literal")?)
+        } else if matches!(first.as_bytes(), [b'0'..=b'9', ..] | [b'.', b'0'..=b'9', ..]) {
+            crate::compiler::number_literal::read(first.as_bytes()).ok_or("invalid numeric literal")?
         } else {
             let make = first == "new";
             let start = usize::from(make);
@@ -1612,14 +1600,16 @@ impl Request {
                 if !matches!(class, V::Object(_) | V::Bytes(_)) {
                     return self.raise_error("Class name must be a valid object or a string".into());
                 }
-                let args = if s(t, i) == "(" {
+                let name = self.object_class(&class)?;
+                if s(t, i) == "(" {
+                    let params = t[i].body();
                     i += 1;
-                    let params=t[i-1].body();
-                    self.method_arguments(f, &class, "__construct", params, None)?
+                    self.new_object_evaluating(&name, |request| {
+                        request.method_arguments(f, &class, "__construct", params, None)
+                    })?
                 } else {
-                    call_arguments::Arguments::default()
-                };
-                self.new_object_bound(&self.object_class(&class)?, args)?
+                    self.new_object_bound(&name, call_arguments::Arguments::default())?
+                }
             } else if s(t, i) == "::" {
                 if f.ctx.class.is_empty() && s(t, i + 1).eq_ignore_ascii_case("class")
                     && ["self", "parent", "static"].iter().any(|scope| name.eq_ignore_ascii_case(scope))

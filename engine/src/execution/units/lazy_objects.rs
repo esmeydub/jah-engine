@@ -297,7 +297,10 @@ impl Request {
             self.dates.insert(clone, time);
         }
         if let Some(fun) = self.method(&real_class, "__clone") {
-            self.call(fun, &real_class, Some(clone), vec![])?;
+            self.clone_writes.insert(clone, HashSet::new());
+            let result = self.call(fun, &real_class, Some(clone), vec![]);
+            self.clone_writes.remove(&clone);
+            result?;
         }
         if real == source {
             return Ok(V::Object(clone));

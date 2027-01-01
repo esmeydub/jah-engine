@@ -582,9 +582,15 @@ impl Request {
         self.new_object_bound(name,args.into())
     }
     pub(super) fn new_object_bound(&mut self, name: &str, arguments: call_arguments::Arguments) -> R<V> {
-        let call_arguments::Arguments { values: args, named } = arguments;
+        self.new_object_evaluating(name, |_| Ok(arguments))
+    }
+
+    pub(super) fn new_object_evaluating(
+        &mut self, name: &str, evaluate: impl FnOnce(&mut Self) -> R<call_arguments::Arguments>,
+    ) -> R<V> {
         self.ensure(name)?;
         if name.eq_ignore_ascii_case("Deprecated") {
+            let call_arguments::Arguments { values: args, named } = evaluate(self)?;
             let (frame,_) = self.call_trace.diagnostic_origin();
             let values = args.into_iter().map(|value| (None, value))
                 .chain(named.into_iter().map(|(name, value)| (Some(name), value))).collect();
@@ -607,7 +613,19 @@ impl Request {
         // autoloader can instantiate this class while resolution is in flight.
         self.initialize_field_defaults(name)?;
         let obj = self.heap.object().map_err(|_| "object limit")?;
+        let arguments = if self.observes_collection {
+            self.with_allocation_root(obj, evaluate)?
+        } else {
+            evaluate(self)?
+        };
         self.objects.insert(obj, name.into());
+        self.initialize_new_object(obj, name, arguments)
+    }
+
+    fn initialize_new_object(
+        &mut self, obj: ObjectId, name: &str, arguments: call_arguments::Arguments,
+    ) -> R<V> {
+        let call_arguments::Arguments { values: args, named } = arguments;
         if name.eq_ignore_ascii_case("Fiber") {
             return self.fiber_object(obj, &args);
         }

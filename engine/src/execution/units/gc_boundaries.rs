@@ -41,6 +41,16 @@ impl Request {
         result
     }
 
+    pub(super) fn with_allocation_root<T>(
+        &mut self, object: ObjectId, evaluate: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
+        let previous = self.explicit_collection_values.len();
+        self.add_explicit_roots([&V::Object(object)])?;
+        let result = evaluate(self);
+        self.explicit_collection_values.truncate(previous);
+        result
+    }
+
     pub(super) fn call_rooted_closure(
         &mut self, frame: &Frame, closure: &V, function: Rc<Function>,
         arguments: call_arguments::Arguments, capture: bool,

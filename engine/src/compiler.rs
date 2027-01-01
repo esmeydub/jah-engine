@@ -8,6 +8,7 @@ pub(crate) mod local_files;
 pub(crate) mod units;
 pub use local_files::link_local_files;
 mod string_literal;
+pub(crate) mod number_literal;
 mod precedence;
 mod classes;
 mod dynamic_static;
@@ -772,19 +773,21 @@ impl<'a> Parser<'a> {
             cleaned.try_reserve_exact(raw.len()).map_err(|_|err(pos,"numeric reservation"))?;
             cleaned.extend(raw.iter().copied().filter(|&b|b!=b'_'));cleaned.as_slice()
         }else{raw};
-        let text=std::str::from_utf8(raw).map_err(|_|err(pos,"invalid number"))?;
-        if let Some(radix)=explicit_radix(raw){
-            let x=i64::from_str_radix(&text[2..],radix).map_err(|_|err(pos,"integer literal out of scope"))?;
-            return Ok(Value::Int(if negative{-x}else{x}));
+        let value = number_literal::read(raw).ok_or_else(|| err(pos, "invalid numeric literal"))?;
+        if self.source_path.is_none() && !self.php_diagnostics {
+            if let Value::Float(number) = value {
+                if explicit_radix(raw).is_some() || !raw.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E')) {
+                    return Err(err(pos, "integer literal out of scope"));
+                }
+                if !number.is_finite() {
+                    return Err(err(pos, "float literal out of scope"));
+                }
+            }
         }
-        if raw.iter().any(|&b|matches!(b,b'.'|b'e'|b'E')) {
-            let x=text.parse::<f64>().map_err(|_|err(pos,"invalid float"))?;
-            if !x.is_finite(){return Err(err(pos,"float literal out of scope"));}
-            Ok(Value::Float(if negative{-x}else{x}))
-        }else{
-            let radix=if raw.len()>1 && raw[0]==b'0'{8}else{10};
-            let x=i64::from_str_radix(text,radix).map_err(|_|err(pos,"integer literal out of scope"))?;
-            Ok(Value::Int(if negative{-x}else{x}))
+        match value {
+            Value::Int(value) => Ok(Value::Int(if negative { -value } else { value })),
+            Value::Float(value) => Ok(Value::Float(if negative { -value } else { value })),
+            _ => unreachable!("number literal returns a numeric value"),
         }
     }
     fn source_constant(&self, kind: SourceConstant, pos: usize) -> Result<Value, CompileError> {

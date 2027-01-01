@@ -170,7 +170,9 @@ impl Request {
         };
         let op = if removing { "unset" } else { "modify" };
         let readonly = owner.hook_contract.readonly.contains(name);
-        if readonly && value.is_some_and(|value| !matches!(value, V::Undefined)) {
+        if readonly && value.is_some_and(|value| !matches!(value, V::Undefined))
+            && !self.clone_writes.get(&object).is_some_and(|written| !written.contains(name))
+        {
             return self.raise_error(format!(
                 "Cannot {op} readonly property {}::${name}",
                 owner.declared
