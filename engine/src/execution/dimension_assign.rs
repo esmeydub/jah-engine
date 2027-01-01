@@ -65,7 +65,11 @@ impl Context<'_> {
         } else if let Value::Bytes(s)=target {
             string_offset::write(s,key,&rhs,self.limit,self.remaining)
         } else {
-            set_array_value(target,&[],Some(array_key(key)?),rhs,self.mode)
+            let key = array_key(key)?;
+            if let Value::Array(array) = target {
+                return array.set(key, rhs).map(|_| ()).map_err(|(error, _)| Error::Data(error));
+            }
+            set_array_value(target, &[], Some(key), rhs, self.mode)
         }
     }
 }

@@ -6,26 +6,8 @@ mod links;
 use crate::lifecycle::TableElementLink;
 use std::{collections::HashMap, rc::Rc};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key { Int(i64), Bytes(Rc<[u8]>) }
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ArrayKey(Key);
-impl ArrayKey {
-    // Object iteration preserves numeric property names as strings.
-    pub(crate) fn property(bytes:&[u8])->Self{Self(Key::Bytes(Rc::from(bytes)))}
-    pub fn int(n: i64) -> Self { Self(Key::Int(n)) }
-    /// Normalize canonical signed decimal keys within the i64 range, including binary keys.
-    pub fn bytes(b: &[u8]) -> Self {
-        if let Ok(s) = std::str::from_utf8(b) {
-            if let Ok(n) = s.parse::<i64>() {
-                if b == b"0" || (b.first().is_some_and(|x| matches!(*x, b'1'..=b'9'))) || (b.first() == Some(&b'-') && b.get(1).is_some_and(|x| matches!(*x, b'1'..=b'9'))) { return Self::int(n); }
-            }
-        }
-        Self(Key::Bytes(Rc::from(b)))
-    }
-    pub fn as_int(&self) -> Option<i64> { match &self.0 { Key::Int(n) => Some(*n), _ => None } }
-    pub fn as_bytes(&self) -> Option<&[u8]> { match &self.0 { Key::Bytes(b) => Some(b), _ => None } }
-}
+mod key;
+pub use key::ArrayKey;
 
 #[derive(Debug)]
 struct Mixed { entries: Vec<(ArrayKey, Value)>, index: HashMap<ArrayKey, usize> }
