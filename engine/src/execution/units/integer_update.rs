@@ -49,16 +49,59 @@ impl Plan {
     }
 }
 
+impl Plan {
+    fn argument_update<'a>(
+        self, function: &Function, args: &'a [V],
+    ) -> Option<(&'a V, i64)> {
+        let [reference @ V::Reference(_), rest @ ..] = args else { return None };
+        let slots = function.params.slots();
+        let first = slots.first().filter(|slot| slot.by_reference)?.name?;
+        let name = function.params[first].s();
+        let code = &function.body.code;
+        if name != code[0].s() || !local_parameter(name) {
+            return None;
+        }
+        let rhs = match (self.rhs, rest) {
+            (Operand::Literal(value), []) => value,
+            (Operand::Parameter, [V::Int(value)]) if Self::integer_parameter(function, 1) => *value,
+            _ => return None,
+        };
+        Some((reference, rhs))
+    }
+
+    fn captured_update<'a>(
+        self, function: &'a Function, args: &[V],
+    ) -> Option<(&'a V, i64)> {
+        let lhs = function.body.code[0].s();
+        if function.captures.len() != 1 || !local_parameter(lhs) {
+            return None;
+        }
+        let reference = function.captures.get(lhs)?;
+        let rhs = match (self.rhs, args) {
+            (Operand::Literal(value), []) => value,
+            (Operand::Parameter, [V::Int(value)]) if Self::integer_parameter(function, 0) => *value,
+            _ => return None,
+        };
+        Some((reference, rhs))
+    }
+
+    fn integer_parameter(function: &Function, index: usize) -> bool {
+        let code = &function.body.code;
+        function.params.slots().get(index).is_some_and(|slot| {
+            !slot.by_reference && slot.name.is_some_and(|index| {
+                let name = function.params[index].s();
+                name == code[2].s() && name != code[0].s() && local_parameter(name)
+            })
+        })
+    }
+}
+
 impl Request {
     pub(super) fn try_integer_reference_update(
         &mut self, function: &Function, arguments: &call_arguments::Arguments,
     ) -> bool {
-        let [reference @ V::Reference(cell), parameters @ ..] = arguments.values.as_slice() else {
-            return false;
-        };
         if !arguments.named.is_empty() || function.result_contract.is_some()
-            || function.ctx.returns_ref || function.ctx.ticks != 0 || !function.captures.is_empty()
-            || self.tracks_scoped_roots() || self.property_references.contains_key(cell)
+            || function.ctx.returns_ref || function.ctx.ticks != 0 || self.tracks_scoped_roots()
         {
             return false;
         }
@@ -73,25 +116,15 @@ impl Request {
         {
             return false;
         }
-        let Some(first) = slots.first().filter(|slot| slot.by_reference).and_then(|slot| slot.name) else {
-            return false;
+        let update = if function.captures.is_empty() {
+            plan.argument_update(function, &arguments.values)
+        } else {
+            plan.captured_update(function, &arguments.values)
         };
-        let name = function.params[first].s();
-        if name != body.code[0].s() || !local_parameter(name) {
+        let Some((reference @ V::Reference(cell), rhs)) = update else { return false };
+        if self.property_references.contains_key(cell) {
             return false;
         }
-
-        let rhs = match (plan.rhs, parameters) {
-            (Operand::Literal(value), []) => value,
-            (Operand::Parameter, [V::Int(value)]) if !slots[1].by_reference
-                && slots[1].name.is_some_and(|index| {
-                    let name = function.params[index].s();
-                    name == body.code[2].s() && name != body.code[0].s()
-                        && local_parameter(name)
-                }) => *value,
-            _ => return false,
-        };
-
         // The ordinary path enters the block, then the assignment, then
         // each operand. Check the same budget and maximum simultaneous depth.
         let (block, expression, operand) = (body.code.len() + 1, body.code.len(), 2);

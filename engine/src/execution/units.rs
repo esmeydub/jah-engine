@@ -41,6 +41,7 @@ mod shutdown;
 mod casts;
 mod call_arguments;
 mod integer_update;
+mod integer_expression;
 
 const UNIT_DEPTH_LIMIT: usize = 192;
 mod callback_contracts;

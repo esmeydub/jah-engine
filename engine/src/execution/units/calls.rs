@@ -902,7 +902,7 @@ impl Request {
         arguments: call_arguments::Arguments, capture_return_reference: bool, caller: Option<&Frame>,
     ) -> R<V> {
         self.deprecate_callable(&fun.ctx,None)?;
-        if obj.is_some() && caller.is_none() && !capture_return_reference
+        if (obj.is_some() || !fun.captures.is_empty()) && caller.is_none() && !capture_return_reference
             && self.try_integer_reference_update(&fun, &arguments)
         {
             return Ok(V::Null);

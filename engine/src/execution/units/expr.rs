@@ -378,7 +378,7 @@ impl Request {
     pub(super) fn read_variable(&mut self, f: &Frame, name: &str) -> R<V> {
         self.read_variable_mode(f, name, Access::Read)
     }
-    fn uses_global_slot(&self, frame: &Frame, name: &str) -> bool {
+    pub(super) fn uses_global_slot(&self, frame: &Frame, name: &str) -> bool {
         global(name) || frame.entry && self.globals.contains_key(name)
     }
 
@@ -1095,7 +1095,27 @@ impl Request {
             [x] if matches!(x.s().as_bytes(), [b'0'..=b'9']) => {
                 Ok(V::Int(i64::from(x.s().as_bytes()[0] - b'0')))
             }
+            [_, _, _] => {
+                if how == Access::Read && !capture_return_reference {
+                    if let Some(value) = self.try_integer_expression(f, t) {
+                        self.depth -= 1;
+                        self.call_trace.site = previous;
+                        return Ok(value);
+                    }
+                }
+                self.read_three_token_expression(f, t, how, capture_return_reference)
+            }
             [x] if x.s() == "(" => self.rooted_eval(f, x.body(), &[]),
+            _ => self.expression(f, t, how, capture_return_reference),
+        };
+        self.depth -= 1;
+        if !t.is_empty() {
+            self.call_trace.site = previous;
+        }
+        r
+    }
+    fn read_three_token_expression(&mut self, f: &mut Frame, t: &Tokens, how: Access, capture: bool) -> R<V> {
+        match t {
             // Two simple operands have no precedence ambiguity. Evaluate
             // each normally so reads, references and work limits still apply.
             [lhs, op, rhs] if lhs.s().starts_with('$')
@@ -1111,14 +1131,10 @@ impl Request {
                     self.binary_value(f,op.s(), &left, &right)
                 })
             }
-            _ => self.expression(f, t, how, capture_return_reference),
-        };
-        self.depth -= 1;
-        if !t.is_empty() {
-            self.call_trace.site = previous;
+            _ => self.expression(f, t, how, capture),
         }
-        r
     }
+
     fn expression(&mut self, f: &mut Frame, t: &Tokens, how: Access, capture_return_reference: bool) -> R<V> {
         let first = at(t, 0)?.s();
         if first.eq_ignore_ascii_case("print") {
