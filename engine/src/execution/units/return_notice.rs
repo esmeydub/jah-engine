@@ -29,6 +29,11 @@ impl Request {
             self.reference_notice(frame, token, expression)?;
             return Ok(result);
         }
+        if let [receiver @ .., scope, field] = expression {
+            if !receiver.is_empty() && scope.s() == "::" && field.s().starts_with('$') {
+                return self.bind_argument(frame, expression);
+            }
+        }
         if first.starts_with('$')
             && (expression[1..].iter().all(|token| token.s() == "[")
                 || s(expression, expression.len().saturating_sub(2)) == "->"

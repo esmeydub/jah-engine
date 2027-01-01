@@ -18,6 +18,30 @@ pub(super) fn location(tokens: &Tokens) -> Option<CallDimensions<'_>> {
 }
 
 impl CallDimensions<'_> {
+    pub(super) fn bind_single(
+        &self, request: &mut Request, frame: &mut Frame,
+    ) -> R<Option<V>> {
+        let [_] = self.dimensions else { return Ok(None); };
+        if let [name, _] = self.call {
+            if name.s().trim_start_matches('\\').eq_ignore_ascii_case("func_get_args")
+                && request.function_at(&frame.ctx, name.s()).is_none()
+            {
+                return request.raise_error("Cannot use temporary expression in write context".into());
+            }
+        }
+        let root = request.eval_reference(frame, self.call)?;
+        let mut keys = request.capture_array_keys(frame, self.dimensions)?;
+        let key = keys.pop().ok_or("missing reference offset")?;
+        let input = request.dynamic_return(root.share())?;
+        let (replacement, reference) = request.materialize_offset_reference(
+            frame, offsets::ReferenceOffset::Value(key), input,
+        )?;
+        if let (V::Reference(cell), Some(value)) = (root, replacement) {
+            request.assign_tracked_reference(cell, &value)?;
+        }
+        Ok(Some(reference))
+    }
+
     pub(super) fn write(
         self, request: &mut Request, frame: &mut Frame,
         value: impl FnOnce(&mut Request, &mut Frame) -> R<V>,

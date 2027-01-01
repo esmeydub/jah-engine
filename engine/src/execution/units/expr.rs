@@ -962,6 +962,11 @@ impl Request {
             self.note_property_reference(id,&name,cell);
             return Ok(V::Reference(cell));
         }
+        if let Some(location) = call_result_dimensions::location(t) {
+            if let Some(reference) = location.bind_single(self, f)? {
+                return Ok(reference);
+            }
+        }
         if t.len() > 1 && s(t, t.len() - 1) == "[" {
             let base = &t[..t.len() - 1];
             let input = self.reference_offset_base(f, base)?;

@@ -3,6 +3,27 @@ use super::super::numeric_string::{classify, NumericString};
 use super::expr::Access;
 use super::*;
 
+pub(super) enum ReferenceOffset<'a> {
+    Tokens(&'a Tokens),
+    Value(Option<V>),
+}
+
+impl ReferenceOffset<'_> {
+    fn is_append(&self) -> bool {
+        match self {
+            Self::Tokens(tokens) => tokens.is_empty(),
+            Self::Value(value) => value.is_none(),
+        }
+    }
+
+    fn evaluate(self, request: &mut Request, frame: &mut Frame) -> R<V> {
+        match self {
+            Self::Tokens(tokens) => request.eval(frame, tokens),
+            Self::Value(value) => Ok(value.unwrap_or(V::Null)),
+        }
+    }
+}
+
 impl Request {
     pub(super) fn false_array_deprecation(&mut self, frame: &Frame) -> R<()> {
         self.unit_deprecation(frame, "Automatic conversion of false to array is deprecated")
@@ -61,6 +82,16 @@ impl Request {
     pub(super) fn bind_offset_reference(
         &mut self, f: &mut Frame, base: &Tokens, offset: &Tokens, input: V,
     ) -> R<V> {
+        let (replacement, reference) = self.materialize_offset_reference(f, ReferenceOffset::Tokens(offset), input)?;
+        if let Some(value) = replacement {
+            self.assign(f, base, value)?;
+        }
+        Ok(reference)
+    }
+
+    pub(super) fn materialize_offset_reference(
+        &mut self, f: &mut Frame, offset: ReferenceOffset<'_>, input: V,
+    ) -> R<(Option<V>, V)> {
         let mut a = match input {
             V::Array(a) => a,
             V::Null => self.array(),
@@ -70,44 +101,42 @@ impl Request {
             }
             V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
             V::Object(object) if self.object_class(&V::Object(object))?.eq_ignore_ascii_case("WeakMap") => {
-                let key = self.map_write_offset(f, &V::Object(object), offset)?;
-                return self.bind_weak_map_value(object, key).map(V::Reference);
+                if offset.is_append() {
+                    return self.raise_error("Cannot append to WeakMap".into());
+                }
+                let key = offset.evaluate(self, f)?;
+                return self.bind_weak_map_value(object, key).map(|id| (None, V::Reference(id)));
             }
             obj @ V::Object(_) if self.is_a(&self.object_class(&obj)?, "ArrayAccess") => {
-                let key = self.eval(f, offset)?;
+                let key = offset.evaluate(self, f)?;
                 let value = self.dispatch(f, &obj, "offsetGet", vec![key])?;
                 if !matches!(value, V::Object(_) | V::Reference(_)) {
                     return Err("non-addressable overloaded offset".into());
                 }
                 // A by-value offsetGet returning an object preserves its
                 // identity. Rebinding the local cell cannot replace the offset.
-                return Ok(V::Reference(
-                    self.heap
-                        .reference_for(&value)
-                        .map_err(|_| "overloaded offset")?,
-                ));
+                let id = self.heap.reference_for(&value).map_err(|_| "overloaded offset")?;
+                return Ok((None, V::Reference(id)));
             }
             _ => return Err("expected reference array".into()),
         };
-        if offset.is_empty() {
+        if offset.is_append() {
             let id = self
                 .heap
                 .reference_for(&V::Null)
                 .map_err(|_| "append reference")?;
             a.append(V::Reference(id))
                 .map_err(|_| "array append reference")?;
-            self.assign(f, base, V::Array(a))?;
-            return Ok(V::Reference(id));
+            return Ok((Some(V::Array(a)), V::Reference(id)));
         }
-        let key = key(&self.eval(f, offset)?)?;
+        let key = key(&offset.evaluate(self, f)?)?;
         let id = self
             .heap
             .reference_for(a.get(&key).unwrap_or(&V::Null))
             .map_err(|_| "offset reference")?;
         a.set(key, V::Reference(id))
             .map_err(|_| "array reference")?;
-        self.assign(f, base, V::Array(a))?;
-        Ok(V::Reference(id))
+        Ok((Some(V::Array(a)), V::Reference(id)))
     }
 
     pub(super) fn array_key(&mut self, frame: &Frame, value: &V) -> R<Key> {
