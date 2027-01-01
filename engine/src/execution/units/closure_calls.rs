@@ -49,6 +49,9 @@ impl Request {
         if self.is_closure(callback) {
             return Ok(callback.share());
         }
+        if callback_contracts::uses_explicit_scope(callback) {
+            return self.scoped_method_closure(caller, callback);
+        }
         let pair;
         let callback = if matches!(callback, V::Bytes(_)) {
             let name = string(callback)?;
@@ -125,6 +128,12 @@ impl Request {
                 ))
             }
         };
+        self.closure_from_method(function, called, receiver)
+    }
+
+    pub(super) fn closure_from_method(
+        &mut self, function: Rc<Function>, called: String, receiver: Option<ObjectId>,
+    ) -> R<V> {
         let mut ctx = function.ctx.clone();
         ctx.method_closure = true;
         ctx.called = called;

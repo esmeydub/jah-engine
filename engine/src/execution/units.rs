@@ -44,6 +44,7 @@ mod call_trace;
 mod throwable_values;
 mod sensitive_arguments;
 mod closure_calls;
+mod closure_identity;
 mod closure_debug;
 mod trampolines;
 mod digest;
@@ -1328,7 +1329,12 @@ impl Request {
                             ..Default::default()
                         })),
                     );
+                    let previous_collection = self.collect_at;
+                    if self.depth == previous_collection {
+                        self.collect_at += 1;
+                    }
                     let result = self.block(f, a[n].body());
+                    self.collect_at = previous_collection;
                     f.ctx = ctx;
                     *i += n + 1;
                     match result? {

@@ -70,6 +70,9 @@ impl Request {
                 if !ca.eq_ignore_ascii_case(&cb) {
                     return Ok(None);
                 }
+                if ca.eq_ignore_ascii_case("Closure") {
+                    return Ok(self.same_closure(*a, *b).then_some(Ordering::Equal));
+                }
                 let a = self.initialize_lazy(*a)?;
                 let b = self.initialize_lazy(*b)?;
                 if a == b || !visited.insert((a, b)) {

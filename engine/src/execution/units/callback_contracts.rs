@@ -211,6 +211,39 @@ impl Request {
         self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
     }
 
+    pub(super) fn scoped_method_closure(&mut self, caller: &Frame, callback: &V) -> R<V> {
+        let spec = CallbackParameter { function: Some("Closure::fromCallable"), index: 1, nullable: false };
+        let receiver = self.validate_callback(caller, callback, spec, None)?;
+        let function = self.validated_callback_function(caller, callback, &receiver)?;
+        let receiver = receiver.ok_or("scoped method callback")?;
+        let class = self.object_class(&receiver.target)?;
+        let implicit = if matches!(&receiver.target, V::Bytes(_)) {
+            self.compatible_method_receiver(caller, &class)
+        } else {
+            None
+        };
+        let object = match &receiver.target {
+            V::Object(id) => Some(*id),
+            _ => receiver.scope_object.or(implicit),
+        };
+        if let Some(function) = function {
+            let called = if let Some(object) = object {
+                self.object_class(&V::Object(object))?
+            } else if receiver.forwards {
+                caller.ctx.called.clone()
+            } else {
+                class
+            };
+            let bound = if function.ctx.static_function { None } else { object };
+            return self.closure_from_method(function, called, bound);
+        }
+        if receiver.uses_magic {
+            let target = object.map_or_else(|| receiver.target.share(), V::Object);
+            return self.magic_method_closure(caller, &target, class, receiver.method);
+        }
+        self.invalid_callback(spec, &format!("class {class} does not have a method \"{}\"", receiver.method))
+    }
+
     pub(super) fn deferred_callback_frame(
         &self, caller: &Frame, callback: &V, receiver: &mut CallbackReceiver,
     ) -> R<Frame> {
@@ -462,6 +495,9 @@ impl Request {
     fn invalid_callback<T>(&mut self, parameter: CallbackParameter<'_>, reason: &str) -> R<T> {
         let CallbackParameter { function, index, nullable } = parameter;
         let Some(function) = function else { return Err(INVALID_PREDICATE.into()); };
+        if function == "Closure::fromCallable" {
+            return self.native_exception("TypeError", format!("Failed to create closure from callable: {reason}"));
+        }
         let alternative = if nullable { " or null" } else { "" };
         self.native_exception("TypeError", format!(
             "{function}(): Argument #{index} ($callback) must be a valid callback{alternative}, {reason}",
