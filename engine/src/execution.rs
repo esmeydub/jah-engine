@@ -2793,6 +2793,21 @@ fn execute_into<'a>(
                 write(&mut heap, &mut slots, *dst, value)?;
             },
             Instruction::ArrayGet { dst, array, key } => {
+                // A present dense offset in initialized slots requires no
+                // coercion or diagnostics. All misses use the ordinary read.
+                if let (Some(Value::Array(table)), Some(Value::Int(index))) =
+                    (slots.get(*array), slots.get(*key))
+                {
+                    if let Some(element) = table.get_dense_offset(*index) {
+                        let value = match element {
+                            Value::Int(number) => Value::Int(*number),
+                            value => heap.dereference(value)?.share(),
+                        };
+                        write(&mut heap, &mut slots, *dst, value)?;
+                        pc = pc.checked_add(1).ok_or(Error::InvalidTarget)?;
+                        continue 'dispatch;
+                    }
+                }
                 let context = || warning_source.map(|source| diagnostics::Context { source, body: trace_body, pc });
                 let (target, key) = if warning_source.is_some() {
                     let target = read_value!(*array)?;

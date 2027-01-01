@@ -260,6 +260,17 @@ impl PhpArray {
     pub(crate) fn has_append_history(&self) -> bool { self.inner.next.is_some() }
 
     pub fn get(&self, key: &ArrayKey) -> Option<&Value> { self.inner.get(key) }
+
+    /// Read a packed offset without constructing a key. Mixed arrays must
+    /// resolve by key because a logical offset can differ from its position.
+    pub(crate) fn get_dense_offset(&self, index: i64) -> Option<&Value> {
+        let index = usize::try_from(index).ok()?;
+        match &self.inner.repr {
+            Repr::Packed(values) => values.get(index),
+            Repr::Segmented(values) => values.get(index),
+            Repr::Mixed(_) => None,
+        }
+    }
     pub(crate) fn cursor(&self) -> usize { self.position }
     pub(crate) fn seek(&mut self, position: usize) { self.position = position.min(self.len()); }
     pub(crate) fn value_at(&self, position: usize) -> Option<&Value> {
