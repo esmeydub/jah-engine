@@ -1,4 +1,14 @@
 use super::*;
+// PHP names are ASCII case-insensitive. Already normalized lookup keys
+// can borrow their input rather than allocate another string.
+fn lookup_key(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 impl Request {
     pub(super) fn function(&mut self, f: &Frame, t: &Tokens, closure: bool) -> R<Rc<Function>> {
         let left = seek(t, "(")?;
@@ -456,29 +466,37 @@ impl Request {
     }
     pub(super) fn is_a(&self, class: &str, name: &str) -> bool {
         let target = (!self.aliases.is_empty())
-            .then(|| self.aliases.get(&name.to_ascii_lowercase()))
+            .then(|| self.aliases.get(lookup_key(name).as_ref()))
             .flatten();
         let name = target.map_or(name, String::as_str);
         if class.eq_ignore_ascii_case(name) {
             return true;
         }
         let walk = || {
+            let key = lookup_key(class);
+            let no_declared_parents = self.classes.get(key.as_ref())
+                .is_none_or(|decl| decl.base.is_empty() && decl.interfaces.is_empty());
+            if no_declared_parents
+                && super::introspection::builtin_parents(&key).is_empty()
+                && super::super::exceptions::ThrowableClass::named(key.as_bytes()).is_none()
+            {
+                return false;
+            }
             let mut queue = vec![class];
             let mut visited = HashSet::new();
             while let Some(x) = queue.pop() {
                 if x.eq_ignore_ascii_case(name) {
                     return true;
                 }
-                let key = x.to_ascii_lowercase();
+                let key = lookup_key(x);
+                if !visited.insert(key.clone()) {
+                    continue;
+                }
                 if let Some(throwable) = super::super::exceptions::ThrowableClass::named(key.as_bytes()) {
                     queue.push(throwable.parent().map_or("Throwable", super::super::exceptions::ThrowableClass::name));
                 }
                 queue.extend(super::introspection::builtin_parents(&key).iter().copied());
-                let decl = self.classes.get(&key);
-                if !visited.insert(key) {
-                    continue;
-                }
-                if let Some(c) = decl {
+                if let Some(c) = self.classes.get(key.as_ref()) {
                     if !c.base.is_empty() {
                         queue.push(&c.base)
                     }
@@ -497,8 +515,8 @@ impl Request {
         if context.class.is_empty() || class.eq_ignore_ascii_case(&context.class) {
             return None;
         }
-        let owner = self.classes.get(&context.class.to_ascii_lowercase())?;
-        let function = owner.methods.get(&name.to_ascii_lowercase())?;
+        let owner = self.classes.get(lookup_key(&context.class).as_ref())?;
+        let function = owner.methods.get(lookup_key(name).as_ref())?;
         if function.visibility == "private" && !function.ctx.static_function && self.is_a(class, &owner.declared) {
             Some(function.clone())
         } else {
@@ -507,19 +525,19 @@ impl Request {
     }
 
     pub(super) fn method(&self, name: &str, method: &str) -> Option<Rc<Function>> {
-        self.method_by_id(&name.to_ascii_lowercase(), method)
+        self.method_by_id(lookup_key(name).as_ref(), method)
     }
     fn method_by_id(&self, id: &str, method: &str) -> Option<Rc<Function>> {
         let mut c = self.classes.get(id)?;
-        let method = method.to_ascii_lowercase();
+        let method = lookup_key(method);
         loop {
-            if let Some(r) = c.methods.get(&method) {
+            if let Some(r) = c.methods.get(method.as_ref()) {
                 return Some(r.clone());
             }
             if c.base.is_empty() {
                 return None;
             }
-            c = self.classes.get(&c.base.to_ascii_lowercase())?;
+            c = self.classes.get(lookup_key(&c.base).as_ref())?;
         }
     }
     pub(super) fn spl_constant(&self, class: &str, name: &str) -> Option<i64> {
@@ -1069,8 +1087,8 @@ impl Request {
                 _ => return self.fiber_static(name),
             }
         }
-        let class_id = predicted.is_none().then(|| class.to_ascii_lowercase());
-        let declared = class_id.as_ref().and_then(|id| self.classes.get(id));
+        let class_id = predicted.is_none().then(|| lookup_key(class));
+        let declared = class_id.as_deref().and_then(|id| self.classes.get(id));
         let ordinary = declared.is_some_and(|c| c.kind == "class");
         let known_decl = declared.is_some();
         if declared.is_some_and(|c| c.kind == "enum") {

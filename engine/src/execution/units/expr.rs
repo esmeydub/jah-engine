@@ -1008,11 +1008,13 @@ impl Request {
             V::Object(id) => self.objects.get(id).and_then(|class| self.lexical_private_method(&f.ctx, class, name)),
             _ => None,
         };
-        let fun = if lexical.is_some() {
-            lexical
-        } else if let Some(target) = predicted {
-            Some(target.fun.clone())
-        } else if let (true, V::Object(id)) = (name.eq_ignore_ascii_case("__invoke"), target) {
+        if let Some(function) = lexical.as_deref() {
+            return self.arguments_for(f, t, Some(function));
+        }
+        if let Some(target) = predicted {
+            return self.arguments_for(f, t, Some(&target.fun));
+        }
+        let fun = if let (true, V::Object(id)) = (name.eq_ignore_ascii_case("__invoke"), target) {
             self.closures.get(id).cloned()
                 .or_else(|| self.objects.get(id).and_then(|class| self.method(class, name)))
         } else {
