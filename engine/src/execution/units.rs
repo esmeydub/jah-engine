@@ -1387,69 +1387,9 @@ impl Request {
                     continue;
                 }
                 "try" if s(a, 1) == "{" => {
-                    let mut n = 2;
-                    while s(a, n) == "catch" && s(a, n + 1) == "(" && s(a, n + 2) == "{" {
-                        n += 3
-                    }
-                    let finally = s(a, n) == "finally" && s(a, n + 1) == "{";
-                    if n == 2 && !finally {
-                        return Err("try requires catch or finally".into());
-                    }
-                    let mut result = self.block(f, a[1].body());
-                    // Complete destruction before choosing a handler. Keep return
-                    // values and other pending flows outside this collection boundary.
-                    let unwind_generators = result.is_err() && self.thrown.is_some()
-                        && !self.generators.is_empty();
-                    if matches!(result, Ok(Flow::Next)) || unwind_generators {
-                        if let Err(error) = self.collect_statement(f) {
-                            if self.thrown.is_none() { return Err(error); }
-                            result = Err(error);
-                        }
-                    }
-                    if result.is_err() {
-                        if let Some(value) = self.thrown.take() {
-                            let class = self.object_class(&value)?;
-                            let mut handler = None;
-                            for j in (2..n).step_by(3) {
-                                let clause = a[j + 1].body();
-                                let end = clause
-                                    .iter()
-                                    .position(|x| x.s().starts_with('$'))
-                                    .unwrap_or(clause.len());
-                                if clause[..end]
-                                    .split(|v| v.s() == "|")
-                                    .any(|ty| self.is_a(&class, &f.ctx.resolve(&spelling(ty))))
-                                {
-                                    if end < clause.len() {
-                                        self.assign(f, &clause[end..], value.share())?
-                                    }
-                                    handler = Some(a[j + 2].body());
-                                    break;
-                                }
-                            }
-                            if let Some(body) = handler {
-                                result = self.block(f, body)
-                            } else {
-                                self.thrown = Some(value)
-                            }
-                        }
-                    }
-                    if result.is_err() && self.thrown.is_none() {
-                        return result;
-                    }
-                    if finally {
-                        let pending = self.thrown.take();
-                        match self.block(f, a[n + 1].body())? {
-                            Flow::Next => self.thrown = pending,
-                            flow => return Ok(flow),
-                        }
-                        n += 2;
-                    }
-                    match result? {
-                        Flow::Next => {}
-                        flow => return Ok(flow),
-                    }
-                    *i += n;
+                    let (flow, consumed) = self.execute_protected(f, a, None)?;
+                    if !matches!(flow, Flow::Next) { return Ok(flow); }
+                    *i += consumed;
                     continue;
                 }
                 "if" => {

@@ -6,39 +6,10 @@ pub(super) fn label(word: &str) -> bool {
         .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic() || b >= 128)
         && it.all(|b| b == b'_' || b.is_ascii_alphanumeric() || b >= 128)
 }
-fn destination(t: &Tokens, name: &str) -> R<Option<usize>> {
-    let mut found = None;
-    for (at, token) in t.iter().enumerate() {
-        if token.s() == name
-            && s(t, at + 1) == ":"
-            && (at == 0 || matches!(s(t, at - 1), ";" | "{" | ":"))
-        {
-            if found.replace(at + 2).is_some() {
-                return Err("duplicate label".into());
-            }
-        }
-    }
-    Ok(found)
-}
+mod jumps;
+mod protected;
+
 impl Request {
-    pub(super) fn execute_block(&mut self, f: &mut Frame, t: &Tokens, i: &mut usize) -> R<Flow> {
-        loop {
-            let flow = self.statements(f, t, i)?;
-            let Flow::Jump(name) = &flow else {
-                return Ok(flow);
-            };
-            self.work = self
-                .work
-                .checked_sub(t.len() + 1)
-                .ok_or("jump work limit")?;
-            // Only search the current scope. Propagate outward without entering
-            // a sibling loop, function or switch.
-            let Some(target) = destination(t, name)? else {
-                return Ok(flow);
-            };
-            *i = target;
-        }
-    }
     pub(super) fn emit_value(&mut self, f: &Frame, mut val: V) -> R<()> {
         if matches!(val, V::Object(_) | V::Array(_)) || self.settings.precision() != 14 && matches!(val, V::Float(_)) {
             val = self.cast_value(f,"string",val)?;

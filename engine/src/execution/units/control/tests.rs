@@ -1,4 +1,4 @@
-use super::{destination, label};
+use super::{jumps::destination, label};
 use crate::{
     compiler::units::scan,
     execution::{units::with_worker, ArrayMode},
@@ -11,14 +11,17 @@ fn valid_names() {
 }
 #[test]
 fn scoped_target() {
-    let tokens = scan(b"<?php if (true) { hidden: echo 1; } visible: echo 2;").unwrap();
-    assert!(destination(&tokens, "hidden").unwrap().is_none());
-    assert!(destination(&tokens, "visible").unwrap().is_some());
+    let tokens = scan(
+        b"<?php while (true) { hidden: echo 1; } try { visible: echo 2; } finally {}",
+    )
+    .unwrap();
+    assert!(destination(&tokens, "hidden", &mut 1024, 0).unwrap().is_none());
+    assert!(destination(&tokens, "visible", &mut 1024, 0).unwrap().is_some());
 }
 #[test]
 fn duplicate_target() {
     let tokens = scan(b"<?php again: echo 1; again: echo 2;").unwrap();
-    assert!(destination(&tokens, "again").is_err());
+    assert!(destination(&tokens, "again", &mut 1024, 0).is_err());
 }
 #[test]
 fn status_is_request_local() {
