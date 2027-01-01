@@ -1308,6 +1308,7 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
             || authority.method_visibility.iter().any(|&visibility| visibility != Visibility::Public)
             || strict_types
             || callback_autoload
+            || php_diagnostics && parents.iter().any(Option::is_some)
             || php_diagnostics && std::iter::once(p.code.as_slice())
                 .chain(functions.iter().map(|function| function.code.as_slice()))
                 .any(exceptions::protects_array_callback));

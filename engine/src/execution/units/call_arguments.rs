@@ -133,10 +133,11 @@ impl Request {
         Ok(binding.arguments)
     }
 
-    pub(super) fn bind_callback_array(&mut self, callback: &V, array: &V) -> R<Arguments> {
-        let function = self.callback_function(callback)?;
+    pub(super) fn bind_callback_array(
+        &mut self, callback: &V, function: Option<&Function>, array: &V,
+    ) -> R<Arguments> {
         let preserve = function.is_none() && (self.magic_callback(callback) || self.native_named_callback(callback));
-        self.bind_evaluated_arguments(function.as_deref(), array, preserve)
+        self.bind_evaluated_arguments(function, array, preserve)
     }
 
     fn magic_callback(&self, callback: &V) -> bool {

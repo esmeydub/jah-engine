@@ -398,8 +398,7 @@ impl Request {
                     let actual = self.value_type(values)?;
                     return self.native_exception("TypeError", format!("call_user_func_array(): Argument #2 ($args) must be of type array, {actual} given"));
                 }
-                let ordered = self.bind_callback_array(callback,values)?;
-                self.callback_invoke(f,callback,ordered,line,"call_user_func_array")
+                self.callback_array(f, callback, values, line)
             }
             "class_alias" if (2..=3).contains(&args.len()) => {
                 let base = strarg(0)?;

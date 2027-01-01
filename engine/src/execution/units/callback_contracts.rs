@@ -9,7 +9,14 @@ pub(super) struct CallbackParameter<'a> {
     pub(super) nullable: bool,
 }
 
-pub(super) type CallbackReceiver = Option<(V, String, bool)>;
+pub(super) type CallbackReceiver = Option<MethodCallback>;
+
+pub(super) struct MethodCallback {
+    target: V,
+    method: String,
+    forwards: bool,
+    scope_object: Option<ObjectId>,
+}
 
 impl Request {
     pub(super) fn callable_with_name(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {
@@ -83,7 +90,8 @@ impl Request {
         builtin: &str,
         receiver: &CallbackReceiver,
     ) -> R<V> {
-        if let Some(function) = self.callback_function(callback)? {
+        let resolved = self.validated_callback_function(caller, callback, receiver)?;
+        if let Some(function) = &resolved {
             let label = if matches!(callback, V::Array(_)) && self.is_closure_callback(callback) {
                 "Closure::__invoke".into()
             } else if function.ctx.class.is_empty() || function.ctx.function.ends_with("{closure}")
@@ -138,17 +146,52 @@ impl Request {
             internal.ctx.file = caller.ctx.file.clone();
             internal.suppression = caller.suppression;
             self.invoke_named_native(&internal, &string(callback)?, args, line)
-        } else if let Some((target, method, forwards)) = receiver {
-            let forwards = *forwards || builtin == "forward_static_call"
-                && matches!(target, V::Bytes(_))
-                && self.object_class(target).is_ok_and(|class| self.is_a(&caller.ctx.called, &class));
-            self.dispatch_bound(
-                caller, target, method, args, forwards, None, None, line, false,
-            )
+        } else if let Some(receiver) = receiver {
+            if let (Some(object), Some(function)) = (receiver.scope_object, resolved) {
+                let called = self.object_class(&V::Object(object))?;
+                let bound = (!function.ctx.static_function).then_some(object);
+                self.call_bound(function, &called, bound, args, false)
+            } else {
+                let forwards = receiver.forwards || builtin == "forward_static_call"
+                    && matches!(receiver.target, V::Bytes(_))
+                    && self.object_class(&receiver.target)
+                        .is_ok_and(|class| self.is_a(&caller.ctx.called, &class));
+                self.dispatch_bound(
+                    caller, &receiver.target, &receiver.method, args, forwards,
+                    None, None, line, false,
+                )
+            }
         } else {
             self.invoke_bound(callback, args, false)
         }?;
         self.dynamic_return(result)
+    }
+
+    pub(super) fn callback_array(
+        &mut self, caller: &Frame, callback: &V, values: &V, line: Option<u32>,
+    ) -> R<V> {
+        let builtin = "call_user_func_array";
+        let parameter = CallbackParameter { function: builtin, index: 1, nullable: false };
+        let receiver = self.validate_callback(caller, callback, parameter, line)?;
+        let function = self.validated_callback_function(caller, callback, &receiver)?;
+        let args = self.bind_callback_array(callback, function.as_deref(), values)?;
+        self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
+    }
+
+    fn validated_callback_function(
+        &self,
+        caller: &Frame,
+        callback: &V,
+        receiver: &CallbackReceiver,
+    ) -> R<Option<Rc<Function>>> {
+        let Some(receiver) = receiver else { return self.callback_function(callback); };
+        let class = self.object_class(&receiver.target)?;
+        let lexical = if matches!(receiver.target, V::Object(_)) {
+            self.lexical_private_method(&caller.ctx, &class, &receiver.method)
+        } else {
+            None
+        };
+        Ok(lexical.or_else(|| self.method(&class, &receiver.method)))
     }
 
     pub(super) fn native_array_slice(&mut self, frame: &Frame, mut args: Vec<V>) -> R<V> {
@@ -260,8 +303,9 @@ impl Request {
         let scope = raw_class.to_ascii_lowercase();
         let forwards =
             matches!(scope.as_str(), "self" | "parent" | "static") && matches!(target, V::Bytes(_));
+        let mut scope_object = None;
         if forwards {
-            let subject = self.callback_scope_class(caller, &caller.ctx.class, &scope)?;
+            let subject = self.callback_scope_class(&caller.ctx.class, &caller.ctx.called, &scope, parameter)?;
             self.unit_deprecation_at(
                 caller,
                 line,
@@ -269,20 +313,26 @@ impl Request {
             )?;
             target = text(&subject)?;
         } else if let Some((qualifier, name)) = method.split_once("::") {
-            let qualifier = qualifier.to_ascii_lowercase();
-            if matches!(qualifier.as_str(), "self" | "parent" | "static") {
-                let subject = self.callback_scope_class(caller, &raw_class, &qualifier)?;
-                let description = format!("{}::{name}", qualifier);
-                self.unit_deprecation_at(
-                    caller,
-                    line,
-                    &format!(
-                        "Callables of the form [\"{raw_class}\", \"{description}\"] are deprecated",
-                    ),
-                )?;
-                target = text(&subject)?;
-                method = name.into();
+            let relative = qualifier.to_ascii_lowercase();
+            let subject = if matches!(relative.as_str(), "self" | "parent" | "static") {
+                self.callback_scope_class(&raw_class, &raw_class, &relative, parameter)?
+            } else {
+                qualifier.trim_start_matches('\\').to_owned()
+            };
+            if !self.is_a(&raw_class, &subject) {
+                return self.invalid_callback(
+                    parameter, &format!("class {raw_class} is not a subclass of {subject}"),
+                );
             }
+            self.unit_deprecation_at(
+                caller, line,
+                &format!("Callables of the form [\"{raw_class}\", \"{method}\"] are deprecated"),
+            )?;
+            if let V::Object(object) = target {
+                scope_object = Some(object);
+            }
+            target = text(&subject)?;
+            method = name.into();
         }
         let class = self.object_class(&target)?;
         if !self.known(&class) && !class.is_empty() {
@@ -315,7 +365,11 @@ impl Request {
                     ),
                 );
             }
-            if matches!(&target, V::Bytes(_)) && !function.ctx.static_function {
+            if matches!(&target, V::Bytes(_)) && !function.ctx.static_function
+                && scope_object.is_none()
+                && !matches!(caller.vars.get("$this"), Some(V::Object(object))
+                    if self.objects.get(object).is_some_and(|actual| self.is_a(actual, &class)))
+            {
                 return self.invalid_callback(
                     parameter,
                     &format!("non-static method {class}::{method}() cannot be called statically"),
@@ -336,22 +390,26 @@ impl Request {
                 );
             }
         }
-        Ok(Some((target, method, forwards)))
+        Ok(Some(MethodCallback { target, method, forwards, scope_object }))
     }
 
-    fn callback_scope_class(&mut self, caller: &Frame, class: &str, qualifier: &str) -> R<String> {
+    fn callback_scope_class(
+        &mut self, class: &str, called: &str, qualifier: &str, parameter: CallbackParameter<'_>,
+    ) -> R<String> {
+        if class.is_empty() {
+            return self.invalid_callback(
+                parameter, &format!("cannot access \"{qualifier}\" when no class scope is active"),
+            );
+        }
         match qualifier {
-            "self" if !class.is_empty() => Ok(class.into()),
-            "static" if !caller.ctx.called.is_empty() => Ok(caller.ctx.called.clone()),
-            "parent" => match self.lookup_declared_type(class) {
+            "self" => Ok(class.into()),
+            "static" => Ok(called.into()),
+            _ => match self.lookup_declared_type(class) {
                 Some(decl) if !decl.base.is_empty() => Ok(decl.base.clone()),
-                _ => self.raise_error(
-                    "Cannot access parent:: when current class scope has no parent".into(),
+                _ => self.invalid_callback(
+                    parameter, "cannot access \"parent\" when current class scope has no parent",
                 ),
             },
-            _ => self.raise_error(format!(
-                "Cannot access {qualifier}:: when no class scope is active"
-            )),
         }
     }
 
