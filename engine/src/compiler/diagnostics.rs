@@ -1573,7 +1573,7 @@ impl Tree<'_> {
                     }
                 }
                 let mut start = i - 1;
-                while start > 0 && self.is(start - 1, "\\") {
+                while start > 0 && self.k(start - 1) == NamespaceSeparator {
                     start = start.saturating_sub(2);
                 }
                 if (unset && matches!(self.k(end), Rp | Comma))

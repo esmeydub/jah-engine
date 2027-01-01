@@ -1309,7 +1309,12 @@ fn compile_pass(source:&[u8],source_path:Option<&Path>,limits:Limits,nested_path
     let scoped_shutdown = php_diagnostics && functions.iter().zip(&bodies).any(|(function, body)| {
         body.class.is_some() && function.code.iter().any(|op| matches!(op, I::ShutdownRegister { .. }))
     });
-    let callback_dispatch = scoped_shutdown || chained_call || pointer_callback || p.callback_dispatch
+    let native_forwarding = php_diagnostics && p.callback_dispatch && p.ts.windows(2).any(|tokens|
+        tokens[0].k == K::Lp && matches!(tokens[1].k, K::Str(raw, _) if
+            [b"sort".as_slice(), b"rsort", b"asort", b"arsort", b"natsort", b"natcasesort",
+             b"usort", b"uasort", b"uksort", b"array_multisort", b"str_replace", b"str_ireplace",
+             b"substr_replace"].iter().any(|name| raw.eq_ignore_ascii_case(name))));
+    let callback_dispatch = native_forwarding || scoped_shutdown || chained_call || pointer_callback || p.callback_dispatch
         && (functions.iter().any(|function| function.ref_mask != 0)
             || authority.method_visibility.iter().any(|&visibility| visibility != Visibility::Public)
             || strict_types

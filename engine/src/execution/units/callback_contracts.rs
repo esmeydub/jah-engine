@@ -177,14 +177,14 @@ impl Request {
             let mut internal = Frame::default();
             internal.ctx.file = caller.ctx.file.clone();
             internal.suppression = caller.suppression;
-            self.invoke_named_native(&internal, &string(callback)?, args, line)
+            self.invoke_forwarded_native(&internal, &string(callback)?, args, line)
         } else if let Some(receiver) = receiver {
             if let (Some(object), Some(function)) = (receiver.scope_object, resolved) {
                 let called = self.object_class(&V::Object(object))?;
                 let bound = (!function.ctx.static_function).then_some(object);
                 self.call_bound(function, &called, bound, args, false)
             } else {
-                let forwards = receiver.forwards || builtin == "forward_static_call"
+                let forwards = receiver.forwards || matches!(builtin, "forward_static_call" | "forward_static_call_array")
                     && matches!(receiver.target, V::Bytes(_))
                     && self.object_class(&receiver.target)
                         .is_ok_and(|class| self.is_a(&caller.ctx.called, &class));
@@ -200,14 +200,16 @@ impl Request {
     }
 
     pub(super) fn callback_array(
-        &mut self, caller: &Frame, callback: &V, values: &V, line: Option<u32>,
+        &mut self, caller: &Frame, callback: &V, values: &V, line: Option<u32>, builtin: &str,
     ) -> R<V> {
-        let builtin = "call_user_func_array";
         let parameter = CallbackParameter { function: Some(builtin), index: 1, nullable: false };
         let receiver = self.validate_callback(caller, callback, parameter, line)?;
         let function = self.validated_callback_function(caller, callback, &receiver)?;
         let magic = receiver.as_ref().is_some_and(|receiver| receiver.uses_magic);
         let args = self.bind_callback_array(callback, function.as_deref(), values, magic)?;
+        if builtin == "forward_static_call_array" && caller.ctx.class.is_empty() {
+            return self.raise_error("Cannot call forward_static_call_array() when no class scope is active".into());
+        }
         self.invoke_validated_callback(caller, callback, args, line, builtin, &receiver)
     }
 

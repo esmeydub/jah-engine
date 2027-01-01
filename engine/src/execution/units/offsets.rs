@@ -42,6 +42,9 @@ impl Request {
             Some(receiver) => receiver,
             None => self.reference_offset_base(frame, base)?,
         };
+        if matches!(receiver, V::Bytes(_)) {
+            return self.raise_error("[] operator not supported for strings".into());
+        }
         let offset = target.last().ok_or("compound append offset")?.body();
         let overloaded = if matches!(receiver, V::Object(_)) {
             let class = self.object_class(&receiver)?;
@@ -99,7 +102,14 @@ impl Request {
                 self.false_array_deprecation(f)?;
                 self.array()
             }
-            V::Bytes(_) => return self.raise_error("Cannot create references to/from string offsets".into()),
+            V::Bytes(_) => {
+                if offset.is_append() {
+                    return self.raise_error("[] operator not supported for strings".into());
+                }
+                let key = offset.evaluate(self, f)?;
+                self.string_offset_index(f, &key, false)?;
+                return self.raise_error("Cannot create references to/from string offsets".into());
+            }
             V::Object(object) if self.object_class(&V::Object(object))?.eq_ignore_ascii_case("WeakMap") => {
                 if offset.is_append() {
                     return self.raise_error("Cannot append to WeakMap".into());

@@ -108,6 +108,7 @@ fn builtin(name: &[u8]) -> Option<Builtin> {
                 b"INI_PERDIR" => 2,
                 b"INI_SYSTEM" => 4,
                 b"INI_ALL" => 7,
+                b"E_STRICT" => 2048,
                 b"ARRAY_FILTER_USE_BOTH" => 1,
                 b"ARRAY_FILTER_USE_KEY" => 2,
                 b"PHP_EOL" => return Some(Builtin::Text(b"\n")),

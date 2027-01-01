@@ -20,6 +20,9 @@ impl<'a> Parser<'a> {
             ByteString::from_bytes(name, self.limits.string_bytes)
                 .map_err(|_| err(site, "global constant name capacity"))
         };
+        if self.php_diagnostics && (name == b"E_STRICT" || fallback == Some(b"E_STRICT")) {
+            return Err(err(site, "deprecated global constant requires request diagnostics"));
+        }
         let name = copy(name)?;
         let fallback = fallback.map(copy).transpose()?;
         let dst = self.slot()?;

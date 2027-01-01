@@ -392,14 +392,14 @@ impl Request {
                 let values = args.iter().skip(1).map(V::share).collect::<Vec<_>>();
                 self.callback_invoke(f, get(0)?, values.into(), line, name)
             }
-            "call_user_func_array" => {
+            "call_user_func_array" | "forward_static_call_array" => {
                 let callback = get(0)?;
                 let values = get(1)?;
                 if !matches!(values, V::Array(_)) {
                     let actual = self.value_type(values)?;
-                    return self.native_exception("TypeError", format!("call_user_func_array(): Argument #2 ($args) must be of type array, {actual} given"));
+                    return self.native_exception("TypeError", format!("{name}(): Argument #2 ($args) must be of type array, {actual} given"));
                 }
-                self.callback_array(f, callback, values, line)
+                self.callback_array(f, callback, values, line, name)
             }
             "class_alias" if (2..=3).contains(&args.len()) => {
                 let base = strarg(0)?;
@@ -1633,11 +1633,11 @@ impl Request {
                 self.deprecated_constant(&owner,constant)?;
                 self.class_constant_value(&owner, constant)
             }
-            "constant" => self
-                .constants
-                .lookup(strarg(0)?.as_bytes(), DEFAULT_LIMITS)
-                .map_err(|_| "constant lookup")?
-                .ok_or("undefined constant".into()),
+            "constant" => {
+                let name = strarg(0)?;
+                self.global_constant_with_diagnostic(f, name.trim_start_matches('\\'), line)?
+                    .ok_or("undefined constant".into())
+            }
             "defined" if strarg(0)?.contains("::") => {
                 let id = strarg(0)?;
                 let (class, key) = id.split_once("::").ok_or("class constant")?;
@@ -1923,7 +1923,7 @@ impl Request {
                 }
                 text(std::str::from_utf8(&buf).map_err(|_| "encoding")?)
             }
-            "str_replace" | "str_ireplace" if args.len() == 3 => {
+            "str_replace" | "str_ireplace" if (3..=4).contains(&args.len()) => {
                 let needles = if let V::Array(_) = get(0)? {
                     values(get(0)?)?
                         .iter()
@@ -1933,6 +1933,7 @@ impl Request {
                     vec![strarg(0)?]
                 };
                 let mut out = strarg(2)?;
+                let mut count = 0usize;
                 let replacements = if matches!(get(1)?, V::Array(_)) {
                     Some(values(get(1)?)?)
                 } else {
@@ -1962,6 +1963,7 @@ impl Request {
                             }
                             next.push_str(&out[offset..pos]);
                             next.push_str(&replacement);
+                            count += 1;
                             offset = pos + n.len();
                         }
                         next.push_str(&out[offset..]);
@@ -1971,13 +1973,18 @@ impl Request {
                         out = next;
                         continue;
                     }
-                    if out.matches(&n).count().saturating_mul(replacement.len()) > OUTPUT_LIMIT {
+                    let occurrences = out.matches(&n).count();
+                    count = count.saturating_add(occurrences);
+                    if occurrences.saturating_mul(replacement.len()) > OUTPUT_LIMIT {
                         return Err("replacement limit".into());
                     }
                     out = out.replace(&n, &replacement);
                     if out.len() > OUTPUT_LIMIT {
                         return Err("replacement size".into());
                     }
+                }
+                if let Some(V::Reference(cell)) = args.get(3) {
+                    self.assign_tracked_reference(*cell, &V::Int(i64::try_from(count).map_err(|_| "replacement count")?))?;
                 }
                 text(&out)
             }

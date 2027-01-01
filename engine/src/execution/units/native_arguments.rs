@@ -15,6 +15,7 @@ use DefaultValue::{Bool, Explicit, Int, Null, Required, Text};
 enum Signature {
     Fixed(&'static [(&'static str, DefaultValue)]),
     PositionalOnly,
+    VariadicArraySort,
     Callback,
     Assertion,
 }
@@ -29,6 +30,8 @@ fn signature(name: &str) -> Option<Signature> {
         "ord" => Signature::Fixed(&[("character", Required)]),
         "array_filter" => Signature::Fixed(&[("array", Required), ("callback", Null), ("mode", Int(0))]),
         "strlen" => Signature::Fixed(&[("string", Required)]),
+        "array_multisort" => Signature::VariadicArraySort,
+        "str_replace" | "str_ireplace" => Signature::Fixed(&[("search", Required), ("replace", Required), ("subject", Required), ("count", Null)]),
         "array_merge" | "array_diff_key" | "array_intersect_key" | "array_replace" => Signature::PositionalOnly,
         "call_user_func" => Signature::Callback,
         "assert" => Signature::Assertion,
@@ -94,6 +97,23 @@ impl Request {
         Ok(args.values)
     }
 
+    pub(super) fn invoke_forwarded_native(
+        &mut self, caller: &Frame, name: &str, args: Arguments, line: Option<u32>,
+    ) -> R<V> {
+        let lower = name.trim_start_matches('\\').to_ascii_lowercase();
+        if matches!(lower.as_str(), "str_replace" | "str_ireplace") {
+            let destination = args.values.get(3).or_else(|| {
+                args.named.iter().find_map(|(key, value)| (key == "count").then_some(value))
+            });
+            if destination.is_some_and(|value| !matches!(value, V::Reference(_))) {
+                self.unit_warning(caller, line, &format!(
+                    "{lower}(): Argument #4 ($count) must be passed by reference, value given"
+                ))?;
+            }
+        }
+        self.invoke_named_native(caller, &lower, args, line)
+    }
+
     pub(super) fn invoke_named_native(
         &mut self,
         caller: &Frame,
@@ -126,6 +146,7 @@ impl Request {
                 let values = self.bind_fixed_native_arguments(&name, args, parameters)?;
                 self.named_at(caller, &name, values, line, false)
             }
+            Some(Signature::VariadicArraySort) => self.invoke_named_multisort(caller, args),
             Some(Signature::PositionalOnly) => self.native_exception(
                 "ArgumentCountError",
                 format!("{name}() does not accept unknown named parameters"),

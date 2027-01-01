@@ -67,6 +67,7 @@ functions!(
     "file_get_contents",
     "fopen",
     "forward_static_call",
+    "forward_static_call_array",
     "fread",
     "fseek",
     "fgets",

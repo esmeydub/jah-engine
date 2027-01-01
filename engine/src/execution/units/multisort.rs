@@ -28,6 +28,32 @@ impl Request {
         self.array_multisort(frame, provided)
     }
 
+    pub(super) fn invoke_named_multisort(
+        &mut self, frame: &Frame, mut args: call_arguments::Arguments,
+    ) -> R<V> {
+        if let Some(index) = args.named.iter().position(|(parameter, _)| parameter == "array") {
+            if !args.values.is_empty() {
+                return self.raise_error("Named parameter $array overwrites previous argument".into());
+            }
+            args.values.push(args.named.remove(index).1);
+        }
+        if args.named.is_empty() {
+            return self.array_multisort(frame, args.values);
+        }
+        let mut context = Context::default();
+        context.function = "array_multisort".into();
+        context.method = context.function.clone();
+        let supplied = args.values.iter().map(V::share).collect::<Vec<_>>().into();
+        self.call_trace.enter_named(&context, None, supplied, args.named)?;
+        let result = if args.values.is_empty() {
+            self.native_exception("ArgumentCountError", "array_multisort() expects at least 1 argument, 0 given".into())
+        } else {
+            self.native_exception("ArgumentCountError", "array_multisort() does not accept unknown named parameters".into())
+        };
+        self.call_trace.leave();
+        result
+    }
+
     pub(super) fn array_multisort(&mut self, frame: &Frame, args: Vec<V>) -> R<V> {
         if args.is_empty() {
             return self.native_exception("ArgumentCountError", "array_multisort() expects at least 1 argument, 0 given".into());

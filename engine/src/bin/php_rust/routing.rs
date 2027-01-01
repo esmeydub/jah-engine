@@ -31,6 +31,8 @@ pub(super) fn supports(message: &str, token: &[u8], source: &[u8]) -> bool {
         "unexpected token"
         | "global noncompound import diagnostic unsupported"
         | "scoped class literal outside class"
+        | "static expression not supported"
+        | "deprecated global constant requires request diagnostics"
         | "scoped or reserved class literal unsupported"
         | "callback named arguments not yet verified"
         | "general typed reference parameter unsupported"

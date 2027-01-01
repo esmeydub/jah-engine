@@ -3,22 +3,37 @@ use super::*;
 
 impl Request {
     pub(super) fn resolve_global_constant(&mut self, frame: &Frame, spelling: &str) -> R<V> {
+        if !spelling.contains('\\') {
+            if spelling.eq_ignore_ascii_case("true") { return Ok(V::Bool(true)); }
+            if spelling.eq_ignore_ascii_case("false") { return Ok(V::Bool(false)); }
+            if spelling.eq_ignore_ascii_case("null") { return Ok(V::Null); }
+        }
         let name = qualify(&frame.ctx.ns, spelling);
         if let Some(value) = self.declared.get(&name) {
             return Ok(value.share());
         }
-        if let Some(value) = self.constants.lookup(name.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
+        if let Some(value) = self.global_constant_with_diagnostic(frame, &name, None)? {
             return Ok(value);
         }
         if !frame.ctx.ns.is_empty() && !spelling.contains('\\') {
             if let Some(value) = self.declared.get(spelling) {
                 return Ok(value.share());
             }
-            if let Some(value) = self.constants.lookup(spelling.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")? {
+            if let Some(value) = self.global_constant_with_diagnostic(frame, spelling, None)? {
                 return Ok(value);
             }
         }
         self.raise_error(format!("Undefined constant \"{name}\""))
+    }
+
+    pub(super) fn global_constant_with_diagnostic(
+        &mut self, frame: &Frame, name: &str, line: Option<u32>,
+    ) -> R<Option<V>> {
+        let value = self.constants.lookup(name.as_bytes(), DEFAULT_LIMITS).map_err(|_| "constant lookup")?;
+        if name == "E_STRICT" && value.is_some() {
+            self.unit_deprecation_at(frame, line, "Constant E_STRICT is deprecated")?;
+        }
+        Ok(value)
     }
 
     pub(super) fn construction_target(&mut self, frame: &mut Frame, tokens: &Tokens) -> R<V> {

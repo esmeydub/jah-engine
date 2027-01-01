@@ -53,12 +53,43 @@ fn invalid_class_initializer(tokens: &Tokens) -> Option<&T> {
     None
 }
 
+fn temporary_unset(tokens: &Tokens) -> Option<&T> {
+    for (index, token) in tokens.iter().enumerate() {
+        if token.s().eq_ignore_ascii_case("unset") && s(tokens, index + 1) == "(" {
+            for operand in parts(tokens[index + 1].body()) {
+                let operand = if let [group] = operand {
+                    if group.s() == "(" { group.body() } else { operand }
+                } else {
+                    operand
+                };
+                if let Ok(scope) = seek(operand, "::") {
+                    let constant = s(operand, scope + 1);
+                    if !constant.starts_with('$')
+                        && matches!(s(operand, scope + 2), "->" | "[")
+                    {
+                        return operand.get(scope);
+                    }
+                }
+            }
+        }
+        if let Some(found) = temporary_unset(token.body()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl Request {
     pub(super) fn validate_unit_initializers(&mut self, context: &Context, tokens: &Tokens) -> R<()> {
         if let Some(token) = invalid_class_initializer(tokens) {
             let line = self.call_trace.line_at(context, token.pos).or_else(|| token.source_line()).unwrap_or(1);
             return self.composition_error(context, line,
                 "New expressions are not supported in this context".into());
+        }
+        if let Some(token) = temporary_unset(tokens) {
+            let line = self.call_trace.line_at(context, token.pos).or_else(|| token.source_line()).unwrap_or(1);
+            return self.composition_error(context, line,
+                "Cannot use temporary expression in write context".into());
         }
         Ok(())
     }
