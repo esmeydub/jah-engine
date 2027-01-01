@@ -16,6 +16,7 @@ pub(crate) struct Site {
     pub supplied: usize,
     pub called_class:Option<u8>,
     pub direct:bool,
+    pub quiet_undefined_receiver: bool,
 }
 
 /// Compiler-owned lexical identity for closures and their diagnostics.
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn main_capture_preserves_limits_and_uses_static_frame() {
         let layout = Layout {internal_class:false,strict_types:false,generators:Vec::new(),anonymous:Vec::new(),enum_mask:0,hook_names:Vec::new(),
-            main: vec![Site { direct:false,called_class:None,pc: 4, line: 7, supplied: 0 }],
+            main: vec![Site { direct:false,quiet_undefined_receiver:false,called_class:None,pc: 4, line: 7, supplied: 0 }],
             bodies: Vec::new(),
             classes: Vec::new(),
             variables: Vec::new(),

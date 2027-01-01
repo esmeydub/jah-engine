@@ -420,9 +420,43 @@ pub(super) fn invalid_dynamic(
             let name = trace::object_name(heap, *id, Some(source.layout), classes)?;
             return make(&[b"Object of type ", name, b" is not callable"]);
         }
+        Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) if direct => {
+            let ty: &[u8] = match callback {
+                Value::Null | Value::Undefined => b"null",
+                Value::Bool(_) => b"bool",
+                Value::Int(_) => b"int",
+                Value::Float(_) => b"float",
+                _ => return Err(Error::InvalidProgram),
+            };
+            return make(&[b"Value of type ", ty, b" is not callable"]);
+        }
+        Value::Null | Value::Undefined | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Object(_) => {
+            return make(&[b"call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given"]);
+        }
         _ => {}
     }
     Err(Error::UnsupportedOperands)
+}
+
+pub(super) fn non_object_method(
+    receiver: &Value,
+    member: &[u8],
+    limit: usize,
+) -> Result<ByteString, Error> {
+    let kind: &[u8] = match receiver {
+        Value::Null | Value::Undefined => b"null",
+        Value::Bool(false) => b"false",
+        Value::Bool(true) => b"true",
+        Value::Int(_) => b"int",
+        Value::Float(_) => b"float",
+        Value::Bytes(_) => b"string",
+        Value::Array(_) => b"array",
+        _ => return Err(Error::InvalidProgram),
+    };
+    Ok(ByteString::from_slices(
+        &[b"Call to a member function ", member, b"() on ", kind],
+        limit, limit,
+    )?)
 }
 
 /// Only missing methods enter a trampoline. A declared method with the

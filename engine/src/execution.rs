@@ -1952,7 +1952,9 @@ fn execute_into<'a>(
                         }
                         // Snapshot the callable before class-work charging or frame creation.
                         let mut callback = read_value!(*callable)?.share();
-                        if matches!(instr,Instruction::DynamicCall{..}) && matches!(&callback,Value::Bytes(n) if n.as_bytes().eq_ignore_ascii_case(b"call_user_func")){
+                        let invokes_wrapper = matches!(instr, Instruction::DynamicCall { .. })
+                            && matches!(&callback, Value::Bytes(n) if n.as_bytes().eq_ignore_ascii_case(b"call_user_func"));
+                        if invokes_wrapper {
                             let (first,rest)=args.split_first().ok_or(Error::ArgumentCount)?;
                             callback=read_value!(*first)?.share();
                             args=rest;
@@ -1983,7 +1985,7 @@ fn execute_into<'a>(
                             class_authority::scope(source, trace_body), &ancestors, limits,
                         ){
                             Err(Error::UnsupportedOperands) if matches!(instr,Instruction::DynamicCall{..})=>{
-                                let direct=trace::site(context.layout,trace_body,pc).is_some_and(|s|s.direct);
+                                let direct = !invokes_wrapper && trace::site(context.layout,trace_body,pc).is_some_and(|s|s.direct);
                                 let this=if !direct && active_method{
                                     let Value::Object(id)=read_value!(0)? else{return Err(Error::InvalidProgram)};
                                     Some(*id)
@@ -2024,7 +2026,11 @@ fn execute_into<'a>(
                                     usize::from(heap.object_class(*id)?).checked_sub(1)
                                 } else { None };
                                 let message=callables::invalid_dynamic(callback,&heap,classes,context,direct,stack.is_empty(),(receiver,&ancestors),limits.string_bytes)?;
-                                let class=if !direct && (matches!(callback,Value::Array(_))||matches!(callback,Value::Bytes(s) if s.as_bytes().windows(2).any(|w|w==b"::"))){ThrowableClass::TypeError}else{ThrowableClass::Error};
+                                let invalid_callback = match callback {
+                                    Value::Bytes(name) => name.as_bytes().windows(2).any(|pair| pair == b"::"),
+                                    _ => true,
+                                };
+                                let class = if !direct && invalid_callback { ThrowableClass::TypeError } else { ThrowableClass::Error };
                                 route_exception!('dispatch,Raised::Described{class,terminal:Error::UncaughtThrown(class),message,trace:None},None);
                                 }
                             }
@@ -2074,7 +2080,15 @@ fn execute_into<'a>(
                         (function,true,None,None)
                     },
                     Instruction::MethodCall { class, function, .. } => {
-                        let Value::Object(id) = read(&heap, &slots, args[0])? else { return Err(Error::UnsupportedOperands); };
+                        let receiver = read(&heap, &slots, args[0])?;
+                        let Value::Object(id) = receiver else {
+                            let body = source.and_then(|context| context.layout.bodies.get(*function))
+                                .ok_or(Error::UnsupportedOperands)?;
+                            let message = callables::non_object_method(receiver, body.name.as_bytes(), limits.string_bytes)?;
+                            route_exception!('dispatch, Raised::Described {
+                                class: ThrowableClass::Error, terminal: Error::UnsupportedOperands, message, trace: None,
+                            }, None);
+                        };
                         heap.charge_class_work(32)?;
                         if !accepts_receiver(*class, heap.object_class(*id)?) { return Err(Error::UnsupportedOperands); }
                         if let Some(context)=source.filter(|s|!s.layout.authority.method_visibility.is_empty()) {
@@ -2084,7 +2098,13 @@ fn execute_into<'a>(
                         (*function, true, None, None)
                     },
                     Instruction::MethodNamedCall { name, .. } => {
-                        let Value::Object(id) = read(&heap, &slots, args[0])? else { return Err(Error::UnsupportedOperands); };
+                        let receiver = read(&heap, &slots, args[0])?;
+                        let Value::Object(id) = receiver else {
+                            let message = callables::non_object_method(receiver, name.as_bytes(), limits.string_bytes)?;
+                            route_exception!('dispatch, Raised::Described {
+                                class: ThrowableClass::Error, terminal: Error::UnsupportedOperands, message, trace: None,
+                            }, None);
+                        };
                         match classes::resolve_method(&heap, *id, name, classes, source, class_authority::scope(source,trace_body), &ancestors)? {
                             classes::MethodTarget::User(function) => { method_authority!('dispatch,function,name.as_bytes()); (function,true,None,None) },
                             classes::MethodTarget::Throwable(method, data) => {
@@ -2983,12 +3003,28 @@ fn execute_into<'a>(
                     let a=element_alias::nested::root(&mut slots,*array)?;
                     element_alias::nested::unset(&mut heap,a,&parent,&key,&mut element_remaining)?;
                 }else{
-                    let path=read_keys(&heap,&slots,keys)?;
-                    let target=mutable_target(&mut heap,&mut slots,*array)?;
+                    if warning_source.is_some_and(|context| {
+                            !trace::site(context.layout, trace_body, pc).is_some_and(|site| site.quiet_undefined_receiver)
+                    }) {
+                        let _ = read_value!(*array)?;
+                    }
+                    let path = read_keys(&heap, &slots, keys)?;
+                    let target = mutable_target(&mut heap, &mut slots, *array)?;
                     if let Some((_, parents)) = path.split_last() {
                         warn_false_array!(&*target, parents);
                     }
-                    unset_array_value(target,&path)?;
+                    let outcome = unset_array_value(target, &path);
+                    if outcome == Err(Error::UnsupportedOperands) && (has_handlers || php_fatal) {
+                        let target = read(&heap, &slots, *array)?;
+                        let message = array_path::unset_receiver_error(
+                            target, &path, &heap, source.map(|context| context.layout),
+                            classes, limits.string_bytes,
+                        )?;
+                        route_exception!('dispatch, Raised::Described {
+                            class: ThrowableClass::Error, terminal: Error::UnsupportedOperands, message, trace: None,
+                        }, None);
+                    }
+                    outcome?;
                 }
             },
             Instruction::PropertyArraySet { object, name, parents, key, src } => {
@@ -3049,16 +3085,30 @@ fn execute_into<'a>(
                 else { replace_binding(&mut heap,&mut slots,&mut bindings,*slot,Value::Undefined,element_domain)?; }
             },
             Instruction::ArrayUnset { array, key } => {
+                if !element_domain && warning_source.is_some_and(|context| {
+                    !trace::site(context.layout, trace_body, pc).is_some_and(|site| site.quiet_undefined_receiver)
+                }) {
+                    let _ = read_value!(*array)?;
+                }
                 let k = offset_key!('dispatch,read_value!(*key)?,b"Cannot unset offset of type ",b" on array");
                 if element_domain {
                     element_alias::with_table(&mut heap,&mut slots,*array,|h,a|element_alias::unset(h,a,&k,&mut element_remaining))?;
                 } else {
-                let target = mutable_target(&mut heap,&mut slots,*array)?;
-                match target {
-                    Value::Array(a) => { let _ = a.remove(&k)?; },
-                    Value::Undefined | Value::Null => {},
-                    _ => return Err(Error::UnsupportedOperands),
-                }
+                    let target = mutable_target(&mut heap, &mut slots, *array)?;
+                    warn_false_array!(&*target, &[]);
+                    let path = std::slice::from_ref(&k);
+                    let outcome = unset_array_value(target, path);
+                    if outcome == Err(Error::UnsupportedOperands) && (has_handlers || php_fatal) {
+                        let target = read(&heap, &slots, *array)?;
+                        let message = array_path::unset_receiver_error(
+                            target, path, &heap, source.map(|context| context.layout),
+                            classes, limits.string_bytes,
+                        )?;
+                        route_exception!('dispatch, Raised::Described {
+                            class: ThrowableClass::Error, terminal: Error::UnsupportedOperands, message, trace: None,
+                        }, None);
+                    }
+                    outcome?;
                 }
             },
             Instruction::LiveEdit{array,cursor,edit}=>{

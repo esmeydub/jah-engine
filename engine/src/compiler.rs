@@ -744,7 +744,7 @@ impl<'a> Parser<'a> {
         let pc = self.push_instruction(i)?;
         crate::memory::reserve(&mut self.sites, 1, self.limits.instructions)
             .map_err(|_| err(offset, "source location capacity"))?;
-        self.sites.push(Site { pc, line: self.line(offset), supplied, direct:false,called_class:None });
+        self.sites.push(Site { pc, line: self.line(offset), supplied, direct:false,quiet_undefined_receiver:false,called_class:None });
         Ok(pc)
     }
 

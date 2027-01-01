@@ -390,16 +390,17 @@ impl<'a> Parser<'a> {
                 }
             },
             K::Unset=>{
+                let site = t.pos;
                 self.expect(K::Lp)?;
                 loop {
+                    let root_position = self.cur().pos;
                     let array=self.named_slot()?;
                     if self.immutable_this(array) && !matches!(self.cur().k, K::Ls | K::Member) {
                         return Err(self.error("cannot unset this"));
                     }
                     if self.eat(K::Ls){
                         let keys=self.unset_keys(d)?;
-                        if keys.len()==1 {self.emit(I::ArrayUnset{array,key:keys[0]})?;}
-                        else {self.emit(I::ArrayPathUnset{array,keys})?;}
+                        self.emit_array_unset(array, keys, site, root_position)?;
                     }
                     else if self.eat(K::Member){
                         let name=self.property_name()?;

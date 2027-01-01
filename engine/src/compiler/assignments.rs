@@ -71,6 +71,25 @@ impl<'a> Parser<'a> {
         }
         Ok((parents,key))
     }
+    pub(super) fn emit_array_unset(
+        &mut self, array: usize, keys: Vec<usize>, site: usize, root_position: usize,
+    ) -> Result<(), CompileError> {
+        let instruction = if let [key] = keys.as_slice() {
+            I::ArrayUnset { array, key: *key }
+        } else {
+            I::ArrayPathUnset { array, keys }
+        };
+        self.emit_at(instruction, site, 0)?;
+        let globals_entry = self.source.get(root_position..)
+            .and_then(|tail| tail.strip_prefix(b"$GLOBALS"))
+            .is_some_and(|tail| !tail.first().is_some_and(|&byte| ident_more(byte) || byte >= 0x80));
+        if globals_entry {
+            let diagnostic = self.sites.last_mut().ok_or_else(|| err(site, "missing unset site"))?;
+            diagnostic.quiet_undefined_receiver = true;
+        }
+        Ok(())
+    }
+
     pub(super) fn unset_keys(&mut self,d:usize)->Result<Vec<usize>,CompileError>{
         let mut keys=Vec::new();let mut atomic=true;
         loop {

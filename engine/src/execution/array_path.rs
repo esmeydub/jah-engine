@@ -138,6 +138,43 @@ pub(super) fn unset_array_value(target: &mut Value, keys: &[ArrayKey]) -> Result
         _ => Err(Error::UnsupportedOperands),
     }
 }
+/// Locate the unsupported receiver after a failed removal to report PHP's
+/// error without modifying the path or coercing its keys a second time.
+pub(super) fn unset_receiver_error(
+    mut target: &Value,
+    mut keys: &[ArrayKey],
+    heap: &Heap,
+    layout: Option<&super::trace::Layout>,
+    classes: &[super::Class],
+    limit: usize,
+) -> Result<crate::ByteString, Error> {
+    loop {
+        match target {
+            Value::Array(array) if keys.len() > 1 => {
+                target = array.get(&keys[0]).ok_or(Error::UnsupportedOperands)?;
+                keys = &keys[1..];
+            }
+            Value::Object(id) => {
+                let class = super::trace::object_name(heap, *id, layout, classes)?;
+                return Ok(crate::ByteString::from_slices(
+                    &[b"Cannot use object of type ", class, b" as array"], limit, limit,
+                )?);
+            }
+            _ => {
+                let message: &[u8] = match target {
+                    Value::Bytes(_) if keys.len() == 1 => b"Cannot unset string offsets",
+                    Value::Bytes(_) => b"Cannot use string offset as an array",
+                    Value::Bool(true) | Value::Int(_) | Value::Float(_) => {
+                        b"Cannot unset offset in a non-array variable"
+                    }
+                    _ => return Err(Error::UnsupportedOperands),
+                };
+                return Ok(crate::ByteString::from_bytes(message, limit)?);
+            }
+        }
+    }
+}
+
 pub(super) fn read_keys(
     heap: &Heap,
     slots: &PackedValues,
